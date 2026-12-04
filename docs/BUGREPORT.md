@@ -405,7 +405,7 @@ hotspot up.
 
 Fix (this branch): the same defconfig line is flipped to
 `# CONFIG_PANIC_ON_SSR_NOTIF_TIMEOUT is not set` in
-`patches/kernel/motorola/msm-4.14.patch`. The timeout then keeps its diagnostic value
+the kernel fork (`beta`). The timeout then keeps its diagnostic value
 (`WARN` + a blocked-task dump in `subsystem_restart.c`) but can no longer turn a slow
 modem handshake during shutdown into a black screen. Not the battery: 45% at capture,
 3.75 V, health 2, charging on AC.
@@ -430,7 +430,7 @@ File: `bugreports/bugreport-doha-CP2A.260605.016-2026-11-20-07-07-57.zip`.
   `Freezing of tasks aborted` ×2; `last_kmsg.5`/`.6` froze right after USB unplug; current boot
   dmesg reports `PMIC@SID0: Power-off reason: Triggered from KPDPWR_N (Long Press)`). Fixed by
   restoring `IRQF_NO_SUSPEND` on `qcom_glink_native` and `smp2p` in
-  `patches/kernel/motorola/msm-4.14.patch`.
+  the kernel fork (`beta`).
 - **P1 shutdown hang stack captured (`last_kmsg.2`):** `710ed46` dumped `vndbinder:1119_` stuck
   in `icnss_modem_notifier_nb -> hdd_wlan_exit -> umac_stop -> qdf_wait_single_event` while `init`
   blocked in `f2fs_put_super -> f2fs_issue_discard_timeout`. Both mitigations (`nodiscard` and
@@ -458,7 +458,7 @@ deprecated global setting, so a device policy can also drive it.
 - *On every reboot:* the value is not persisting. Either nothing writes it before shutdown, or
   something rewrites it during boot after `AudioService` restores it (policy, vendor audio HAL
   init, or a crash in `AudioService`/`NotificationManagerService`). This is the case to fix with
-  a patch; nothing in the current 30 patches touches ringer mode, so it is inherited behaviour.
+  a patch; nothing in the current 29 patches touches ringer mode, so it is inherited behaviour.
 **Evidence needed (no capture exists yet):**
 - [ ] `adb shell settings get global mode_ringer` → reboot → the same command again
   (`1` before and `2` after proves it is being reset, not lost).

@@ -257,7 +257,7 @@ the number of knobs the phone is not actually running.
 - [ ] **Verify the boot-time scheduler margins were applied.** The kernel's
   `sched_updown_migrate_handler` dropped every write in the first 120 s, so the
   trinket block's `sched_downmigrate` 67 / `sched_upmigrate` 77 never reached the
-  scheduler. The gate is removed in `patches/kernel/motorola/msm-4.14.patch`;
+  scheduler. The gate is removed in the kernel fork (`beta`);
   after a flash, `adb shell cat /proc/sys/kernel/sched_upmigrate` must read 77
   (default 70) and `sched_downmigrate` 67 (default 65). Device-untested.
 - [ ] **Governor not verified on device.** `post_boot.legacy.sh` selects

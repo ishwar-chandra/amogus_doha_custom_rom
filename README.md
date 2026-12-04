@@ -22,13 +22,15 @@ uses). crDroid's vendor tree is checked out at `vendor/lineage`, so the
 device trees' `vendor/lineage/config/*.mk` inheritance works as-is.
 
 The device tree and vendor blobs come from the community doha port by
-Aldair402 and moto-common. We didn't write those. Our work is the
-patches that get that port building and booting on Android 17.
+Aldair402 and moto-common. We didn't write those. Our work is the patch
+set and the kernel-fork commits that get that port building and booting
+on Android 17.
 
 The kernel is our fork of Christiaan's `android_kernel_motorola_msm-4.14`:
 [`ishwar-chandra/android_kernel_motorola_msm-4.14`](https://github.com/ishwar-chandra/android_kernel_motorola_msm-4.14),
-currently pinned to `def1be59` on branch `lts`, which carries the
-4.14.357 baseline on top of the `fix` work. Aldair402's kernel is Motorola's 4.14.190. Ours merges the
+currently pinned to branch `beta`, which carries the 4.14.357 baseline
+on top of the `fix` work plus the kernel fixes that used to live in this
+kit. Aldair402's kernel is Motorola's 4.14.190. Ours merges the
 4.14 LTS updates up to 4.14.357 (OpenELA) on top of it, so it carries
 several years of upstream security and stability fixes. `uname -r` shows
 `4.14.357-openela+`.
@@ -396,8 +398,7 @@ Known issues:
   preserved, so an upgrade from an older build may still need the home-screen toggle
   turned on once.
 - **Double tap to wake: patched, not yet tested on hardware.** Three things were
-  missing on doha, and `patches/kernel/motorola/msm-4.14.patch` now supplies all
-  three: gesture suspend was gated on a flag only Motorola's `dt-gesture` sensor
+  missing on doha, and the kernel fork (`beta`) now supplies all three: gesture suspend was gated on a flag only Motorola's `dt-gesture` sensor
   class writes (no Moto service and no Lineage touch HAL here, so the panel was
   powered down at every suspend), `focaltech,report_gesture_key` is absent from
   the device tree so the gesture only reached that sensor class, and `KEY_WAKEUP`
@@ -709,6 +710,20 @@ unpatched again and every other caller of the syscall works too. clatd
 without checking the remaining space. It now verifies the space first and logs
 instead of overflowing. Doha's bootloader cmdline is far below the limit, so
 this was latent; the source is firmware-controlled and must not be trusted.
+
+**Binder `BINDER_ENABLE_ONEWAY_SPAM_DETECTION`**
+(`kernel/motorola/msm-4.14`). Android 17's libbinder probes the
+oneway-spam-detection ioctl once per process. 4.14 does not implement it,
+so every process start logged
+
+```
+binder: <pid>:<pid> ioctl 40046210 ... returned -22
+```
+
+thousands of times per boot in the 2026-12-04 bugreport. The driver now
+accepts the ioctl and records the requested state; the 4.14 core does not
+implement oneway-spam detection, so the flag only stops libbinder from
+logging an ioctl failure. No binder behaviour changes.
 
 ### Hardware fixes
 
@@ -1124,7 +1139,7 @@ branch does now:
 - **`nr_requests` back to 128** (the kernel default). It was 256; nothing
   measured justified a deeper eMMC queue, and CFQ on eMMC gains nothing from it.
 - **Boot-time scheduler margins are applied, not dropped**
-  (`patches/kernel/motorola/msm-4.14.patch`). The downstream
+  (kernel fork `beta`). The downstream
   `sched_updown_migrate_handler` ignored every write in the first 120 s; that
   silently discarded the trinket block in `init.qcom.post_boot.legacy.sh`
   (`sched_downmigrate` 67, `sched_upmigrate` 77 at `sys.boot_completed`). The
@@ -1145,7 +1160,7 @@ branch does now:
   `swapon_all` already enabled the device (`zram_drv.c: init_done` check), so
   the fstab is the only write that ever applies.
 - **`IRQF_NO_SUSPEND` restored on `qcom_glink_native` and `smp2p`**
-  (`patches/kernel/motorola/msm-4.14.patch`, reverting fork commits `a8b9cfc`
+  (kernel fork `beta`, reverting fork commits `a8b9cfc`
   and `0c55710`). Dropping `IRQF_NO_SUSPEND` caused a 100%-reproducible
   deadlock in `dpm_suspend_noirq()` on the first deep sleep after locking the
   screen on battery: on Trinket (`SM6125`), RPM runs over `qcom_glink_rpm` →
@@ -1168,7 +1183,7 @@ branch does now:
   675 failures over 22h26m. GVM keeps wake arming; smp2p keeps
   `IRQF_NO_SUSPEND` plus wake because its sleep-state handshake needs it.
 - **`CONFIG_PANIC_ON_SSR_NOTIF_TIMEOUT` off** in the kernel defconfig (carried by
-  `patches/kernel/motorola/msm-4.14.patch`). The 2026-11-20 bugreport shows a clean
+  the kernel fork `beta`). The 2026-11-20 bugreport shows a clean
   shutdown reaching `sysrq: Terminate All Tasks` and then panicking with
   `Subsys notifier chain for modem taking too long`: the HLOS->modem sysmon handshake
   overran the 20 s `CONFIG_SSR_SYSMON_NOTIF_TIMEOUT`, and the panic turned an ordinary

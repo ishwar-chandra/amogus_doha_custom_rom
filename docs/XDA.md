@@ -263,7 +263,7 @@ SOURCES AND DOCUMENTATION
 
 
 
-• ROM source / build recipe (manifest + the 30 patches that make Android 17 boot on doha): [URL='https://github.com/ishwar-chandra/amogus_doha_custom_rom']ishwar-chandra/amogus_doha_custom_rom[/URL]
+• ROM source / build recipe (manifest + the 29 patches that make Android 17 boot on doha): [URL='https://github.com/ishwar-chandra/amogus_doha_custom_rom']ishwar-chandra/amogus_doha_custom_rom[/URL]
 
 • Kernel: [URL='https://github.com/christiaan/android_kernel_motorola_msm-4.14']christiaan/android_kernel_motorola_msm-4.14[/URL] (branch lts)
 

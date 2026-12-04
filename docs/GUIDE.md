@@ -425,8 +425,9 @@ tools/gcp-build.sh promote crdroid-20261126             # writes standard/doha.j
 ## 10. Changing the ROM (patches)
 
 - The product is `patches/<project path>.patch`; the path is the manifest
-  project path (`patches/kernel/motorola/msm-4.14.patch` applies inside
-  `kernel/motorola/msm-4.14`).
+  project path (`patches/frameworks/base.patch` applies inside
+  `frameworks/base`). Kernel fixes are not patches: they live in the pinned
+  `ishwar-chandra/android_kernel_motorola_msm-4.14` branch `beta`.
 - Edit inside the synced tree, then regenerate:
   `git -C <src>/<project> diff > patches/<project path>.patch`.
   New files must be staged (`git add -N`) or they will not be in the diff;
