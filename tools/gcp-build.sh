@@ -73,8 +73,9 @@ HOURS=${HOURS:-48}
 VARIANT=${VARIANT:-userdebug}
 # Same axis as build.sh's DEBLOAT: 1 leaves the optional crDroid extras out
 # and produces a -debloat zip, which goes into the same release tag and has its
-# own OTA channel picked with OTA_CHANNEL.
-DEBLOAT=${DEBLOAT:-0}
+# own OTA channel picked with OTA_CHANNEL. Development and testing default to
+# the smaller debloat build; `auto-finish` builds and publishes both variants.
+DEBLOAT=${DEBLOAT:-1}
 case $DEBLOAT in 0|1) ;; *) echo "DEBLOAT must be 0 or 1" >&2; exit 1 ;; esac
 # The channel is compiled into the Updater, so a build and its feed must agree;
 # test currently carries standard (DEBLOAT=0) artifacts only.
@@ -848,6 +849,23 @@ finish)
       echo "VM kept: fix the feed/token and rerun 'tools/gcp-build.sh finish'." >&2
       exit 1
     fi
+  fi
+  # Snapshot the tree/out/ccache to Drive before the VM is deleted, so the
+  # next Spot VM restores instead of re-syncing. BACKUP=0 skips it; NO_DELETE
+  # already implies keeping the VM.
+  if [ "${NO_DELETE:-0}" != 1 ] && [ "${BACKUP:-1}" = 1 ]; then
+    echo "backing up the build tree to Drive before deleting $NAME"
+    BACKUP_WAIT=1 "$ROOT/tools/drive-backup.sh" backup || {
+      echo "backup could not start; VM kept (set BACKUP=0 to delete anyway)" >&2
+      exit 1
+    }
+    while :; do
+      b=$(gcloud_ compute ssh "$VM" --command "cat \$HOME/backup.exit 2>/dev/null || true" 2>/dev/null | tr -d '[:space:]')
+      [ -n "$b" ] && break
+      sleep 60
+    done
+    [ "$b" = 0 ] || { echo "backup failed (backup.exit=$b); VM kept" >&2; exit 1; }
+    echo "backup complete"
   fi
   [ "${NO_DELETE:-0}" = 1 ] && echo "NO_DELETE=1: $NAME left running" || delete_instance ;;
 
