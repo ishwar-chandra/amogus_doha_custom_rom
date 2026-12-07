@@ -26,6 +26,8 @@
 #                 must be installed once before it can follow that feed.
 #   ZIP_DIR       where finished builds are copied (default: zips/ next to
 #                 SOURCE_DIR)
+#   DEV_BUILD=1   skip dexpreopt/R8 and trim debug info for faster
+#                 iteration; the zip gets a -dev suffix and must not ship
 #   SKIP_SYNC=1   don't run repo init or repo sync
 #   VARIANT       build variant: userdebug (default), user or eng.
 #                 crDroid sets PRODUCT_NOT_DEBUGGABLE_IN_USERDEBUG, so both
@@ -52,6 +54,11 @@ DEVICE=amogus_doha
 STAMP=$SRC/.repo/doha-patches
 SKIN_THROTTLE_C=${SKIN_THROTTLE_C:-40}
 VARIANT=${VARIANT:-userdebug}
+# Dev-only speed switches. They change artifacts (no dexpreopt, no R8,
+# less debug info), so the zip gets a -dev suffix and must never be
+# published or fed to the Updater.
+DEV_BUILD=${DEV_BUILD:-0}
+case $DEV_BUILD in 0|1) ;; *) echo "DEV_BUILD must be 0 or 1" >&2; exit 1 ;; esac
 # Variant axis: 0 = standard (everything crDroid ships), 1 = debloat (the
 # extras listed in patches/vendor/lineage.patch are left out). Rendered into
 # the patches, so a variant switch re-applies them like any other setting.
@@ -117,11 +124,18 @@ if [ "${SKIP_SYNC:-0}" != 1 ]; then
   MANIFEST_BRANCH=${MANIFEST_BRANCH:-main}
 
   # Run init every time so a changed MANIFEST_URL or branch takes effect.
+  # --partial-clone fetches blobs on checkout instead of downloading all
+  # history up front. It is safer than --depth for the SHA-pinned doha
+  # projects: repo falls back to a full fetch when a shallow pin cannot be
+  # served, which can cost more than the initial partial clone.
   repo init -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" -m default.xml --git-lfs -g default,-darwin \
-    ${REPO_DEPTH:+--depth="$REPO_DEPTH"}
+    --partial-clone ${REPO_DEPTH:+--depth="$REPO_DEPTH"}
   # --force-checkout lets a pin bump replace a project that still carries
   # the previous run's patch. Projects already at their pin aren't touched.
-  repo sync -c -j"$SYNC_JOBS" --retry-fetches=5 --force-sync --force-checkout \
+  # --optimized-fetch skips fetching a project already at its pinned SHA.
+  # --force-sync is deliberately omitted: it can discard local Git data,
+  # and the patch application already hard-resets each patched project.
+  repo sync -c -j"$SYNC_JOBS" --retry-fetches=5 --optimized-fetch --force-checkout \
     --no-tags --no-clone-bundle
 fi
 
@@ -242,8 +256,21 @@ fi
 export ALLOW_MISSING_DEPENDENCIES=true
 if command -v ccache >/dev/null; then
   export USE_CCACHE=1 CCACHE_EXEC=$(command -v ccache)
-  # ccache's own default is 5 GB, far too small for this build.
-  ccache -M "${CCACHE_SIZE:-50G}" >/dev/null
+  # Soong strips CCACHE_MAXSIZE/CCACHE_COMPRESS* from ninja's environment,
+  # and build/make/core/ccache.mk overrides CCACHE_SLOPPINESS/BASEDIR, so
+  # these must be written to ccache.conf instead of exported.
+  ccache --set-config=max_size="${CCACHE_SIZE:-50G}" >/dev/null
+  ccache --set-config=compression=true >/dev/null
+  ccache --set-config=compression_level=1 >/dev/null
+  ccache --set-config=compiler_check=content >/dev/null
+  ccache --set-config=base_dir=/ >/dev/null
+  ccache --set-config=hash_dir=true >/dev/null
+fi
+
+if [ "$DEV_BUILD" = 1 ]; then
+  export WITH_DEXPREOPT=false DISABLE_PROGUARD=true \
+         CLANG_DEFAULT_DEBUG_LEVEL=debug_level_1 \
+         PRODUCT_MINIMIZE_JAVA_DEBUG_INFO=true
 fi
 
 # envsetup.sh, breakfast and mka aren't errexit/nounset-clean, so check
@@ -316,6 +343,7 @@ zip=$(find "$product" -maxdepth 1 -name 'crDroidAndroid-*.zip' | sort | tail -1)
 built=$(basename "$zip" .zip)
 suffix=""
 [ "$DEBLOAT" = 1 ] && suffix="-debloat"
+[ "$DEV_BUILD" = 1 ] && suffix="$suffix-dev"
 name=$built${suffix}${ADB_KEY:+-adbkey}
 mkdir -p "$dest"
 cp "$zip" "$dest/$name.zip"
