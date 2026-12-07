@@ -80,6 +80,47 @@ GCP, flashing, GApps, releasing and troubleshooting.
 - Time. A rebuild with a warm ccache takes about 12 minutes; one that
   follows a monthly crDroid update about an hour.
 
+For day-to-day iteration, skip `bacon` (it also signs and packages the
+OTA zip) and build only what changed:
+
+```sh
+m Settings                      # one app, then adb install -r the APK
+mmm frameworks/base/services    # framework, then adb root/remount + adb sync + reboot
+m systemimage bootimage         # partition-bound change, then fastboot flash
+```
+
+`mka` is just `m`, and `-j` already defaults to `nproc + 2`, so raising
+`JOBS` does not help. Do not delete `out/` or change the product/variant
+between iterations: either one forces a near-full rebuild. Pin
+`BUILD_NUMBER`/`SOURCE_DATE_EPOCH` when bisecting a timing regression,
+because a changing build timestamp invalidates the partitions and the
+boot image AVB salt even when no code changed.
+
+### Reusing a build tree without keeping the VM
+
+A Spot VM is cheap per build but expensive per month, so don't keep one
+alive. `tools/drive-backup.sh` streams the synced source tree, `out/` and
+the ccache to Google Drive, and restores them onto a fresh VM:
+
+```sh
+tools/drive-backup.sh backup     # on a finished VM, before deleting it
+# ... tools/gcp-build.sh delete ...
+tools/gcp-build.sh create        # fresh VM
+tools/gcp-build.sh setup
+tools/drive-backup.sh restore    # tree + out/ + ccache
+tools/gcp-build.sh build         # repo sync fetches only new commits
+```
+
+The first upload is the full tree (tens of GB compressed); later backups
+rewrite the same three archive names, so Drive holds one snapshot rather
+than a history. Restoring is faster than a cold `repo sync`, and the
+`repo sync` that follows is incremental because `.repo/` comes back with
+the snapshot. `SKIP_OUT=1` keeps only a clean source tree + ccache;
+`BACKUP_REMOTE` selects a different Drive directory. The VM needs
+`rclone` configured locally (`RCLONE_CONF`, default
+`~/.config/rclone/rclone.conf`) and `zstd`; the script installs both on
+the VM. `BACKUP_WAIT=1` refuses to snapshot while a build is running.
+
 ## Building
 
 ```sh

@@ -24,6 +24,9 @@ device name `amogus_doha`, Snapdragon 665/trinket, 4.14 kernel, LineageOS
   is a longer mechanics reference; `docs/` holds `GUIDE.md` (procedures),
   `TODO.md`, `BUGREPORT.md`, `OPTIMIZATION.md`, `XDA.md`, and a `README.md`
   index.
+- `CHANGELOG.md` holds one section per published build; `tools/gcp-build.sh
+  release` matches the heading date to fill the GitHub release notes, so a
+  release needs its section there, not only in `README.md`.
 - The Android sources are never committed here. Even the device trees and
   vendor blobs are third-party (Aldair402, moto-common); the deliverable is
   the patch set that makes them build and boot on Android 17.
@@ -79,6 +82,7 @@ Environment variables (pass as `-e NAME=value` under Docker):
 | `READAHEAD_KB` | `128` | `read_ahead_kb`, rendered into two patches |
 | `CCACHE_SIZE` | `50G` | ccache limit |
 | `ADB_KEY` | unset | Test-only `adbkey.pub` (must start `QAAAA`); never distribute |
+| `FORCE_INSTALLCLEAN` | `0` | Force `mka installclean` even if no stale AudioFX APK is staged |
 
 Only `DEBLOAT`, `OTA_CHANNEL`, `SKIN_THROTTLE_C` and `READAHEAD_KB` are
 validated.
@@ -95,6 +99,7 @@ compile or bootloop is the feedback loop. Cheap checks:
 bash -n build.sh
 bash -n tools/<changed-script>.sh
 python3 -m py_compile tools/logfmt.py
+python3 -c 'import xml.dom.minidom as m; m.parse("snippets/doha.xml")'
 # from a pristine checkout of the matching pinned project, not this root:
 git -C <project> apply --check --whitespace=nowarn patches/<project-path>.patch
 ```
@@ -177,9 +182,12 @@ so the mechanism works unchanged. Never distribute an `-adbkey` build.
   flash + sideload), `device-check.sh`, `perf-audit.sh`,
   `perf-multitask.sh`, `bugreport-scan.py`, `logfmt.py`, `app-trace.sh`,
   `dexopt-all.sh`, `gms-trim.sh`, `drive-backup.sh`, `integrity-setup.sh`.
+  `device-check.sh` and `perf-audit.sh` exit with the FAIL count, so WARN and
+  SKIP are not passes; `bugreport-scan.py` always exits 0 and is never a gate.
 
 `docs/` is not build input; it records procedures and on-device evidence.
-`gcp-out/` and `bugreports/` are gitignored artifact dirs.
+`gcp-out/`, `bugreports/`, `lineage/` and `tools/.gms-trim.state` are
+gitignored artifact/state dirs.
 
 ## Changing a fix
 
