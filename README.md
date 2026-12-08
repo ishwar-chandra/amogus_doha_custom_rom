@@ -882,12 +882,15 @@ talks `vendor.dolby.hardware.dms@2.0` instead of `@1.0`, and ships:
 - the `dms@2.0` HAL, `/vendor/etc/dolby/dax-default.xml`, the DAP effect
   libraries, and the `privapp`/`sysconfig` permission and hidden-API files.
 
-`patches/device/motorola/amogus_doha.patch` installs only the audio subset:
-the two APKs, the dms 2.0 HAL and its libraries, the effect, the tuning XML
-and the permission files. The donor's AC4/DD+ decoding pieces
-(`libstagefrightdolby`, `libstagefright_soft_{ac4,ddp}dec`,
-`media_codecs_dolby_audio.xml`) and its `dms360` ODM service are not carried,
-so Dolby *decoding* of AC-4/E-AC-3 is not enabled by this change.
+`patches/device/motorola/amogus_doha.patch` installs the audio subset: the
+two APKs, the dms 2.0 HAL and its libraries, the effect, the tuning XML and
+the permission files. It now also carries the donor's AC4/DD+ decoding pieces
+(`libstagefrightdolby`, `libdeccfg`, `libstagefright_soft_{ac4,ddp}dec`, and
+`media_codecs_dolby_audio.xml`), and
+`patches/vendor/qcom/opensource/media/sm8150.patch` adds the matching
+`<Include href="media_codecs_dolby_audio.xml" />` to the trinket
+`media_codecs.xml`. The donor's `dms360` ODM service is still not carried.
+Dolby decoding of AC-4/E-AC-3 is therefore packaged but device-unverified.
 `libdlbdsservice` links `libstagefright_foundation-v33.so`, so the VNDK v33
 stage is copied from `prebuilts/vndk/v33` (still present in lineage-24.0).
 `DEVICE_MANIFEST_FILE` gets a device-tree HIDL 2.0 fragment
@@ -1146,7 +1149,27 @@ conditions, not errors).
 `vendor_init`, which SELinux denies for a `persist.debug.*` (system) property, so the flag never
 took effect. It is now written from `device.mk` as `PRODUCT_PROPERTY_OVERRIDES`, i.e. into
 `/system/build.prop` where `init` owns the property. The same file carried a `ro.product.bevice`
-typo that was always rejected; it is removed. Device-untested.
+typo that was always rejected; it is removed. The hunk was lost when a later Dolby commit
+regenerated the binary patch (`8ac868d`); it is restored and `git apply --check`ed against the
+pinned device tree. Device-untested.
+
+### Modem SSR shutdown stall (`patches/kernel/motorola/msm-4.14.patch`)
+
+The 2026-12-04/08 captures show a modem firmware assert
+(`ipa_hal.c:2393 IPA Assert ... IRQ_STTS: 0x01812080`) followed 20 s later by
+`Subsys notifier chain for modem taking too long`. The notifier is blocked in
+`ipa3_q6_pre_shutdown_cleanup -> ipa3_send_cmd`, waiting for a Q6 that the crashed modem can
+never answer. Skipping the panic-on-timeout (P1) only turns the old reboot into a WARN; the
+workqueue still does not return, `ipacm` stays in D state, and shutdown waits out init's
+reboot monitor (the Dec-8 boot came back with `bootreason=hardware_reset`).
+
+The kernel patch makes the SSR path skip the IPA immediate commands in the filter, route and
+flush cleanup and in `ipa3_table_dma_cmd`. It returns 0, not an error, because
+`ipa3_q6_pre_shutdown_cleanup` calls `BUG()` on failure. It also enables
+`CONFIG_DETECT_HUNG_TASK` and `CONFIG_WQ_WATCHDOG` so the next shutdown hang leaves a stack.
+`fastrpc_file_free` now sets `file_close` before releasing the DSP process and bounds that
+kernel invoke to 5 s. If the ADSP does not answer, the context is leaked rather than freed while
+the DSP may still own it, so shutdown can proceed. Device-unverified.
 
 ### Performance profile (`performance-tuning` branch)
 
@@ -1261,17 +1284,19 @@ branch does now:
   fstab did nothing, because this Motorola 4.14 kernel's f2fs calls
   `set_opt(sbi, DISCARD)` in `default_options()` (`fs/f2fs/super.c`), so discard is
   on unless a mount option clears it.
-- **`vm.min_free_kbytes` raised to 16 MB** (`patches/device/motorola/amogus.patch`,
+- **`vm.min_free_kbytes` raised to 32 MB** (`patches/device/motorola/amogus.patch`,
   `init.amogus.rc`, `on init`). The 2026-11-26 capture has 11
   `binder: <pid>_N: page allocation failure: order:0` splats (16:21:42 and 16:52:35)
   each followed by `BINDER_WRITE_READ ... returned -14` (EFAULT): under GApps
   pressure the fault path could not get one page for the binder copy-to-user, with
   `Normal free: 1516kB` against `min:2012kB`. In the same window appear
   `binder_alloc_buf, no vma`, `DeadObjectException` and a crashed Chrome sandboxed
-  process. The write changes no other knob (read-ahead, `nr_requests`, zram or LMK
-  props); the only side effect is a slightly larger kernel reserve, so the LMK
-  comparison below is part of the verification. It is **not**
-  `config_extraFreeKbytesAdjust` (that overlay is dead, see below). Device-untested.
+  process. The first reserve, 16 MB, still allowed one such failure in the
+  2026-12-08 capture, so it is raised to 32 MB. The write changes no other knob
+  (read-ahead, `nr_requests`, zram or LMK props); the only side effect is a
+  slightly larger kernel reserve, so the LMK comparison below is part of the
+  verification. It is **not** `config_extraFreeKbytesAdjust` (that overlay is
+  dead, see below). Device-untested.
 
 Not changed, deliberately: CPU/GPU frequencies and governors (`post_boot` already
 selects `schedutil` with `hispeed_freq` 1305600/1401600), thermal thresholds

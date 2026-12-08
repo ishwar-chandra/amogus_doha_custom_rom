@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this repository is
 
-A build recipe, not an Android source tree. It holds a `repo` manifest, 29
+A build recipe, not an Android source tree. It holds a `repo` manifest, 30
 patch files, and a script that syncs the upstream sources, applies the
 patches, and builds an unofficial ROM for the Motorola Moto G8 Plus (`doha`,
 device name `amogus_doha`, Snapdragon 665/trinket, 4.14 kernel, LineageOS
@@ -207,7 +207,9 @@ Kernel work lives in our fork
 `ishwar-chandra/android_kernel_motorola_msm-4.14`. Branch `beta` carries the
 4.14.357 baseline plus the kernel fixes; `snippets/doha.xml` pins that
 branch. Commit and push kernel changes there, then run a syncing build.
-There is no kernel patch in this kit; never duplicate a fix in both places.
+`patches/kernel/motorola/msm-4.14.patch` is the exception: it holds the IPA
+SSR guards and watchdog configs until the same commits land on `beta`. Do not
+keep a fix in both places; delete the kit patch once `beta` carries it.
 
 ## Gotchas
 

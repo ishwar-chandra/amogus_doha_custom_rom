@@ -4,6 +4,37 @@ Unofficial crDroid 13.1 (Android 17) for the Motorola Moto G8 Plus (`doha`,
 in-tree device `amogus_doha`). One section per build; the date in the heading is
 what `tools/gcp-build.sh release` matches to fill the GitHub release notes.
 
+## 2026-12-08 (unreleased)
+
+Fixes from the 2026-12-04 and 2026-12-08 bugreports (same 2026-11-28 build).
+
+- **Modem SSR no longer stalls the IPA notifier.** A modem firmware assert left
+  `ipa3_q6_pre_shutdown_cleanup` waiting on a dead Q6 for the full 20 s and
+  beyond. The kernel patch skips those immediate commands while SSR is active,
+  and also guards `ipa3_table_dma_cmd`, so `ipacm` can exit. Hung-task and
+  workqueue watchdogs are enabled to capture any remaining shutdown blocker.
+- **Wi-Fi Display / prop typo restored.** `0061d76` fixed
+  `persist.debug.wfd.enable` and dropped `ro.product.bevice`, but `8ac868d`
+  regenerated the binary device patch and lost both hunks. Re-added and verified
+  with `git apply --check` against the pinned device tree.
+- **ADSP close wait bounded.** `fastrpc_file_free` now marks the file closing
+  before releasing the DSP process and waits at most 5 s for that kernel invoke;
+  a dead ADSP no longer holds shutdown until the reboot monitor. The context is
+  leaked rather than freed while the DSP may still own it. Device-unverified.
+- **Binder page reserve raised** from 16 MB to 32 MB after the 2026-12-08
+  capture still showed one order-0 failure; unverified until the camera+Chrome
+  replay is clean.
+- **Dolby AC-4/E-AC-3 decoders packaged.** The donor's `libstagefrightdolby`,
+  `libdeccfg`, `libstagefright_soft_{ac4,ddp}dec` and
+  `media_codecs_dolby_audio.xml` are copied, and the trinket `media_codecs.xml`
+  now includes the Dolby fragment. Device-unverified.
+
+Known issues: P9 EEPROM reads still return `-22` after retries (needs the
+failing slave identified); P11 Wi-Fi HAL channel query, P13 USB log noise,
+D6 attestation, D8 RTT, D9 IMEI and the vendor-only HAL blobs are unchanged.
+DaxService still logs a shutdown-time NPE in its prebuilt APK. The new 5 s
+ADSP close timeout and the IPA SSR guard are device-unverified.
+
 ## 2026-11-28 (released)
 
 Build `crDroidAndroid-17.0-20261128-amogus_doha-v13.1` (standard + debloat,

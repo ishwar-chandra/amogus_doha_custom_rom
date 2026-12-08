@@ -24,6 +24,9 @@ Capture E: `bugreports/bugreport-doha-CP2A.260605.016-2026-11-26-18-14-59.zip`,
 build 2026-11-20 (`ro.build.date=Fri Nov 20 02:13:41 UTC 2026`, kernel `#7` Nov 20),
 boot reason `reboot`, no panic. It produced P18/P19 and refreshed P11 and C1.
 
+The table below is the historical 2026-11-26 view. For the current 2026-12-04/08
+evidence, see "Capture G/H" near the end of this file.
+
 ## Status at a glance
 
 | Status | Entries | Individual issues |
@@ -244,18 +247,20 @@ badges.
 - [ ] Only revisit if the same failure is seen with AOSP apps.
 
 ## P18 — Binder transactions fail under memory pressure
-**Status:** fixed in code (device init), device-unverified. **Severity:** high.
+**Status:** partial; recurred once after the first fix (2026-12-08). **Severity:** high.
 **Summary:** 11× `binder: <pid>_N: page allocation failure: order:0` at 16:21:42 and
 16:52:35 (capture E), each followed by `binder: <pid>:<tid> ioctl c0306201 ... returned -14`
 (EFAULT, `BINDER_WRITE_READ`): reclaim could not fault in the user page for the binder
 copy-to-user (`Normal free: 1516kB` against `min:2012kB`). The same window has
 `binder_alloc_buf, no vma`, `DeadObjectException`, a crashed Chrome sandboxed process and,
 later, 8 `lmkd` kills. No `page allocation`/`binder_alloc` wording exists in captures A-D.
-**Fix:** `patches/device/motorola/amogus.patch` writes `vm.min_free_kbytes=16384` from
-`init.amogus.rc` (`on init`). It only raises the kernel watermark; read-ahead,
+**Fix:** `patches/device/motorola/amogus.patch` writes `vm.min_free_kbytes` from
+`init.amogus.rc` (`on init`). The first value, 16384, still allowed one
+order-0 failure on the 2026-12-08 capture (`Normal free 3820 kB, min 4296 kB`),
+so it is raised to 32768. It only raises the kernel watermark; read-ahead,
 `nr_requests`, zram and LMK thresholds are untouched, and it is not
 `config_extraFreeKbytesAdjust`.
-- [x] Knob in the kit patch.
+- [x] Knob in the kit patch, raised after the Dec-8 recurrence.
 - [ ] Flash and replay the 16:52 load (camera open + Chrome + Maps).
 - [ ] KERNEL LOG must have zero `page allocation failure` and zero `returned -14`.
 - [ ] LMK kills and screen-off drain must not regress against the 2026-11-23 baseline.
@@ -272,6 +277,77 @@ malformed; only its effect on the message date changes.
 - [x] Parser change in the kit patch.
 - [ ] Receive SMS from the same sender; `logcat -b radio` must show no stack trace.
 - [ ] Message list must show the receive date, not 1970.
+
+---
+
+## Capture G/H — 2026-12-04 and 2026-12-08, build 2026-11-28
+
+Both zips are the same build (`ro.build.date.utc=1795830333`, kernel
+`4.14.357-openela+ #12`), so differences are runtime, not code.
+`G` is `bugreports/bugreport-doha-CP2A.260605.016-2026-12-04-21-11-55.zip`;
+`H` is `...-2026-12-08-05-14-44.zip`. `H` booted with
+`androidboot.bootreason=hardware_reset` after a shutdown hang.
+
+### Current critical path
+
+1. **Modem SSR still stalls the notifier chain.** A modem firmware assert
+   (`ipa_hal.c:2393: IPA Assert ... IRQ_STTS: 0x01812080`) restarts the modem.
+   `ipa3_lcl_mdm_ssr_notifier_cb` then calls `ipa3_q6_pre_shutdown_cleanup`,
+   which waits on a Q6 that is already dead (`ipa3_send_cmd` has no timeout).
+   The 20 s notifier timeout now emits a WARN instead of a panic (P1/C7
+   mitigation works), but the workqueue does not return and the modem does not
+   recover.
+   Fix in `patches/kernel/motorola/msm-4.14.patch`: skip the IPA immediate
+   commands while `ipa3_ctx->is_ssr` is set, in the filter/route/flush cleanup
+   and `ipa3_table_dma_cmd`. Return 0, not an error: the caller `BUG()`s on
+   failure. This bounds the notifier and lets `ipacm` exit.
+2. **Shutdown can still hang.** `H` has two boots with no
+   `reboot: Restarting system`: init reaches
+   `Reboot monitor still running ... 270000/240000/210000 ms`, the screen is
+   dark, and the user long-presses power. Blocked tasks include `ipacm` in
+   `ipa3_table_dma_cmd` and `adsprpcd` in `fastrpc_file_free ->
+   fastrpc_internal_invoke`, both unbounded waits. The IPA guard above removes
+   the first; the same kernel patch sets `file_close` before the DSP release and
+   bounds that close-time invoke to 5 s, leaking the context if the ADSP never
+   answers. Hung-task and workqueue watchdogs are enabled so the next capture
+   names any remaining blocker instead of losing the stack.
+3. **P18 recurred once** on `H`: `page allocation failure: order:0` +
+   `ioctl ... returned -14` under a background Google-app load. The 16 MB
+   reserve did not prevent it; raised to 32 MB, still unverified.
+4. **P9 recurred** on `H`: the 3x/10 ms EEPROM retry is visibly active and still
+   returns `-22`; this is an EEPROM/I2C or calibration problem, not a retry
+   count.
+
+### Real fixes confirmed by these captures
+
+P1's panic mitigation (WARN, no `Kernel panic`), P2 (no suspend deadlock),
+P3/P4 (no Launcher/Settings crash), P5/P7/P15 (not observed), P6 (no
+`ACCESS_LOCAL_NETWORK` error), P12/P13 core behavior (no A2DP underrun;
+USB data/ADB work), P14 (battery prop flood gone), P19 (no SMS timestamp
+stack), P21/C1 (no `dexopt_chroot_setup` tombstone). C2 is intentionally gone.
+P20 did not reproduce: `mode_ringer=1` survived the captured reboots.
+
+### Still open after this pass
+
+- P11 Wi-Fi HAL `getUsableChannels`/`ApConfigUtil` empty-channel exception;
+  vendor HAL plus framework fallback.
+- P13 `limit_sink_enable` and dwc3 LPM log noise; no measured charging fault.
+- D6 key attestation `-10003`; keybox/TrickyStore only.
+- D8 no Wi-Fi RTT; D9 IMEI blank by design.
+- Vendor-only: gatekeeper/keymaster SIGABRT on shutdown, Widevine L1 TA load
+  failure, `vendor_qtelephony` missing Moto service, `chre` missing,
+  `aw8695_rtp.bin` missing, cnss-daemon invalid MAC, DaxService shutdown NPE,
+  MotoActions wakelock, flashlight camera-id callback mismatch. No source
+  project in this manifest for these; do not fake blobs.
+- Settings `SubSettings` ANR on G only (load 7.38, tethering binder stalls);
+  not reproduced on H. Needs a full ANR trace before a framework patch.
+
+### Security
+
+The `H` capture's `Settings.Secure` contains a TrickyStore keybox value copied
+from a public source. Do not share these bugreports externally unscrubbed and
+never commit or distribute the keybox; it is not Google-rooted and does not
+make Play Integrity pass.
 
 ---
 
@@ -440,7 +516,7 @@ File: `bugreports/bugreport-doha-CP2A.260605.016-2026-11-20-07-07-57.zip`.
   (tracked in `docs/TODO.md`).
 
 ## P20 — Sound profile returns to "General" (ringing) after reboot
-**Status:** open, needs a capture. **Severity:** medium (user-visible, silent alarms/calls risk).
+**Status:** not reproduced in the Dec-4/Dec-8 captures; still needs a targeted pair. **Severity:** medium (user-visible, silent alarms/calls risk).
 **Summary:** set the phone to **Vibrate**, reboot, and it comes back on **General / ring**. This
 tree has no LineageOS System Profiles (`class ProfileManager` is absent from `frameworks/base`),
 so the setting involved is the ringer mode, `Settings.Global.MODE_RINGER`
@@ -474,7 +550,7 @@ Note: the workspace cannot take this capture itself — `bugreportz` is refused 
 when handed the port from the main screen instead of the pairing dialog.
 
 ## P21 — Pre-reboot dexopt aborts on every update (4 tombstones)
-**Status:** open, needs a decision. **Severity:** medium (first boot after an update recompiles on demand).
+**Status:** fixed in code (`patches/art.patch`); no abort in the Dec captures. **Severity:** medium (first boot after an update recompiles on demand).
 **Summary:** all four tombstones in capture F (2026-11-27 14:25) are the same native abort:
 
 ```
@@ -505,7 +581,7 @@ pays the compile on first boot instead — the "feels slow after updating" sympt
   sit in `dex2oat`; no new tombstone in `/data/tombstones` after an update.
 
 ## P22 — `persist.debug.wfd.enable` rejected: Wi-Fi Display flag never applied
-**Status:** open, code-fix identified. **Severity:** low/medium (casting).
+**Status:** fix restored after a patch-regression; device-unverified. **Severity:** low/medium (casting).
 **Summary:** capture F, boot 2.129 s: `init: Do not have permissions to set
 'persist.debug.wfd.enable' to '1' in property file '/vendor/build_doha.prop': SELinux permission
 check failed (source_context=u:r:vendor_init ...)`. The Motorola vendor prop file sets it, but
@@ -513,13 +589,15 @@ check failed (source_context=u:r:vendor_init ...)`. The Motorola vendor prop fil
 Display support is decided without it.
 **Fix:** set it from the system side instead — `PRODUCT_PROPERTY_OVERRIDES +=
 persist.debug.wfd.enable=1` in `patches/device/motorola/amogus_doha.patch` (or `targets.patch`),
-which writes `/system/build.prop` as `init`.
+which writes `/system/build.prop` as `init`. The hunk was first added in `0061d76`, then lost when
+`8ac868d` regenerated the binary device patch; the Dec-8 boot still shows the vendor refusal.
+It is restored together with the `ro.product.bevice` deletion below.
 - [ ] After flashing: `getprop persist.debug.wfd.enable` is `1`, and the boot log has no
   "Do not have permissions to set 'persist.debug.wfd.enable'".
 - [ ] Enable "Wireless display" in Cast/Screen cast; the device advertises over Wi-Fi Display.
 
 ## P23 — Vendor prop typo `ro.product.bevice`
-**Status:** open, cosmetic. **Severity:** none (log noise only).
+**Status:** fix restored with P22; device-unverified. **Severity:** none (log noise only).
 **Summary:** same vendor prop file sets `ro.product.bevice` (missing `d`), which SELinux also
 rejects. It never had an effect; the property that matters, `ro.product.device`, comes from the
 device tree.

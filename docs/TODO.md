@@ -8,7 +8,25 @@ kernel `4.14.357-openela+ #16`).
 
 ## Open, being investigated
 
-
+- [ ] **Dolby prebuilt APK NPE / DaxUI button.** `daxService.apk` releases a
+  null `AudioEffect` in its shutdown receiver, and DaxUI's power button state is
+  still unreliable. Both are inside prebuilt APKs from
+  `vendor/motorola-dolby`; fixing them needs Java + apktool/baksmali, which this
+  workspace does not have. Do not replace the apps with stubs.
+- [ ] **IPA ioctl hardening (security review, pre-existing).** The vendor IPA
+  ioctl handlers trust `num_rules`/`num_hdrs`/`msg_len` and multiply them
+  without overflow checks (V2 rule/header handlers); `table_entries + 1` can
+  truncate to `uint16_t`; the NAT/IPv6CT DMA mmap can outlive
+  `dma_free_coherent`; and init/table-DMA/delete lack one serializing lock.
+  These are independent of the SSR guard, need a separate reviewed patch and
+  an ioctl fuzz test, and are not introduced by it. Do not ship a blind edit.
+- [ ] **Modem SSR / shutdown hang.** The IPA notifier no longer waits on a dead Q6,
+  and `fastrpc_file_free` now bounds its close-time ADSP invoke to 5 s
+  (`patches/kernel/motorola/msm-4.14.patch`). Both are device-unverified. Verify
+  with hotspot on, force a modem SSR, shut down 5x: no
+  `Subsys notifier chain ... too long`, no `Reboot monitor still running`,
+  and the Dec-8 `hardware_reset` must not recur. If it does, capture the new
+  hung-task/watchdog dump.
 - [ ] **Binder allocation failure fix is device-untested.** After the next flash,
   replay the 2026-11-26 16:52 load (camera + Chrome + Maps) and take a bugreport:
   `KERNEL LOG` must contain zero `binder: ... page allocation failure` and zero
