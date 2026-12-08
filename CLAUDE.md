@@ -75,6 +75,7 @@ Environment variables (pass as `-e NAME=value` under Docker):
 | `REPO_DEPTH` | unset | `repo init --depth`; needs servers to serve every pin |
 | `MANIFEST_URL` / `MANIFEST_BRANCH` | this clone / current branch | `repo init` source |
 | `VARIANT` | `userdebug` | `breakfast` variant; behaviorally same as `user` |
+| `DEV_BUILD` | `0` | `1` skips dexpreopt/R8 and trims debug info; adds `-dev`; never release |
 | `ZIP_DIR` | `<source parent>/zips` | Shared by all variants — images are suffixed |
 | `DEBLOAT` | `0` | `1` drops optional crDroid extras, adds `-debloat` |
 | `OTA_CHANNEL` | from `DEBLOAT` | `standard`/`debloat`/`test` feed; `test` needs `DEBLOAT=0` |
@@ -84,12 +85,12 @@ Environment variables (pass as `-e NAME=value` under Docker):
 | `ADB_KEY` | unset | Test-only `adbkey.pub` (must start `QAAAA`); never distribute |
 | `FORCE_INSTALLCLEAN` | `0` | Force `mka installclean` even if no stale AudioFX APK is staged |
 
-Only `DEBLOAT`, `OTA_CHANNEL`, `SKIN_THROTTLE_C` and `READAHEAD_KB` are
+Only `DEV_BUILD`, `DEBLOAT`, `OTA_CHANNEL`, `SKIN_THROTTLE_C` and `READAHEAD_KB` are
 validated.
 
 Artifacts land as `<name>.zip`, `<name>-boot.img`, `<name>-dtbo.img`,
 `<name>-vbmeta.img`, `<name>.sha256sum`. `<name>` is
-`crDroidAndroid-17.0-<date>-amogus_doha-v13.1` plus `-debloat`/`-adbkey`.
+`crDroidAndroid-17.0-<date>-amogus_doha-v13.1` plus `-debloat`/`-dev`/`-adbkey`.
 
 There is **no test suite, linter, or CI**. Correctness is verified by
 building and flashing to real hardware; see "Status" in `README.md`. A failed
@@ -115,7 +116,7 @@ remote: crDroid's uses `fetch=".."`, which this repo spells out as
 
 `snippets/` — `crdroid.xml` and `lineage.xml` are copied from crDroid
 verbatim; keep them that way so rebases are a plain re-copy. `snippets/doha.xml`
-is ours: 28 SHA-pinned `local::doha` projects (device trees, vendor blobs,
+is ours: 28 `local::doha` projects (27 SHA-pinned, kernel on `beta`),
 kernel, HALs, the AOSPA `device/qcom/*` and `vendor/qcom/common`). It starts
 with two `<remove-project>` entries for the crDroid projects whose path doha
 takes over:
