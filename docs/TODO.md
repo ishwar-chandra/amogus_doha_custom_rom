@@ -13,6 +13,12 @@ kernel `4.14.357-openela+ #16`).
   still unreliable. Both are inside prebuilt APKs from
   `vendor/motorola-dolby`; fixing them needs Java + apktool/baksmali, which this
   workspace does not have. Do not replace the apps with stubs.
+- [ ] **ADSP RPC hardening (security review, pre-existing).** `get_args()` bounds
+  the page range by `map->size`/`map->buf->size` after DMA attachment, the
+  `ctxtable` lookup in the response callback races `context_free()`, and
+  `fastrpc_mmap_create()` compares `len` against `buf_page_size(len)` rather
+  than the real dma-buf length. Needs refcounting under `ctxlock` and a real
+  mapped-length check; not introduced by the close timeout.
 - [ ] **IPA ioctl hardening (security review, pre-existing).** The vendor IPA
   ioctl handlers trust `num_rules`/`num_hdrs`/`msg_len` and multiply them
   without overflow checks (V2 rule/header handlers); `table_entries + 1` can
