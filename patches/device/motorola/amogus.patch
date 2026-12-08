@@ -215,8 +215,10 @@ index 879062c..68119e6 100644
 +
 +# Keep a page reserve so order-0 allocations on the binder copy-to-user path
 +# do not fail when the device is under memory pressure (2026-11-26 bugreport).
++# 16384 still let one order-0 allocation fail on the 2026-12-08 capture, so
++# raise the reserve; verify against the camera+Chrome load before calling it fixed.
 +on init
-+    write /proc/sys/vm/min_free_kbytes 16384
++    write /proc/sys/vm/min_free_kbytes 32768
 diff --git a/sepolicy/file.te b/sepolicy/file.te
 index 4e0bc64..20473d5 100644
 --- a/sepolicy/file.te

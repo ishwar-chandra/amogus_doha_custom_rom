@@ -136,4 +136,16 @@ index d9e7cdca..2c202bdd 100644
 +
      <EncoderOutputFileFormat name="3gp" />
      <EncoderOutputFileFormat name="mp4" />
+
+diff --git a/conf_files/trinket/media_codecs.xml b/conf_files/trinket/media_codecs.xml
+--- a/conf_files/trinket/media_codecs.xml
++++ b/conf_files/trinket/media_codecs.xml
+@@ -118,6 +118,7 @@
+ <MediaCodecs>
+     <Include href="media_codecs_google_audio.xml" />
+     <Include href="media_codecs_google_telephony.xml" />
++    <Include href="media_codecs_dolby_audio.xml" />
+     <Settings>
+         <Setting name="max-video-encoder-input-buffers" value="11" />
+     </Settings>
  
