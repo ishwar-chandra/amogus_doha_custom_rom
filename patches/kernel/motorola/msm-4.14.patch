@@ -1,0 +1,153 @@
+diff --git a/arch/arm64/configs/vendor/amogus_defconfig b/arch/arm64/configs/vendor/amogus_defconfig
+index 613fd4f..617abaa 100644
+--- a/arch/arm64/configs/vendor/amogus_defconfig
++++ b/arch/arm64/configs/vendor/amogus_defconfig
+@@ -5476,8 +5476,9 @@ CONFIG_CC_HAS_SANCOV_TRACE_PC=y
+ #
+ # CONFIG_SOFTLOCKUP_DETECTOR is not set
+ # CONFIG_PANIC_ON_RECURSIVE_FAULT is not set
+-# CONFIG_DETECT_HUNG_TASK is not set
+-# CONFIG_WQ_WATCHDOG is not set
++CONFIG_DETECT_HUNG_TASK=y
++CONFIG_DEFAULT_HUNG_TASK_TIMEOUT=120
++CONFIG_WQ_WATCHDOG=y
+ # CONFIG_PANIC_ON_OOPS is not set
+ CONFIG_PANIC_ON_OOPS_VALUE=0
+ CONFIG_PANIC_TIMEOUT=5
+diff --git a/drivers/platform/msm/ipa/ipa_v3/ipa.c b/drivers/platform/msm/ipa/ipa_v3/ipa.c
+index 372e762..8e4d5a0 100644
+--- a/drivers/platform/msm/ipa/ipa_v3/ipa.c
++++ b/drivers/platform/msm/ipa/ipa_v3/ipa.c
+@@ -3671,7 +3671,12 @@ static int ipa3_q6_clean_q6_flt_tbls(enum ipa_ip_type ip,
+ 	}
+ 
+ 	IPADBG("Sending %d descriptors for flt tbl clearing\n", num_cmds);
+-	retval = ipa3_send_cmd(num_cmds, desc);
++	if (atomic_read(&ipa3_ctx->is_ssr)) {
++		IPADBG("SSR: skipping flt immediate command\n");
++		retval = 0;
++	} else {
++		retval = ipa3_send_cmd(num_cmds, desc);
++	}
+ 	if (retval) {
+ 		IPAERR("failed to send immediate command (err %d)\n", retval);
+ 		retval = -EFAULT;
+@@ -3804,7 +3809,12 @@ static int ipa3_q6_clean_q6_rt_tbls(enum ipa_ip_type ip,
+ 	++num_cmds;
+ 
+ 	IPADBG("Sending 1 descriptor for rt tbl clearing\n");
+-	retval = ipa3_send_cmd(num_cmds, desc);
++	if (atomic_read(&ipa3_ctx->is_ssr)) {
++		IPADBG("SSR: skipping rt immediate command\n");
++		retval = 0;
++	} else {
++		retval = ipa3_send_cmd(num_cmds, desc);
++	}
+ 	if (retval) {
+ 		IPAERR("failed to send immediate command (err %d)\n", retval);
+ 		retval = -EFAULT;
+@@ -3930,7 +3940,12 @@ static int ipa3_q6_clean_q6_tables(void)
+ 	++num_cmds;
+ 
+ 	IPADBG("Sending 1 descriptor for tbls flush\n");
+-	retval = ipa3_send_cmd(num_cmds, desc);
++	if (atomic_read(&ipa3_ctx->is_ssr)) {
++		IPADBG("SSR: skipping flush immediate command\n");
++		retval = 0;
++	} else {
++		retval = ipa3_send_cmd(num_cmds, desc);
++	}
+ 	if (retval) {
+ 		IPAERR("failed to send immediate command (err %d)\n", retval);
+ 		retval = -EFAULT;
+diff --git a/drivers/platform/msm/ipa/ipa_v3/ipa_nat.c b/drivers/platform/msm/ipa/ipa_v3/ipa_nat.c
+index 0976f34..670fb89 100644
+--- a/drivers/platform/msm/ipa/ipa_v3/ipa_nat.c
++++ b/drivers/platform/msm/ipa/ipa_v3/ipa_nat.c
+@@ -1944,6 +1944,12 @@ int ipa3_table_dma_cmd(
+ 
+ 	IPADBG("In\n");
+ 
++	/* The modem is resetting; its Q6 cannot ACK a TABLE_DMA command. */
++	if (atomic_read(&ipa3_ctx->is_ssr)) {
++		IPADBG("SSR: skipping table DMA immediate command\n");
++		return 0;
++	}
++
+ 	if (!sram_compatible)
+ 		dma->mem_type = 0;
+ 
+diff --git a/drivers/char/adsprpc.c b/drivers/char/adsprpc.c
+index 3acba48..6751e3b 100644
+--- a/drivers/char/adsprpc.c
++++ b/drivers/char/adsprpc.c
+@@ -2014,6 +2014,7 @@ static int fastrpc_internal_invoke(struct fastrpc_file *fl, uint32_t mode,
+ 	struct smq_invoke_ctx *ctx = NULL;
+ 	struct fastrpc_ioctl_invoke *invoke = &inv->inv;
+ 	int err = 0, cid = -1, interrupted = 0;
++	bool timed_out = false;
+ 	struct timespec64 invoket = {0};
+ 	int64_t *perf_counter = NULL;
+ 	bool pm_awake_voted;
+@@ -2087,10 +2088,22 @@ static int fastrpc_internal_invoke(struct fastrpc_file *fl, uint32_t mode,
+ 		goto bail;
+  wait:
+ 	fastrpc_pm_relax(&pm_awake_voted, gcinfo[cid].secure);
+-	if (kernel)
+-		wait_for_completion(&ctx->work);
+-	else
++	if (kernel) {
++		if (fl->file_close) {
++			if (!wait_for_completion_timeout(&ctx->work,
++					msecs_to_jiffies(5000))) {
++				pr_err("adsprpc: %s: kernel invoke timed out during close for %s\n",
++					__func__, current->comm);
++				timed_out = true;
++				err = -ETIMEDOUT;
++				goto bail;
++			}
++		} else {
++			wait_for_completion(&ctx->work);
++		}
++	} else {
+ 		interrupted = wait_for_completion_interruptible(&ctx->work);
++	}
+ 
+ 	pm_awake_voted = ctx->pm_awake_voted;
+ 	VERIFY(err, 0 == (err = interrupted));
+@@ -2113,10 +2126,13 @@ static int fastrpc_internal_invoke(struct fastrpc_file *fl, uint32_t mode,
+ 		goto bail;
+ 
+ bail:
+-	if (ctx && interrupted == -ERESTARTSYS)
++	if (ctx && timed_out) {
++		/* ADSP may still own this context; leak it during close. */
++	} else if (ctx && interrupted == -ERESTARTSYS) {
+ 		context_save_interrupted(ctx);
+-	else if (ctx)
++	} else if (ctx) {
+ 		context_free(ctx);
++	}
+ 	if (fl->ssrcount != fl->apps->channel[cid].ssrcount)
+ 		err = ECONNRESET;
+ 
+@@ -3216,6 +3232,9 @@ static int fastrpc_file_free(struct fastrpc_file *fl)
+ 		return 0;
+ 	cid = fl->cid;
+ 
++	spin_lock(&fl->hlock);
++	fl->file_close = 1;
++	spin_unlock(&fl->hlock);
+ 	(void)fastrpc_release_current_dsp_process(fl);
+ 
+ 	spin_lock(&fl->apps->hlock);
+@@ -3227,9 +3246,6 @@ static int fastrpc_file_free(struct fastrpc_file *fl)
+ 		kfree(fl);
+ 		return 0;
+ 	}
+-	spin_lock(&fl->hlock);
+-	fl->file_close = 1;
+-	spin_unlock(&fl->hlock);
+ 	if (!IS_ERR_OR_NULL(fl->init_mem))
+ 		fastrpc_buf_free(fl->init_mem, 0);
+ 	fastrpc_context_list_dtor(fl);
