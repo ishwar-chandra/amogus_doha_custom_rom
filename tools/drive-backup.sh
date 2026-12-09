@@ -80,7 +80,7 @@ push_prereqs() {
       sudo apt-get -o DPkg::Lock::Timeout=900 update -qq
       sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq rclone restic
     fi
-    rclone lsd '${BACKUP_REMOTE%%:*}' >/dev/null
+    rclone lsd '${BACKUP_REMOTE%%:*}:' >/dev/null
   " || { echo "prereqs failed: is the Drive remote authorised? try: rclone config reconnect ${BACKUP_REMOTE%%:*}" >&2; exit 1; }
 }
 
