@@ -60,9 +60,9 @@ push_prereqs() {
     set -e
     mkdir -p ~/.config/rclone && mv ~/.rclone.conf.tmp ~/.config/rclone/rclone.conf
     chmod 600 ~/.config/rclone/rclone.conf
-    if ! command -v rclone >/dev/null || ! command -v zstd >/dev/null; then
+    if ! command -v rclone >/dev/null || ! command -v zstd >/dev/null || ! command -v restic >/dev/null; then
       sudo apt-get -o DPkg::Lock::Timeout=900 update -qq
-      sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq rclone zstd
+      sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq rclone zstd restic
     fi
     rclone lsd '${BACKUP_REMOTE%%:*}' >/dev/null
   " || { echo "prereqs failed: is the Drive remote authorised? try: rclone config reconnect ${BACKUP_REMOTE%%:*}" >&2; exit 1; }
@@ -136,21 +136,15 @@ if tmux has-session -t "$SESS" 2>/dev/null || tmux has-session -t publish 2>/dev
   echo "sessions finished $(date -u), starting backup"
 fi
 
+[ -n "${RESTIC_PASSWORD_FILE:-}" ] || [ -n "${RESTIC_PASSWORD:-}" ] \
+  || fail "missing restic passphrase (RESTIC_PASSWORD_FILE or RESTIC_PASSWORD)"
 rclone mkdir "$DEST" || fail "rclone mkdir $DEST failed"
-stream() {
-  local name=$1 dir=$2; shift 2
-  echo "[$(date -u +%H:%M)] uploading $name from $dir..."
-  tar -C "$dir" -cf - "$@" | zstd -T0 -3 |
-    rclone rcat --drive-chunk-size 128M "$DEST/$name" || fail "upload of $name failed"
-  echo "[$(date -u +%H:%M)] done $name"
-}
-
-[ -d "$CACHE/ccache" ] && stream ccache.tar.zst "$CACHE" ccache
-[ -d "$BUILD/src" ] || fail "missing $BUILD/src"
-stream src-tree.tar.zst "$BUILD" --exclude=src/out src
-[ "$SKIP_OUT" = 1 ] || [ ! -d "$BUILD/src/out" ] || stream out.tar.zst "$BUILD/src" out
-
-echo "=== remote listing ==="; rclone ls "$DEST" || true
+restic snapshots --no-lock >/dev/null 2>&1 || restic init || fail "restic init failed"
+exclude=()
+[ "$SKIP_OUT" = 1 ] && exclude=(--exclude 'src/out')
+restic backup --tag doha --one-file-system "${exclude[@]}" "$BUILD/src" "$CACHE/ccache" \
+  || fail "restic backup failed"
+restic snapshots --tag doha --compact | tail -5
 echo 0 > "$HOME/backup.exit"
 echo "=== backup done $(date -u) ==="
 BACKUP_SH
@@ -159,7 +153,7 @@ BACKUP_SH
   gcloud_ compute ssh "$NAME" --command "
     chmod +x \$HOME/doha-backup.sh
     tmux kill-session -t backup 2>/dev/null || true
-    tmux new-session -d -s backup \"DEST='$BACKUP_REMOTE' SKIP_OUT='$SKIP_OUT' BACKUP_WAIT='$BACKUP_WAIT' SESS='$SESSION' \$HOME/doha-backup.sh\"
+    tmux new-session -d -s backup \"RESTIC_REPOSITORY='${RESTIC_REPOSITORY:-rclone:gdrive:doha-backup/restic}' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass DEST='$BACKUP_REMOTE' SKIP_OUT='$SKIP_OUT' BACKUP_WAIT='$BACKUP_WAIT' SESS='$SESSION' \$HOME/doha-backup.sh\"
     sleep 2; tmux ls; tail -n 3 \$HOME/backup.log 2>/dev/null || true"
   echo "backup: streaming to $BACKUP_REMOTE in tmux 'backup' on $NAME"
   echo "watch:  gcloud compute ssh $NAME --zone $ZONE --command 'tail -f ~/backup.log'"
@@ -179,30 +173,22 @@ SKIP_OUT=${SKIP_OUT:-0}
 rm -f "$HOME/restore.exit"
 fail() { echo "restore FAILED: $*"; echo 1 > "$HOME/restore.exit"; exit 1; }
 
-echo "=== restore start $(date -u) src=$DEST skip_out=$SKIP_OUT ==="
+echo "=== restore start $(date -u) repo=$RESTIC_REPOSITORY skip_out=$SKIP_OUT ==="
 mkdir -p "$BUILD" "$CACHE"
-rclone ls "$DEST/src-tree.tar.zst" >/dev/null 2>&1 || fail "$DEST/src-tree.tar.zst not found"
+restic snapshots --tag doha --last 1 >/dev/null 2>&1 || fail "no restic snapshot on $RESTIC_REPOSITORY"
 
-restore_one() {
-  local name=$1 dir=$2
-  echo "[$(date -u +%H:%M)] restoring $name into $dir..."
-  rclone cat "$DEST/$name" | zstd -dc -T0 | tar -C "$dir" -xf - || fail "restore of $name failed"
-  echo "[$(date -u +%H:%M)] done $name"
-}
-
-rclone ls "$DEST/ccache.tar.zst" >/dev/null 2>&1 && restore_one ccache.tar.zst "$CACHE"
-restore_one src-tree.tar.zst "$BUILD"
-if [ "$SKIP_OUT" != 1 ] && rclone ls "$DEST/out.tar.zst" >/dev/null 2>&1; then
-  restore_one out.tar.zst "$BUILD/src"
-fi
+snap=$(restic snapshots --tag doha --last 1 --json | sed -n 's/.*"short_id":"\([0-9a-f]*\)".*/\1/p' | tail -1)
+[ -n "$snap" ] || fail "could not read the latest snapshot id"
+echo "restoring snapshot $snap..."
+restic restore "$snap" --target / || fail "restic restore failed"
 
 df -h "$BUILD" "$CACHE"
 echo 0 > "$HOME/restore.exit"
 echo "=== restore done $(date -u) ==="
 RESTORE_SH
   push_prereqs "$tmpd"
-  gcloud_ compute ssh "$NAME" --command "rclone ls '$BACKUP_REMOTE/src-tree.tar.zst' >/dev/null" \
-    || { echo "restore: $BACKUP_REMOTE/src-tree.tar.zst is not on the remote" >&2; exit 1; }
+  gcloud_ compute ssh "$NAME" --command "RESTIC_REPOSITORY='${RESTIC_REPOSITORY:-rclone:gdrive:doha-backup/restic}' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass restic snapshots --tag doha --last 1 >/dev/null" \
+    || { echo "restore: no doha snapshot on ${RESTIC_REPOSITORY:-rclone:gdrive:doha-backup/restic}" >&2; exit 1; }
   gcloud_ compute scp --quiet "$tmpd/doha-restore.sh" "$NAME:doha-restore.sh" >/dev/null
   gcloud_ compute ssh "$NAME" --command "
     chmod +x \$HOME/doha-restore.sh
