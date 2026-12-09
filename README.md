@@ -103,6 +103,10 @@ alive. `tools/drive-backup.sh` streams the synced source tree, `out/` and
 the ccache to Google Drive, and restores them onto a fresh VM:
 
 ```sh
+# once, with your own Google OAuth client (rclone's built-in one is deprecated):
+rclone authorize "drive" "$RCLONE_CLIENT_ID" "$RCLONE_CLIENT_SECRET"
+RCLONE_CLIENT_ID=... RCLONE_CLIENT_SECRET=... RCLONE_TOKEN='{...}' tools/drive-backup.sh auth
+
 tools/drive-backup.sh backup     # on a finished VM, before deleting it
 # ... tools/gcp-build.sh delete ...
 tools/gcp-build.sh create        # fresh VM

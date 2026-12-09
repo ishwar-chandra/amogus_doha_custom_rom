@@ -2,6 +2,7 @@
 # Stream the build tree of the GCP VM to personal Google Drive, or bring it back
 # onto a fresh VM, without touching tools/gcp-build.sh (the build/release chain).
 #
+#   tools/drive-backup.sh auth              # write the remote from your OAuth client
 #   tools/drive-backup.sh backup            # ccache + src-tree + out -> Drive
 #   BACKUP_WAIT=1 tools/drive-backup.sh backup   # wait for an active build first
 #   SKIP_OUT=1 tools/drive-backup.sh backup # skip out.tar.zst
@@ -15,6 +16,10 @@
 #
 #   RCLONE_CONF      local rclone.conf          (default: ~/.config/rclone/rclone.conf)
 #   BACKUP_REMOTE    rclone target directory    (default: gdrive:doha-backup/crdroid-17.0)
+#   RCLONE_CLIENT_ID / RCLONE_CLIENT_SECRET / RCLONE_TOKEN
+#                    `auth` only: your own Google OAuth client and the JSON from
+#                    `rclone authorize "drive" "$RCLONE_CLIENT_ID" "$RCLONE_CLIENT_SECRET"`
+#                    (rclone's built-in client is deprecated)
 #   BACKUP_WAIT=1    wait for tmux doha/publish to finish cleanly before uploading
 #   SKIP_OUT=1       do not upload/restore out.tar.zst (clean out/ rebuild)
 #   NAME/PROJECT/ZONE  VM to use (default: crdroid-build / customrom-514215 / asia-south1-a)
@@ -64,6 +69,42 @@ push_prereqs() {
 }
 
 case "${1:-}" in
+auth)
+  # Google has deprecated rclone's built-in client ID, so the remote must be
+  # created from your own OAuth client. Non-interactive: the token comes from
+  # `rclone authorize "drive" "$RCLONE_CLIENT_ID" "$RCLONE_CLIENT_SECRET"`,
+  # which prints a JSON object to paste into RCLONE_TOKEN.
+  # Anything not in the environment is asked for here, without echo, so the
+  # values are pasted into a prompt instead of sitting in shell history.
+  if [ -z "${RCLONE_CLIENT_ID:-}" ]; then
+    read -r -p 'Google OAuth client ID: ' RCLONE_CLIENT_ID
+  fi
+  if [ -z "${RCLONE_CLIENT_SECRET:-}" ]; then
+    read -rs -p 'Google OAuth client secret (hidden): ' RCLONE_CLIENT_SECRET; echo
+  fi
+  if [ -z "${RCLONE_TOKEN:-}" ]; then
+    read -rs -p 'Token JSON from rclone authorize (hidden): ' RCLONE_TOKEN; echo
+  fi
+  [ -n "$RCLONE_CLIENT_ID" ] || { echo "auth: client ID is empty" >&2; exit 1; }
+  [ -n "$RCLONE_CLIENT_SECRET" ] || { echo "auth: client secret is empty" >&2; exit 1; }
+  [ -n "$RCLONE_TOKEN" ] || { echo "auth: token is empty" >&2; exit 1; }
+  command -v rclone >/dev/null || { echo "auth: rclone is not installed" >&2; exit 1; }
+  remote=${BACKUP_REMOTE%%:*}
+  case $remote in ''|*[!A-Za-z0-9_-]*) echo "auth: bad remote in BACKUP_REMOTE: $BACKUP_REMOTE" >&2; exit 1 ;; esac
+  mkdir -p "$(dirname "$RCLONE_CONF")"
+  if [ -s "$RCLONE_CONF" ]; then
+    cp -p "$RCLONE_CONF" "$RCLONE_CONF.bak.$(date +%Y%m%d%H%M%S)" &&
+      echo "auth: kept the previous config as $RCLONE_CONF.bak.*"
+  fi
+  rclone --config "$RCLONE_CONF" config create "$remote" drive \
+    client_id "$RCLONE_CLIENT_ID" client_secret "$RCLONE_CLIENT_SECRET" \
+    scope drive token "$RCLONE_TOKEN" || { echo "auth: rclone config create failed" >&2; exit 1; }
+  rclone --config "$RCLONE_CONF" lsd "$remote:" >/dev/null \
+    || { echo "auth: the token cannot list $remote: (revoked or wrong account?)" >&2; exit 1; }
+  echo "auth: $remote configured in $RCLONE_CONF"
+  rclone --config "$RCLONE_CONF" mkdir "$BACKUP_REMOTE" &&
+    echo "auth: $BACKUP_REMOTE ready for backup" ;;
+
 backup)
   need_vm backup
   case $BACKUP_WAIT in 0|1) ;; *) echo "BACKUP_WAIT must be 0 or 1" >&2; exit 1 ;; esac

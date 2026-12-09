@@ -312,6 +312,20 @@ Google Cloud project `gen-lang-client-0544155453` and that app is still in
   **In production** (Google then shows an "unverified app" warning, which is
   acceptable for a personal client).
 
+To write the remote from your own OAuth client without the interactive menu
+(rclone's built-in client is deprecated), get a token once and let `auth`
+create the entry:
+
+```sh
+rclone authorize "drive" "$RCLONE_CLIENT_ID" "$RCLONE_CLIENT_SECRET"   # prints JSON
+
+RCLONE_CLIENT_ID=... RCLONE_CLIENT_SECRET=... RCLONE_TOKEN='{...}' \
+  tools/drive-backup.sh auth
+```
+
+`auth` backs up any existing `RCLONE_CONF`, creates `[gdrive]`, and fails
+loudly when the token cannot list the remote.
+
 `build.sh`/`gcp-build.sh` never depend on Drive: a failed backup leaves the
 release and OTA update intact, and `tools/drive-backup.sh backup` can be re-run at
 any time while the VM still exists.
