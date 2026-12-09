@@ -1,8 +1,9 @@
 # crDroid 13 (Android 17) for the Moto G8 Plus (amogus_doha)
 
-This repo has everything needed to rebuild our unofficial **crDroid 13
-(Android 17)** ROM for the **Motorola Moto G8 Plus** (`doha`, XT2019-1/2,
-Snapdragon 665). In the source tree the device is called **`amogus_doha`**.
+This repo has everything needed to rebuild **crDroid 13 (Android 17)** for the
+**Motorola Moto G8 Plus** (`doha`, XT2019-1/2, Snapdragon 665), maintained by
+**Ishwar Chandra** ([@ishwar-chandra](https://github.com/ishwar-chandra)). In
+the source tree the device is called **`amogus_doha`**.
 
 The repo has three parts:
 
@@ -179,11 +180,11 @@ clone: from `performance-tuning` they build that branch, and from
    file.
 
 The output is
-`~/doha/zips/crDroidAndroid-17.0-<date>-amogus_doha-v13.2.zip`, next to
-`crDroidAndroid-17.0-<date>-amogus_doha-v13.2-boot.img`, `-dtbo.img` and
+`~/doha/zips/crDroid-doha-<date>.zip`, next to
+`crDroid-doha-<date>-boot.img`, `-dtbo.img` and
 `-vbmeta.img`, plus the zip's `.sha256sum` file. The
 copies are worth keeping: crDroid's `bacon` renames the OTA zip in `out/`
-to that `crDroidAndroid-*.zip` name and deletes the target-files
+to that `crDroid-doha-*.zip` name and deletes the target-files
 intermediates it was built from, so `build.sh` takes the images straight
 out of `out/target/product/amogus_doha/` and keeps a real copy of every
 build. A second build on the same day replaces that day's files in
@@ -311,7 +312,7 @@ boot/dtbo/vbmeta and sideloads the zip.
    way.
 2. Boot into recovery. Do a factory reset (**Factory reset → Format
    data**) when coming from another ROM. Then choose **Apply update →
-   Apply from ADB** and run `adb sideload crDroidAndroid-17.0-*.zip`.
+   Apply from ADB** and run `adb sideload crDroid-doha-*.zip`.
 3. When the install finishes, recovery asks whether you want to install
    additional packages. To add Google apps, answer **Yes** (recovery
    restarts on the new slot) and follow [Google apps](#google-apps).
@@ -323,7 +324,7 @@ on USB debugging, authorize the computer, and run
 ```sh
 adb reboot sideload-auto-reboot
 adb wait-for-sideload
-adb sideload crDroidAndroid-17.0-*.zip
+adb sideload crDroid-doha-*.zip
 ```
 
 With `sideload-auto-reboot`, recovery skips the additional-zip prompt
@@ -1164,6 +1165,39 @@ errors (the vendor keymaster refuses attestation; TrickyStore plus a user keybox
 route), the vendor supplicant's `setBtCoexistenceMode` service-specific exception (the stock
 supplicant lacks the Android 17 AIDL method), and Passpoint null-OSU/DHCP logs (network
 conditions, not errors).
+
+### 2026-12-10 bugreport follow-ups
+
+The 02:26 capture is the first one on the 2026-12-09 build (kernel `#2` of
+2026-12-09). No ANR, Java crash, watchdog or kernel fault; the two
+`Fatal signal 6` lines are `gatekeeper@1.0`/`keymaster@4.1` aborting during
+the *previous* shutdown, in `sig_handler` → `~Gatekeeper` → `RefBase`
+("strong count 2 deleted"), a vendor HAL bug with no source project here.
+`bootreason=reboot` — the software restart that used to fail after a hotspot
+hang worked. Two kit fixes came out of it:
+
+**MotoActions wakelock** (`patches/hardware/motorola.patch`).
+`MotoActionsService` took `PARTIAL_WAKE_LOCK 'MotoActions:WakeLock'` on
+`ACTION_SCREEN_ON` and released it only on `ACTION_SCREEN_OFF`; the capture
+showed it held from boot. The display already holds wakefulness while on, so
+the lock is redundant, and a missed screen-off broadcast blocks suspend
+forever. Removed, in the same `hardware/motorola` patch that disables
+`libqsap_shim`.
+
+**MotoExt telephony service** (`patches/device/qcom/sepolicy.patch`).
+`vendor_qtelephony` (the MotoExt app, uid 10259) was denied `find` on
+`motoexttelephony` and `moto_ext_telephony.registry`; both are unlabeled
+Binder names, so they resolve to `default_android_service`. The app logged
+`MotoExtTM: moto ext telephony registry not ready` 38 times and Settings →
+About phone reported `getPrimaryImei` unsupported. One allow in
+`device/qcom/sepolicy`'s `qtelephony.te`. Device-unverified.
+
+Left alone: Dolby's DaxUI probes `hal_dms_hwservice` and is denied 61 times;
+`daxService` is the client that matters and the DAP effect is `Active`, so
+widening platform-app access to a vendor HAL would only lose a boundary.
+`vendor_location` is denied `find` on `fwk_sensor_service` 6 times with no
+observed failure; that type is system-private, so a vendor rule cannot
+reference it.
 
 ### 2026-12-09 bugreport follow-ups
 

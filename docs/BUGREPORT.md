@@ -24,8 +24,10 @@ Capture E: `bugreports/bugreport-doha-CP2A.260605.016-2026-11-26-18-14-59.zip`,
 build 2026-11-20 (`ro.build.date=Fri Nov 20 02:13:41 UTC 2026`, kernel `#7` Nov 20),
 boot reason `reboot`, no panic. It produced P18/P19 and refreshed P11 and C1.
 
-The table below is the historical 2026-11-26 view. For the current 2026-12-04/08
-evidence, see "Capture G/H" near the end of this file.
+The table below is the historical 2026-11-26 view. For the current
+2026-12-04/08 evidence, see "Capture G/H" near the end of this file; the
+newest evidence is "Capture J" (2026-12-10, first capture on the 2026-12-09
+build).
 
 ## Status at a glance
 
@@ -374,6 +376,117 @@ Everything else matches the open list above: P11, P13, D6 `-10003`, D8
 `wifirtt`, the G-only Settings ANR (not reproduced here), vendor-only HAL
 items, and the app-side/permission lines the scanner groups under
 `resource-missing`/`service-missing` (dump artifacts, no GApps).
+
+## Capture J — 2026-12-10 02:26, first capture on the 2026-12-09 build
+
+`bugreports/bugreport-doha-CP2A.260605.016-2026-12-10-02-26-36.zip`. Kernel
+`4.14.357-openela+ #2 SMP PREEMPT Wed Dec 9 18:54:03 UTC 2026` — the build
+whose `out/` was snapshotted to Drive on 2026-12-09 19:06, so this is the
+first capture on it. Uptime 5 min, USB powered at 58 %, 31.5 °C, both SIMs
+present, USB tethering **not** used.
+
+`tools/bugreport-scan.py` reports two crash signatures only:
+`Fatal signal 6 in tid 780 (gatekeeper@1.0-)` and `tid 739
+(keymaster@4.1-s)`, both at 02:20:51 — i.e. during the shutdown of the
+previous session, 40 s before this boot. No ANR, no Java
+`FATAL EXCEPTION`, no watchdog, no kernel oops/panic, no `task hung`.
+
+`bootreason=reboot`, not `hardware_reset`: the software reboot the owner
+previously could not perform after a hotspot hang **worked** this time. No
+tethering was exercised, so this does not retest the hotspot hang itself.
+
+### Shutdown aborts (recurring, vendor-only)
+
+`~/dmesg` names the cause precisely: `RefBase: object … with strong count 2
+deleted. Double owned?`, then `abort` in `~Gatekeeper()` /
+`~Keymaster()` called from `sig_handler(int)` — the vendor HALs delete their
+singleton from their own signal handler while the HIDL registration still
+owns it. Both abort on every shutdown. The saved `tombstone_00/01` in
+`/data/tombstones` are still the 2026-11-28 copies (no new file can be
+written while the system is going down: `crash_dump helper crashed or
+stopped`). Consequence is shutdown latency, not data loss; no source
+project in this manifest builds either HAL.
+
+The same shutdown hit Android's 10 s budget:
+`init: powerctl_shutdown_time_ms:10040:0` followed by `sysrq: Terminate All
+Tasks`, with `shutdown_system_server` 7.8 s, `shutdown_activity_manager`
+5.5 s, `shutdown_radio` 1.6 s. That is the "restart takes forever" symptom
+even on a clean reboot; ~40 `EXT4-fs (loopN): errors=remount-ro for active
+namespaces on umount` lines (APEX) are the visible cost. The final
+`blk_cleanup_queue` WARNING from `init` after `sysrq` is harmless.
+
+The diagnostic instrumentation from `de2b8cb` is confirmed live in this
+kernel: `CONFIG_DETECT_HUNG_TASK=y`,
+`CONFIG_DEFAULT_HUNG_TASK_TIMEOUT=120`, `CONFIG_WQ_WATCHDOG=y`, plus the
+IPA SSR guards and the 5 s fastrpc close timeout. A future hotspot hang
+should now name its blocker instead of losing the stack.
+
+### SELinux denials that are new or grew
+
+219 denials (`permissive=0`), three clusters worth knowing:
+
+- **61× Dolby**: `platform_app_36` (DaxUI) denied `find` on
+  `hal_dms_hwservice` for `vendor.dolby.hardware.dms::IDms`. The app probes
+  the HAL directly and falls back to `daxService`; Dolby still works —
+  `dms@2.0` is up, `"DAP"; Music Effect? yes; Disabled; Active`, and
+  `DlbDapEndpointParamCache` commits per-device parameter sets. Leave the
+  deny in place: platform apps should not reach vendor HALs directly.
+- **38× Moto telephony**: `vendor_qtelephony` (uid 10259, the MotoExt
+  app) denied `find` on `motoexttelephony` and
+  `moto_ext_telephony.registry`; both names fall under
+  `default_android_service`, so no vendor `service_contexts` entry labels
+  them. User-visible fallout: `MotoExtTM: moto ext telephony registry not
+  ready`, and Settings → About phone logs
+  `ImeiPreference: PrimaryImei not available` /
+  `UnsupportedOperationException` from `ITelephony.getPrimaryImei`. AOSP
+  telephony is unaffected (calls/SMS/LTE work); only the Moto extension and
+  the IMEI row are. **Fixed in code** (2026-12-10):
+  `allow vendor_qtelephony default_android_service:service_manager find;`
+  in `patches/device/qcom/sepolicy.patch`; applies to the pinned revision,
+  build-unverified.
+- **6× location**: `vendor_location` denied `find` on
+  `android.frameworks.sensorservice.ISensorManager/default`
+  (`fwk_sensor_service`). Bounded: no location failure observed.
+
+Benign remainder: `init` `sys_ptrace` (crash_dump), `installd` `quotaget`
+on firmware/fsg/bt_firmware, camera HAL reading `default_prop`, and
+`isolated_app` `content_capture` (screenshot pipeline).
+
+### Memory pressure at boot
+
+`page allocation failure: order:0 GFP_HIGHUSER_MOVABLE` from a
+`binder:4190_1` thread in `cpuset=background` (the P18 family), and
+`pswpout 657897` / `pswpin 309454` pages in 5 minutes with zram0 = 4 GiB.
+It matches `ProcessRecord{… com.google.android.apps.photos/u0a312} 4070
+refused to die` (30×, an `am_wtf`): the old Photos process was
+uninterruptible long enough for AM to abandon the restart. Transient
+first-boot-under-GMS load, not a leak — no growth pattern in this capture.
+
+### Other observations
+
+- `org.lineageos.settings.device` (the device-parts app) holds a
+  `PARTIAL_WAKE_LOCK 'MotoActions:WakeLock'` acquired at boot and not
+  released by capture time, while registered for the `ChopChop Wakeup` and
+  `ltr2568 Proximity Sensor Wakeup` sensors. It is taken on
+  `ACTION_SCREEN_ON` and released on `ACTION_SCREEN_OFF`, which buys nothing
+  while the display is on and blocks suspend if the screen-off broadcast is
+  missed. **Fixed in code** (2026-12-10): the lock is removed in
+  `patches/hardware/motorola.patch`.
+- `msys` (GMS Tigon) logs 29 `getaddrinfo(): No address associated with
+  hostname`; GMS-side, network was otherwise healthy.
+- `kqaf` 1500× `Previous channel {0} was garbage collected …` is
+  `com.google.android.gms.ui` leaking gRPC `ManagedChannel`s — app bug.
+- Kernel: `i2c_geni 4a84000.i2c: i2c error :-107` ×2 at boot,
+  `msm_rpm_flush_requests: more than 24 requests are buffered`,
+  `dwc3 … Unable to dequeue while in LPM` (P13), and in the previous
+  boot's `last_kmsg` something probed `/vendor` (`mmcblk0p77`) as
+  SDFAT/F2FS before falling back to erofs. All pre-existing noise.
+- Unchanged known items: P11 `ApConfigUtil` empty channel, D6 `-10003`
+  (2 app UIDs), D8 `wifirtt`, Widevine `LoadLevel1 … Falling Back to L3`,
+  `VendorCaps`/`StandardCaps` codec-cap queries, `TransitionChain`
+  collection warnings.
+- The `BpfCoordinator` E2BIG fix could not be exercised: no tethering in
+  this capture, so the new one-shot log line is absent by design.
 
 ---
 

@@ -1,8 +1,46 @@
 # Changelog
 
 Unofficial crDroid 13.1 (Android 17) for the Motorola Moto G8 Plus (`doha`,
-in-tree device `amogus_doha`). One section per build; the date in the heading is
-what `tools/gcp-build.sh release` matches to fill the GitHub release notes.
+in-tree device `amogus_doha`), maintained by **Ishwar Chandra**
+([@ishwar-chandra](https://github.com/ishwar-chandra)). One section per build;
+the date in the heading is what `tools/gcp-build.sh release` matches to fill the
+GitHub release notes.
+
+## 2026-12-10 (released)
+
+Fixes from the 2026-12-10 bugreport (first capture on the 2026-12-09 build) and
+release housekeeping.
+
+- **Shorter artifact names.** `crDroidAndroid-17.0-<date>-amogus_doha-v13.2`
+  repeated the device and version in the zip, every image and the checksum
+  file. Artifacts are now `crDroid-doha-<date>[-debloat][-dev][-adbkey].zip`
+  with `-boot.img`, `-dtbo.img`, `-vbmeta.img` and `.sha256sum` beside them.
+  `build.sh` takes the date from crDroid's own zip name, so the artifact date
+  still matches the build date baked into the ROM.
+- **MotoActions no longer holds a partial wakelock while the screen is on.**
+  `MotoActionsService` acquired `MotoActions:WakeLock` on every
+  `ACTION_SCREEN_ON` and released it only on `ACTION_SCREEN_OFF`; the display
+  already keeps the device awake, so the lock bought nothing and a missed
+  screen-off broadcast could block suspend indefinitely. The capture showed it
+  held from boot. Removed in `patches/hardware/motorola/MotoActions.patch`,
+  which already carried the `libqsap_shim` disable.
+- **Moto extension telephony service reachable.** `vendor_qtelephony` (the
+  MotoExt app) was denied `find` on `motoexttelephony` and
+  `moto_ext_telephony.registry`, both unlabeled (`default_android_service`).
+  Logcat said `MotoExtTM: moto ext telephony registry not ready` and Settings →
+  About phone reported `getPrimaryImei` unsupported. One labeled allow in
+  `patches/device/qcom/sepolicy.patch`. Device-unverified.
+- **Release notes carry a change list.** `release_notes` now copies the
+  CHANGELOG section for the tag date into the GitHub release, and the notes name
+  the maintainer instead of calling the build "unofficial".
+
+Known issues: the two `gatekeeper@1.0` / `keymaster@4.1` SIGABRTs at shutdown
+are vendor HALs deleting their singleton from `sig_handler`; no source project
+in this manifest builds them. Shutdown spends the full 10 s budget
+(`powerctl_shutdown_time_ms:10040`), mostly `system_server`. P9 EEPROM reads,
+P11 Wi-Fi HAL channel query, P13 USB log noise, D6 attestation, D8 RTT, D9 IMEI
+and the vendor-only HAL blobs are unchanged. Dolby's DaxUI keeps probing
+`hal_dms_hwservice` and is denied by design; daxService drives the HAL.
 
 ## 2026-12-08 (unreleased)
 
