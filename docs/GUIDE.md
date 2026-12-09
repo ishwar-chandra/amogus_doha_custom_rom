@@ -156,11 +156,11 @@ In `ZIP_DIR` (VM: `/mnt/build/zips`):
 
 | File | What |
 | --- | --- |
-| `crDroidAndroid-17.0-<date>-amogus_doha-v13.2.zip` | flashable OTA |
-| `crDroidAndroid-...-boot.img` | kernel + recovery ramdisk |
-| `crDroidAndroid-...-dtbo.img` | device tree overlay (touch in recovery on Tianma panels) |
-| `crDroidAndroid-...-vbmeta.img` | verity-disabled vbmeta |
-| `crDroidAndroid-...zip.sha256sum` | checksums for all four |
+| `crDroid-doha-<date>.zip` | flashable OTA |
+| `crDroid-doha-...-boot.img` | kernel + recovery ramdisk |
+| `crDroid-doha-...-dtbo.img` | device tree overlay (touch in recovery on Tianma panels) |
+| `crDroid-doha-...-vbmeta.img` | verity-disabled vbmeta |
+| `crDroid-doha-...zip.sha256sum` | checksums for all four |
 
 The zip keeps its versioned name; `build.sh` prefixes every image with the
 zip name so a standard and a debloat build can share `ZIP_DIR`.
@@ -189,7 +189,7 @@ Then boot recovery:
 
 1. **Factory reset → Format data** (required when coming from another ROM).
 2. **Apply update → Apply from ADB**, then:
-   `adb sideload crDroidAndroid-17.0-<date>-amogus_doha-v13.2.zip`
+   `adb sideload crDroid-doha-<date>.zip`
 3. When asked about additional packages, answer **No** for the vanilla test.
    **Reboot system now.**
 4. The first boot can take several minutes. Leave it alone.
@@ -199,7 +199,7 @@ Then boot recovery:
 ```sh
 adb reboot sideload-auto-reboot
 adb wait-for-sideload
-adb sideload crDroidAndroid-17.0-<date>-amogus_doha-v13.2.zip
+adb sideload crDroid-doha-<date>.zip
 ```
 
 This keeps data but **removes GApps** — re-sideload them in the same

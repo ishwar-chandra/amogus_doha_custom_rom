@@ -451,28 +451,44 @@ install_gh() {
 release_notes() {
   # One tag carries every variant built that day, so the notes list what is
   # actually in ZIP_DIR instead of deriving a single variant from the tag.
-  local variants="standard"
+  local variants="standard" changes=""
   ls "$ZIPS"/*-debloat*.zip >/dev/null 2>&1 && variants="standard + debloat"
+  # The tag date picks the CHANGELOG section, so a release says what changed
+  # instead of only how to flash. Body = lines until the next "## " heading.
+  local day=${TAG#crdroid-}
+  day=${day:0:4}-${day:4:2}-${day:6:2}
+  if [ -f "$MANIFEST/CHANGELOG.md" ]; then
+    changes=$(awk -v h="## $day" '
+      $0 ~ "^"h"( |$)" { f=1; next }
+      f && /^## / { exit }
+      f { print }
+    ' "$MANIFEST/CHANGELOG.md")
+  fi
   cat <<EOF
-Unofficial crDroid 13 (Android 17) for the Motorola Moto G8 Plus — device \`doha\`, tree \`amogus_doha\`.
+crDroid 13 (Android 17) for the Motorola Moto G8 Plus — device \`doha\`, tree \`amogus_doha\`.
+Maintained by **Ishwar Chandra** ([@ishwar-chandra](https://github.com/ishwar-chandra)).
 
 **Variants:** $variants · **branch:** $BRANCH · **manifest:** $(git -C "$MANIFEST" rev-parse --short HEAD 2>/dev/null || echo unknown)
+
+## What's new
+
+${changes:-See the repository CHANGELOG.md for this build.}
 
 ## Flash it
 
 The phone is A/B and recovery lives inside \`boot\`. Each zip has its own images, named after it:
-\`crDroidAndroid-*-boot.img\` for the standard build, \`crDroidAndroid-*-debloat-boot.img\` for the
+\`crDroid-doha-*-boot.img\` for the standard build, \`crDroid-doha-*-debloat-boot.img\` for the
 debloat build. Flash the images that match the zip you are going to sideload.
 
 1. Unlock the bootloader. From stock or another ROM, flash the images of this release:
    \`\`\`
-   fastboot flash boot  crDroidAndroid-*-boot.img
-   fastboot flash dtbo  crDroidAndroid-*-dtbo.img
-   fastboot flash vbmeta crDroidAndroid-*-vbmeta.img   # only if verification complains
+   fastboot flash boot  crDroid-doha-*-boot.img
+   fastboot flash dtbo  crDroid-doha-*-dtbo.img
+   fastboot flash vbmeta crDroid-doha-*-vbmeta.img   # only if verification complains
    \`\`\`
 2. Boot to recovery (power + volume down → Recovery).
 3. **Factory reset → Format data** when coming from another ROM or switching variants.
-4. **Apply update → Apply from ADB**, then \`adb sideload crDroidAndroid-*.zip\`.
+4. **Apply update → Apply from ADB**, then \`adb sideload crDroid-doha-*.zip\`.
 5. Reboot. First boot takes several minutes; the second is normal.
 
 ## Google apps (optional, not included)
@@ -488,7 +504,7 @@ arm64-17 official file there if that date has been superseded. MindTheGapps 17.0
 
 ## Checksums
 
-\`sha256sum -c crDroidAndroid-*.sha256sum\`
+\`sha256sum -c crDroid-doha-*.sha256sum\`
 
 Tested items, known issues and the untested checklist: see the repository README ("Status") and
 docs/BUGREPORT.md. Do not flash a zip from a different variant over this one without wiping data.
@@ -592,8 +608,10 @@ state)  [ -f "$EXIT" ] && echo "finished exit=$(cat "$EXIT")" || echo "no exit f
         tail -n 3 "$LOG" 2>/dev/null || true ;;
 
 verify) fail=0 newest="" latest_zip="" base=""
-        latest_zip=$(ls -t "$ZIPS"/crDroidAndroid-*.zip 2>/dev/null | head -1)
-        [ -n "$latest_zip" ] || { echo "no crDroidAndroid-*.zip in $ZIPS"; fail=1; }
+        # Never verify a test build: an -adbkey zip trusts the builder's key.
+        latest_zip=$(ls -t "$ZIPS"/crDroid-doha-*.zip 2>/dev/null |
+                     grep -v -e '-adbkey' | head -1)
+        [ -n "$latest_zip" ] || { echo "no releaseable crDroid-doha-*.zip in $ZIPS"; fail=1; }
         base=${latest_zip%.zip}
         for f in boot dtbo vbmeta; do
           [ -e "$base-$f.img" ] || [ -e "$ZIPS/$f.img" ] ||

@@ -341,10 +341,15 @@ dest=${ZIP_DIR:-$(dirname "$SRC")/zips}
 zip=$(find "$product" -maxdepth 1 -name 'crDroidAndroid-*.zip' | sort | tail -1)
 [ -n "$zip" ] || { echo "No crDroidAndroid-*.zip in $product" >&2; exit 1; }
 built=$(basename "$zip" .zip)
+# crDroid's own name is crDroidAndroid-<android>-<date>-<device>-v<version>,
+# which repeats the device and the version in every image name. Keep only what
+# the file cannot say itself: brand, device, date, variant.
+date=$(printf '%s' "$built" | sed -n 's/^crDroidAndroid-[^-]*-\([0-9]\{8\}\)-.*/\1/p')
+[ -n "$date" ] || date=$(date -u +%Y%m%d)
 suffix=""
 [ "$DEBLOAT" = 1 ] && suffix="-debloat"
 [ "$DEV_BUILD" = 1 ] && suffix="$suffix-dev"
-name=$built${suffix}${ADB_KEY:+-adbkey}
+name=crDroid-doha-$date${suffix}${ADB_KEY:+-adbkey}
 mkdir -p "$dest"
 cp "$zip" "$dest/$name.zip"
 # Name the images after their zip, not plainly: a standard and a debloat build

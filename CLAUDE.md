@@ -90,7 +90,7 @@ validated.
 
 Artifacts land as `<name>.zip`, `<name>-boot.img`, `<name>-dtbo.img`,
 `<name>-vbmeta.img`, `<name>.sha256sum`. `<name>` is
-`crDroidAndroid-17.0-<date>-amogus_doha-v13.2` plus `-debloat`/`-dev`/`-adbkey`.
+`crDroid-doha-<date>` plus `-debloat`/`-dev`/`-adbkey`.
 
 There is **no test suite, linter, or CI**. Correctness is verified by
 building and flashing to real hardware; see "Status" in `README.md`. A failed
@@ -231,7 +231,7 @@ keep a fix in both places; delete the kit patch once `beta` carries it.
   `-samefile`/`IMAGES` logic.
 - crDroid version numbers and the Android version differ: branch `17.0` is
   crDroid **13.2**, and the zip is
-  `crDroidAndroid-17.0-<date>-amogus_doha-v13.2.zip`.
+  `crDroid-doha-<date>.zip`.
 - Removing a package from `PRODUCT_PACKAGES` does not shrink fixed
   partitions. `build.sh` runs `mka installclean` while a stale AudioFX APK
   is staged; `FORCE_INSTALLCLEAN=1` forces it. A module-level clean does not

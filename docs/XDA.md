@@ -81,9 +81,9 @@ DOWNLOAD
 
 
 
-• crDroidAndroid-17.0-<date>-amogus_doha-v13.1.zip — standard, everything crDroid ships
+• crDroid-doha-<date>.zip — standard, everything crDroid ships
 
-• crDroidAndroid-17.0-<date>-amogus_doha-v13.1-debloat.zip — same ROM without Game Space, floating windows, battery stats, MatLog, Twelve, Recorder and Glimpse
+• crDroid-doha-<date>-debloat.zip — same ROM without Game Space, floating windows, battery stats, MatLog, Twelve, Recorder and Glimpse
 
 
 
@@ -97,7 +97,7 @@ Check what you downloaded:
 
 [CODE]
 
-sha256sum -c crDroidAndroid-*.sha256sum
+sha256sum -c crDroid-doha-*.sha256sum
 
 [/CODE]
 
@@ -189,13 +189,13 @@ CLEAN FLASH (coming from stock or another ROM)
 
 # images are named after the zip: …-boot.img for standard, …-debloat-boot.img for debloat
 
-fastboot flash boot  crDroidAndroid-17.0-*-boot.img
+fastboot flash boot  crDroid-doha-*-boot.img
 
-fastboot flash dtbo  crDroidAndroid-17.0-*-dtbo.img
+fastboot flash dtbo  crDroid-doha-*-dtbo.img
 
 # only if verification complains; the anti-rollback warning is expected:
 
-# fastboot flash vbmeta crDroidAndroid-17.0-*-vbmeta.img --disable-verity --disable-verification
+# fastboot flash vbmeta crDroid-doha-*-vbmeta.img --disable-verity --disable-verification
 
 [/CODE]
 
@@ -211,7 +211,7 @@ fastboot flash dtbo  crDroidAndroid-17.0-*-dtbo.img
 
 [CODE]
 
-adb sideload crDroidAndroid-17.0-*.zip
+adb sideload crDroid-doha-*.zip
 
 [/CODE]
 

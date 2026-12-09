@@ -9,7 +9,7 @@ This repository is **not** an Android source tree: no `src/`, no app code, no te
 ## Project Overview
 
 - Manifest branch `17.0` is crDroid **13.2**, not Android 13. Artifacts read
-  `crDroidAndroid-17.0-<YYYYMMDD>-amogus_doha-v13.2[-debloat][-adbkey]`.
+  `crDroid-doha-<YYYYMMDD>[-debloat][-adbkey]`.
 - Branches on `origin`: `crdroid-android-17` (integration), `performance-tuning` (daily work),
   `lineage-24.0`, `ext4-system-53`. **There is no `main`** and no `master` — docs that mention
   `main` are stale. Builds use the branch checked out here (`tools/gcp-build.sh` derives
@@ -273,7 +273,7 @@ never the product-wide `PRODUCT_BROKEN_VERIFY_USES_LIBRARIES`.
 Artifact validation:
 
 ```sh
-(cd gcp-out && sha256sum -c crDroidAndroid-*.sha256sum)
+(cd gcp-out && sha256sum -c crDroid-doha-*.sha256sum)
 tools/flash.sh gcp-out --list      # detection only
 tools/flash.sh gcp-out --dry-run   # no flash
 ```
