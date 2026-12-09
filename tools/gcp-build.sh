@@ -11,7 +11,10 @@
 #   finish    wait for the build, verify, release, update OTA, then delete
 #   auto-finish              build both variants, then publish them together in one
 #                            release; runs on the VM, nothing to babysit, no delete
-#   att|logs|state|ssh|fetch|delete
+#   att|logs|state|ssh|delete
+#   fetch                    copy zips/ into $OUT and retry until every file's
+#                            size matches the VM (scp truncates big files and
+#                            still exits 0)
 #   release                  publish zips/ as one GitHub release tag: every
 #                            variant in zips/ (standard + debloat), creating the
 #                            tag or adding to it if it already exists
@@ -213,6 +216,44 @@ delete_instance() {
     gcloud compute instances delete "$NAME" --project "$PROJECT" --zone "$ZONE" --quiet
     echo "deleted $NAME"
   }
+}
+
+# gcloud compute scp silently truncates large files and still exits 0 (seen
+# with the 1.1 GB OTA zip), so compare every downloaded file's byte count with
+# the VM's and re-copy the ones that do not match; zips also get a hash compare,
+# because a size match alone cannot rule out a corrupted transfer. The VM's own
+# .sha256sum is not a reference: it can be stale, so both sides are hashed now.
+fetch_artifacts() {
+  local tries=${FETCH_TRIES:-3} i listing size name lsize bad z remote_sha local_sha
+  mkdir -p "$OUT"
+  for i in $(seq "$tries"); do
+    gcloud_ compute scp --recurse --quiet "$VM:/mnt/build/zips/*" "$OUT/" >/dev/null || true
+    listing=$(gcloud_ compute ssh "$VM" --command \
+      "cd /mnt/build/zips && for f in *; do [ -f \"\$f\" ] && stat -c '%s %n' \"\$f\"; done" 2>/dev/null) || listing=
+    [ -n "$listing" ] || { echo "fetch: cannot list /mnt/build/zips on $VM" >&2; return 1; }
+    bad=
+    while read -r size name; do
+      [ -n "$name" ] || continue
+      lsize=$(stat -c %s "$OUT/$name" 2>/dev/null || echo -1)
+      [ "$lsize" = "$size" ] || bad="$bad $name"
+    done <<< "$listing"
+    [ -z "$bad" ] || { echo "fetch: incomplete after try $i:$bad" >&2; continue; }
+    for z in $(awk '$2 ~ /\.zip$/ { print $2 }' <<< "$listing"); do
+      remote_sha=$(gcloud_ compute ssh "$VM" --command "sha256sum '/mnt/build/zips/$z'" 2>/dev/null | cut -d' ' -f1)
+      local_sha=$(sha256sum "$OUT/$z" | cut -d' ' -f1)
+      if [ -n "$remote_sha" ] && [ "$remote_sha" != "$local_sha" ]; then
+        echo "fetch: hash mismatch on $z; re-copying" >&2
+        bad="$bad $z"
+      fi
+    done
+    [ -z "$bad" ] || { echo "fetch: bad after try $i:$bad" >&2; continue; }
+    printf 'fetched %s file(s) into %s (size and hash match the VM)\n' \
+      "$(wc -l <<< "$listing")" "$OUT"
+    return 0
+  done
+  echo "fetch: still incomplete after $tries tries; use the rclone/Drive path:" >&2
+  echo "  tools/drive-backup.sh backup   # then rclone copy on the VM, or the release asset" >&2
+  return 1
 }
 
 # One token, two sources: GH_TOKEN for a one-off, or the file so `finish`
@@ -1066,7 +1107,7 @@ logs)
     sleep 5
   done ;;
 ssh)    gcloud_ compute ssh "$VM" ;;
-fetch)  mkdir -p "$OUT"; gcloud_ compute scp --recurse "$VM:/mnt/build/zips/*" "$OUT/"; echo "fetched into $OUT" ;;
+fetch)  fetch_artifacts ;;
 delete) delete_instance ;;
 
 *)      sed -n '2,26p' "$0"; exit 1 ;;

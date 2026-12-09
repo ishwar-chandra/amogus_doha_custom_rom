@@ -96,7 +96,7 @@ tools/gcp-build.sh state      # exit file, tmux, last log lines
 tools/gcp-build.sh logs       # formatted tail (color, phases, progress)
 tools/gcp-build.sh logs --full # raw log from the beginning
 tools/gcp-build.sh att        # attach to the tmux session (Ctrl-b d to detach)
-tools/gcp-build.sh fetch      # copy zips/ to ./gcp-out locally
+tools/gcp-build.sh fetch      # copy zips/ to ./gcp-out, verifying every size
 tools/gcp-build.sh finish     # wait, verify, release, update OTA, delete
 TAG=crdroid-20261118 tools/gcp-build.sh release   # release only (one tag: all variants)
 OTA_CHANNEL=debloat TAG=crdroid-20261118 tools/gcp-build.sh ota   # write <channel>/doha.json
@@ -268,20 +268,28 @@ This is the only publishing path: `auto-finish` always releases once both varian
 verify. `finish` keeps its own `NO_RELEASE=1` / `NO_OTA=1` / `NO_DELETE=1` switches
 for a single already-built variant.
 
-## 4.5 Backing up and restoring the full build tree (Google Drive)
+## 4.5 Backing up and restoring the build tree (Google Drive)
 
 `tools/drive-backup.sh` is deliberately **separate** from the build/release chain —
 nothing in `tools/gcp-build.sh` or `build.sh` depends on Drive. To delete the VM
-between sessions without paying for another 9-hour cold build, it streams three
-compressed archives (`ccache.tar.zst`, `src-tree.tar.zst`, `out.tar.zst`) to your
-personal Google Drive via `rclone` (GCP ↔ Drive transfer is free, and streaming
-archives avoids Drive's per-file API limit while preserving POSIX permissions,
-symlinks and mtimes):
+between sessions without paying for another 9-hour cold build, it snapshots
+`src/.repo` (33 GB) and the ccache (12 GB) into a **restic** repository on your
+personal Google Drive, through the rclone backend. restic chunks and
+deduplicates, so a later backup uploads only what changed, and Drive holds one
+history instead of one blob per run. GCP ↔ Drive transfer is free.
+
+The worktrees are not in the snapshot: `repo sync` re-creates them in 10–25
+minutes, while `.repo/` is the part a cold sync actually downloads. `out/` is
+never included — restoring a stale `out/` is the class of bug `build.sh` has
+fallbacks for, and a clean `out/` build is 45–90 minutes with a warm ccache.
+`FULL_TREE=1` snapshots all of `src/` anyway when the network is the
+bottleneck.
 
 ```sh
 # After a build finishes (or BACKUP_WAIT=1 to wait for an active build/chain):
 tools/drive-backup.sh backup
 BACKUP_WAIT=1 tools/drive-backup.sh backup
+FULL_TREE=1 tools/drive-backup.sh backup
 tools/drive-backup.sh status
 gcloud compute ssh <instance> --zone <zone> --command 'tail -f ~/backup.log'
 
@@ -292,10 +300,16 @@ gcloud compute ssh <instance> --zone <zone> --command 'tail -f ~/restore.log'
 ```
 
 Defaults: `RCLONE_CONF=~/.config/rclone/rclone.conf`,
-`BACKUP_REMOTE=gdrive:doha-backup/crdroid-17.0`. It uses
+`BACKUP_REMOTE=gdrive:doha-backup/crdroid-17.0`, repository
+`RESTIC_REPOSITORY=rclone:$BACKUP_REMOTE/restic`. It uses
 `NAME`/`ZONE`/`PROJECT` (defaults `crdroid-build`/`asia-south1-a`/
-`customrom-514215`); set them when two VMs exist. Pass `SKIP_OUT=1` to skip
-`out.tar.zst` (useful if you need a clean `out/` rebuild).
+`customrom-514215`); set them when two VMs exist.
+
+The repository passphrase comes from `RESTIC_PASSWORD` or
+`RESTIC_PASSWORD_FILE` (default `~/.restic-pass`, mode 600) and is pushed to
+the VM, so `restore` works on a VM that has never seen it. Without the
+passphrase the snapshots are unrecoverable; keep a copy off the VM and off
+Drive.
 
 The Drive remote needs a re-auth roughly every 7 days. The OAuth client lives in
 Google Cloud project `gen-lang-client-0544155453` and that app is still in
@@ -430,7 +444,7 @@ tools/gcp-build.sh promote crdroid-20261126             # writes standard/doha.j
 | `build.exit` missing, "no exit file yet" | still building | `tools/gcp-build.sh state` / `logs`; ninja % is action count, not time |
 | `Prebuilt apk found in PRODUCT_COPY_FILES` | Android 17 rejects APKs in copy lists | use a `BUILD_PREBUILT` APPS module (`LOCAL_CERTIFICATE := PRESIGNED`) |
 | removed app still present in the new image | a stale incremental `out/` staging | `mka installclean` (or a separate output dir) before the build; partitions do not shrink |
-| `scp` of a 1.2 GB file dies (`Broken pipe`) | gcloud scp tunnel drops | use `gcp-out` fetch in the background |
+| `scp` of a 1.2 GB file dies or silently truncates while exiting 0 | gcloud scp tunnel drops | `tools/gcp-build.sh fetch` re-copies until every local size matches the VM; if it still fails, pull through Drive/restic or download the release asset |
 | GApps "Insufficient storage" | system partition too small | MindTheGapps (verified) or NikGapps Core |
 | `adb root`/`dmesg` denied | `ro.debuggable=0` (spoofed props) | use `logcat`; pstore from recovery |
 | First boot only 2G | modem/SIM init | reboot once |

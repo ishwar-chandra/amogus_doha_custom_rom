@@ -189,9 +189,11 @@ installed there, and the local machine needs nothing but this script.
 
 The build/release chain does not use Drive; `tools/drive-backup.sh` is an
 optional separate backup/restore (GUIDE §4.5). The VM is
-disposable: `.repo`, ccache and `out/` do not survive deletion. A later
-build re-syncs and rebuilds; `finish` is what preserves the release and OTA
-feed.
+disposable: without a Drive snapshot, `.repo`, ccache and `out/` do not
+survive deletion, and a later build re-syncs and rebuilds; `finish` is what
+preserves the release and OTA feed. With a snapshot, `.repo` and the ccache
+come back and only the worktrees (10–25 min of `repo sync`) and `out/` are
+rebuilt.
 
 Build variant: `build.sh` defaults to **userdebug**; crDroid sets
 `PRODUCT_NOT_DEBUGGABLE_IN_USERDEBUG`, so both `userdebug` and `user` report

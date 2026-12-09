@@ -3,3 +3,4 @@
 /bugreports
 /tools/.gms-trim.state
 /tools/.gms-trim.state*
+__pycache__/

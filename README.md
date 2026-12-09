@@ -99,8 +99,9 @@ boot image AVB salt even when no code changed.
 ### Reusing a build tree without keeping the VM
 
 A Spot VM is cheap per build but expensive per month, so don't keep one
-alive. `tools/drive-backup.sh` streams the synced source tree, `out/` and
-the ccache to Google Drive, and restores them onto a fresh VM:
+alive. `tools/drive-backup.sh` keeps the two things that cost real time on a
+fresh VM — `src/.repo` (the repo metadata, 33 GB) and the ccache (12 GB) — in
+a restic repository on Google Drive, and restores them onto a new VM:
 
 ```sh
 # once, with your own Google OAuth client (rclone's built-in one is deprecated):
@@ -111,19 +112,24 @@ tools/drive-backup.sh backup     # on a finished VM, before deleting it
 # ... tools/gcp-build.sh delete ...
 tools/gcp-build.sh create        # fresh VM
 tools/gcp-build.sh setup
-tools/drive-backup.sh restore    # tree + out/ + ccache
-tools/gcp-build.sh build         # repo sync fetches only new commits
+tools/drive-backup.sh restore    # .repo + ccache
+tools/gcp-build.sh build         # repo sync refills worktrees, then increments
 ```
 
-The first upload is the full tree (tens of GB compressed); later backups
-rewrite the same three archive names, so Drive holds one snapshot rather
-than a history. Restoring is faster than a cold `repo sync`, and the
-`repo sync` that follows is incremental because `.repo/` comes back with
-the snapshot. `SKIP_OUT=1` keeps only a clean source tree + ccache;
-`BACKUP_REMOTE` selects a different Drive directory. The VM needs
-`rclone` configured locally (`RCLONE_CONF`, default
-`~/.config/rclone/rclone.conf`) and `zstd`; the script installs both on
-the VM. `BACKUP_WAIT=1` refuses to snapshot while a build is running.
+restic chunks and deduplicates, so the first run uploads ~43 GiB and later
+runs upload only what changed; Drive holds one history rather than one blob
+per run. The worktrees are deliberately not in the snapshot: `repo sync`
+re-creates them in 10–25 minutes, while `.repo/` is what a cold sync actually
+downloads. `FULL_TREE=1` includes them anyway when the network is the
+bottleneck. `BACKUP_REMOTE` selects a different Drive directory.
+
+The repository passphrase (`RESTIC_PASSWORD` or `RESTIC_PASSWORD_FILE`,
+default `~/.restic-pass`) is pushed to the VM, so restore works on a VM that
+has never seen it. Without it the snapshots are unrecoverable — keep a copy
+off the VM. The VM needs `rclone` configured locally (`RCLONE_CONF`, default
+`~/.config/rclone/rclone.conf`); the script installs `rclone` and `restic`
+on the VM. `BACKUP_WAIT=1` waits for an active build and refuses to
+snapshot a tree whose `build.exit` is nonzero.
 
 ## Building
 
