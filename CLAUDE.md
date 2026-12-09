@@ -10,7 +10,7 @@ patches, and builds an unofficial ROM for the Motorola Moto G8 Plus (`doha`,
 device name `amogus_doha`, Snapdragon 665/trinket, 4.14 kernel, LineageOS
 24.0 base).
 
-- `crdroid-android-17` is the **crDroid 13.1** (Android 17) integration
+- `crdroid-android-17` is the **crDroid 13.2** (Android 17) integration
   branch, built from crDroid's manifest branch `17.0`.
   `performance-tuning` is the daily-work branch; merges go
   `performance-tuning` -> `crdroid-android-17` after device testing. A local
@@ -90,7 +90,7 @@ validated.
 
 Artifacts land as `<name>.zip`, `<name>-boot.img`, `<name>-dtbo.img`,
 `<name>-vbmeta.img`, `<name>.sha256sum`. `<name>` is
-`crDroidAndroid-17.0-<date>-amogus_doha-v13.1` plus `-debloat`/`-dev`/`-adbkey`.
+`crDroidAndroid-17.0-<date>-amogus_doha-v13.2` plus `-debloat`/`-dev`/`-adbkey`.
 
 There is **no test suite, linter, or CI**. Correctness is verified by
 building and flashing to real hardware; see "Status" in `README.md`. A failed
@@ -116,8 +116,9 @@ remote: crDroid's uses `fetch=".."`, which this repo spells out as
 
 `snippets/` — `crdroid.xml` and `lineage.xml` are copied from crDroid
 verbatim; keep them that way so rebases are a plain re-copy. `snippets/doha.xml`
-is ours: 28 `local::doha` projects (27 SHA-pinned, kernel on `beta`),
-kernel, HALs, the AOSPA `device/qcom/*` and `vendor/qcom/common`). It starts
+is ours: 28 `local::doha` projects (27 SHA-pinned, kernel on `beta`) for the
+device trees, vendor blobs, HALs and the AOSPA `device/qcom/*` and
+`vendor/qcom/common`. It starts
 with two `<remove-project>` entries for the crDroid projects whose path doha
 takes over:
 
@@ -229,8 +230,8 @@ keep a fix in both places; delete the kit patch once `beta` carries it.
   `build.sh` handles this; don't reintroduce LineageOS's
   `-samefile`/`IMAGES` logic.
 - crDroid version numbers and the Android version differ: branch `17.0` is
-  crDroid **13.1**, and the zip is
-  `crDroidAndroid-17.0-<date>-amogus_doha-v13.1.zip`.
+  crDroid **13.2**, and the zip is
+  `crDroidAndroid-17.0-<date>-amogus_doha-v13.2.zip`.
 - Removing a package from `PRODUCT_PACKAGES` does not shrink fixed
   partitions. `build.sh` runs `mka installclean` while a stale AudioFX APK
   is staged; `FORCE_INSTALLCLEAN=1` forces it. A module-level clean does not

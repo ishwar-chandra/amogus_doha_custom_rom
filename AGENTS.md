@@ -1,15 +1,15 @@
 # Repository Guidelines
 
-Build recipe for an unofficial **crDroid 13.1 (Android 17)** ROM on the Motorola Moto G8 Plus
+Build recipe for an unofficial **crDroid 13.2 (Android 17)** ROM on the Motorola Moto G8 Plus
 (`doha`, in-tree device `amogus_doha`; Snapdragon 665/trinket, 4.14 kernel, LineageOS 24.0 base).
 This repository is **not** an Android source tree: no `src/`, no app code, no tests. Its product is
-**29 patch files** pinned against third-party trees by a `repo` manifest, driven by `build.sh` and
+**30 patch files** pinned against third-party trees by a `repo` manifest, driven by `build.sh` and
 `tools/`.
 
 ## Project Overview
 
-- Manifest branch `17.0` is crDroid **13.1**, not Android 13. Artifacts read
-  `crDroidAndroid-17.0-<YYYYMMDD>-amogus_doha-v13.1[-debloat][-adbkey]`.
+- Manifest branch `17.0` is crDroid **13.2**, not Android 13. Artifacts read
+  `crDroidAndroid-17.0-<YYYYMMDD>-amogus_doha-v13.2[-debloat][-adbkey]`.
 - Branches on `origin`: `crdroid-android-17` (integration), `performance-tuning` (daily work),
   `lineage-24.0`, `ext4-system-53`. **There is no `main`** and no `master` — docs that mention
   `main` are stale. Builds use the branch checked out here (`tools/gcp-build.sh` derives
@@ -31,14 +31,14 @@ flowchart LR
   G --> Z["ZIP_DIR: name.zip, -boot/-dtbo/-vbmeta<br/>+ .sha256sum"]
 ```
 
-Manifest composition, all included by `default.xml` (1031 own projects, 7 remotes, default revision
+Manifest composition, all included by `default.xml` (1030 own projects, 7 remotes, default revision
 `refs/heads/lineage-24.0`), **last include wins**:
 
 |Include|Live projects|Role|
 |---|---|---|
 |`snippets/crdroid.xml`|64 crDroid forks (`refs/heads/17.0`)|never edit|
 |`snippets/lineage.xml`|158 LineageOS projects|never edit|
-|`snippets/doha.xml`|28 SHA-pinned `local::doha` projects + **2 `<remove-project>`**|owned here|
+|`snippets/doha.xml`|28 `local::doha` projects (27 SHA-pinned, kernel on `beta`) + **2 `<remove-project>`**|owned here|
 
 `doha.xml` removes AOSP `platform/external/fastrpc` (AOSPA copy wins) and LineageOS IPACM at
 `vendor/qcom/opensource/data-ipa-cfg-mgr-legacy-um` (removed by name **and** path so moto-common's
@@ -65,9 +65,9 @@ Rendered knobs (changing one re-applies exactly the affected patches):
 |`@SKIN_THROTTLE_MC@`|`SKIN_THROTTLE_C * 1000`|`patches/vendor/qcom/opensource/thermal.patch:26`|
 |`@DEBLOAT@`|`0`/`1`|`patches/device/motorola/targets.patch:60` (consumed as `DEBLOAT_BUILD` by `patches/vendor/lineage.patch`)|
 |`@READAHEAD_KB@`|`READAHEAD_KB`|`patches/device/motorola/amogus.patch:186`, `patches/device/qcom/common.patch:256,324`|
-|`@UPDATER_CHANNEL@`|`standard`/`debloat`|`patches/packages/apps/Updater.patch:10,13,30`|
+|`@UPDATER_CHANNEL@`|`standard`/`debloat`|`patches/packages/apps/Updater.patch:13,30`|
 
-Patch groups (29 total):
+Patch groups (30 total):
 
 |Area|Patches|Representative change|
 |---|---|---|
@@ -76,6 +76,7 @@ Patch groups (29 total):
 |Vendor, HIDL, blobs|11: `vendor/motorola/*`, `vendor/qcom/common`, `vendor/qcom/opensource/{audio/sm8150,interfaces,media/sm8150,thermal}`, `frameworks/hardware/interfaces`, `system/tools/hidl`, `hardware/{motorola,nxp/nfc}`|OEMCrypto, camera blob delta, restored `displayservice@1.0`/`fmt@1.0`, QCC/wificfr removal, thermal HAL rename|
 |Product, OTA, debloat|3: `vendor/lineage`, `packages/apps/Updater`, `packages/apps/crDroidSettings`|`DEBLOAT_BUILD` gating, per-channel OTA JSON, dead-preference pruning|
 |Launcher|1: `packages/apps/Launcher3`|`workspaceLoading` reset in `finally`, missing-drawable guard, DT2S default on|
+|Kernel|1: `kernel/motorola/msm-4.14`|IPA SSR guards and watchdog configs pending in the fork|
 
 ## Key Directories
 
@@ -83,7 +84,7 @@ Patch groups (29 total):
 |---|---|
 |`build.sh`|Only build entry point: validate, sync, render/apply patches, build, gates, copy artifacts|
 |`default.xml`, `snippets/*.xml`|Remotes, includes, removals, exact revisions|
-|`patches/**`|The 29 fixes; one diff per manifest project (two are binary: `patches/vendor/motorola/amogus.patch`, `patches/device/motorola/amogus_doha.patch`)|
+|`patches/**`|The 30 fixes; one diff per manifest project (two are binary: `patches/vendor/motorola/amogus.patch`, `patches/device/motorola/amogus_doha.patch`)|
 |`tools/`|13 scripts (11 bash + 2 stdlib Python: `bugreport-scan.py`, `logfmt.py`) + `gms-trim.components`|
 |`docs/`|`GUIDE.md` procedures, `TODO.md` worklist, `BUGREPORT.md` evidence, `OPTIMIZATION.md` measured tuning, `README.md` index|
 |`gcp-out/`|Gitignored artifact dir; default for `tools/flash.sh`|

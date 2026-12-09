@@ -169,8 +169,8 @@ clone: from `performance-tuning` they build that branch, and from
    file.
 
 The output is
-`~/doha/zips/crDroidAndroid-17.0-<date>-amogus_doha-v13.1.zip`, next to
-`crDroidAndroid-17.0-<date>-amogus_doha-v13.1-boot.img`, `-dtbo.img` and
+`~/doha/zips/crDroidAndroid-17.0-<date>-amogus_doha-v13.2.zip`, next to
+`crDroidAndroid-17.0-<date>-amogus_doha-v13.2-boot.img`, `-dtbo.img` and
 `-vbmeta.img`, plus the zip's `.sha256sum` file. The
 copies are worth keeping: crDroid's `bacon` renames the OTA zip in `out/`
 to that `crDroidAndroid-*.zip` name and deletes the target-files
@@ -524,6 +524,18 @@ first section.
 
 ### crDroid 13
 
+- **Rebased onto crDroid 13.2** (2026-12-09). Upstream branch `17.0` now
+  sets `CR_VERSION := 13.2`, so artifacts are named `...-v13.2...`.
+  `snippets/crdroid.xml` and `snippets/lineage.xml` were re-copied from
+  crDroid's manifest commit `ed1b87f`, and `default.xml` took upstream's
+  project changes (LineageOS forks for `CellBroadcastService`,
+  `CrashRecovery`, `ImsStack`, `Media`, `system/apex` and `system/zygote`;
+  the `RemoteKeyProvisioning` crDroid fork). Three patches needed rebasing:
+  `packages/apps/Updater` (13.2 added `updater_changelog_url`),
+  `packages/apps/crDroidSettings` (import and string offsets) and
+  `vendor/lineage` (the MatLog property moved). The patches and manifests
+  pass apply/XML dry-runs against the 13.2 sources, but this rebase has
+  not been built or booted yet.
 - **The manifest is crDroid's.** `default.xml` is crDroid's own manifest
   with our remotes, plus `snippets/doha.xml`, which holds the 28 doha
   projects. `snippets/crdroid.xml` and `snippets/lineage.xml` are

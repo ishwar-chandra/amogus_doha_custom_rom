@@ -635,7 +635,7 @@ ota)  TAG=${1:?usage: ota <tag> <owner/repo> [--dry-run]}
       # crDroid/Lineage 17 Updater schema: download/timestamp/sha256/buildtype/
       # os_sdk_level. The old datetime/id/url/romtype shape fails JSON parsing.
       body=$(printf '{\n  "response": [\n    {\n      "filename": "%s",\n      "download": "https://github.com/%s/releases/download/%s/%s",\n      "timestamp": %s,\n      "sha256": "%s",\n      "size": %s,\n      "version": "%s",\n      "buildtype": "%s",\n      "os_patch_level": "%s",\n      "os_sdk_level": %s\n    }\n  ]\n}\n' \
-             "$base" "$GH_REPO" "$TAG" "$base" "${dt:-0}" "$sha256" "$size" "${ver:-13.1}" \
+             "$base" "$GH_REPO" "$TAG" "$base" "${dt:-0}" "$sha256" "$size" "${ver:-13.2}" \
              "${rtype:-userdebug}" "${patch:-}" "${sdk:-37}")
       if [ "$OTA_DRY" = --dry-run ]; then printf '%s\n' "$body"; exit 0; fi
       [ -s "$HOME/.gh_token" ] || { echo "no ~/.gh_token on the VM" >&2; exit 1; }

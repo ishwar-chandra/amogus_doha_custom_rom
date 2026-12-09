@@ -4,7 +4,7 @@
 # Why: on doha the vendor keymaster (android.hardware.keymaster@4.1-service-qti) answers
 # every attested key generation with vendor error -10003, so no Google-rooted attestation
 # chain exists and the Play Integrity API returns UNEVALUATED for every field regardless of
-# PIF config (measured 2026-11-21). crDroid 13.1 ships TrickyStore, which detects the broken
+# PIF config (measured 2026-11-21). crDroid 13.2 ships TrickyStore, which detects the broken
 # TEE and generates a chain signed by the keybox instead; with a keybox imported, KeyAttestation
 # shows a complete chain ("Bootloader is locked", Keymaster 4.1, TrustedEnvironment).
 #
