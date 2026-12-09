@@ -1155,6 +1155,35 @@ route), the vendor supplicant's `setBtCoexistenceMode` service-specific exceptio
 supplicant lacks the Android 17 AIDL method), and Passpoint null-OSU/DHCP logs (network
 conditions, not errors).
 
+### 2026-12-09 bugreport follow-ups
+
+The 14:29 capture (build `CP2A.260605.016`, kernel #12 of 2026-11-28) has no crashes,
+ANRs, watchdog kills or kernel faults. `tools/bugreport-scan.py` still showed one
+unpatched defect worth a kit fix:
+
+**Tethering BPF insert spam** (`patches/packages/modules/Connectivity.patch`).
+`BpfCoordinator.tetherOffloadRuleAdd()` logged one `E Tethering: [BpfCoordinator]
+ERROR Could not insert entry … java.lang…ErrnoException: nativeWriteToMapEntry
+failed: E2BIG` per IPv4 flow — 3515 lines in one 75-minute window while USB tethering
+was up. The doha 4.14 kernel rejects the `Tether4Value` write with `E2BIG`, so no IPv4
+flow ever reaches `tether_downstream4_map`/`tether_upstream4_map`; tethering itself
+still works through netd's netfilter NAT path. The patch logs the kernel's error once
+and returns `false` (the same result the exception path produced) for every further
+`E2BIG`, instead of one stack trace per flow. The update is still attempted, so a
+kernel that starts accepting it is picked up without a restart. Device-untested.
+
+**Not patched, by design.** Two ANRs from 2026-12-04 (`com.android.settings/
+com.android.settings.SubSettings`, input dispatching, 4 minutes apart) were gone before
+the dump started, so there is no Java stack to patch against; they are the same G-only
+ANRs already tracked in `docs/BUGREPORT.md`, not reproduced later. The two tombstones are the known
+`gatekeeper@1.0`/`keymaster@4.1` boot-time `RefBase` double-own aborts (2026-11-27
+follow-ups). `Failed to update conntrack entry … ENOENT` (live `dumpsys tethering`, not
+in the logcat capture) is the netd netlink path failing for flows conntrack no longer
+holds; it has no kit lever. The rest is unchanged from earlier triage: `wifirtt` (D8),
+healthd/thermal sysfs polling, `RilRatcheter`/`ImsStats` vendor RIL chatter,
+`Flashlight` camera-id mismatch from the stock flashlight HAL, `NotificationManager`
+duplicate-cancel shedding, and app-side resource IDs.
+
 ### Wi-Fi Display property (`patches/device/motorola/amogus_doha.patch`)
 
 `/vendor/build_doha.prop` sets `persist.debug.wfd.enable=1`, but that file is loaded as

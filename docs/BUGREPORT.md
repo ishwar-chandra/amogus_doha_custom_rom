@@ -349,6 +349,32 @@ from a public source. Do not share these bugreports externally unscrubbed and
 never commit or distribute the keybox; it is not Google-rooted and does not
 make Play Integrity pass.
 
+## Capture I — 2026-12-09 14:29, same build as G/H
+
+`bugreports/bugreport-doha-CP2A.260605.016-2026-12-09-14-29-03.zip`. Uptime
+1 d 9 h, USB tethering active, both SIMs on LTE. `tools/bugreport-scan.py`
+reports no crash, ANR, watchdog or kernel-fault signature in logcat; the
+saved artifacts are the same two SIGABRT tombstones from 2026-11-28
+(`gatekeeper@1.0`, `keymaster@4.1`) and the two 2026-12-04 Settings ANRs.
+
+`bootreason=hardware_reset`, matching G/H item 2: the owner reports the
+hotspot hanging, then a software restart leaving a black screen with no
+`reboot: Restarting system`, and a long power-key press being the only way
+out. The running 2026-11-28 build predates `de2b8cb` ("kernel: stop SSR
+cleanup waiting on dead IPA/ADSP", committed 2026-12-08), so the IPA/fastrpc
+shutdown guards were not in it; it was not retested after that commit.
+
+New in this capture: `BpfCoordinator` logged `Could not insert entry …
+nativeWriteToMapEntry failed: E2BIG` 3515 times in 75 minutes while tethering
+(no IPv4 flow ever reaches `tether_downstream4_map`; tethering still works via
+netd NAT). Fixed in `patches/packages/modules/Connectivity.patch` by logging
+the kernel errno once; see README "2026-12-09 bugreport follow-ups".
+
+Everything else matches the open list above: P11, P13, D6 `-10003`, D8
+`wifirtt`, the G-only Settings ANR (not reproduced here), vendor-only HAL
+items, and the app-side/permission lines the scanner groups under
+`resource-missing`/`service-missing` (dump artifacts, no GApps).
+
 ---
 
 ## Legacy items
