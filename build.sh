@@ -44,6 +44,15 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=tools/lib.sh
 source "$HERE/tools/lib.sh"
+while [ $# -gt 0 ]; do
+  case $1 in
+    --release) RELEASE=1; shift ;;
+    --test)    TEST=1; shift ;;
+    --)        shift; break ;;
+    -*)        die "unknown option: $1 (supported: --release, --test)" ;;
+    *)         break ;;
+  esac
+done
 SRC=$(mkdir -p "${1:-$PWD/crdroid}" && cd "${1:-$PWD/crdroid}" && pwd)
 JOBS=${JOBS:-$(nproc)}
 # Most projects come from android.googlesource.com, which answers too many
@@ -55,7 +64,7 @@ DEVICE=amogus_doha
 # Projects patched by the last run, as "<project> <patch blob> <tree>" lines.
 STAMP=$SRC/.repo/doha-patches
 SKIN_THROTTLE_C=${SKIN_THROTTLE_C:-$DEFAULT_SKIN_THROTTLE_C}
-VARIANT=${VARIANT:-userdebug}
+# VARIANT resolved after DEV_BUILD / OTA_CHANNEL below via resolve_build_variant.
 # Dev-only speed switches. They change artifacts (no dexpreopt, no R8,
 # less debug info), so the zip gets a -dev suffix and must never be
 # published or fed to the Updater.
@@ -81,6 +90,7 @@ case ${OTA_CHANNEL:-} in
            [ "$DEBLOAT" = 0 ] || { echo "OTA_CHANNEL=$OTA_CHANNEL needs DEBLOAT=0" >&2; exit 1; } ;;
   *)       echo "OTA_CHANNEL must be standard, debloat or test" >&2; exit 1 ;;
 esac
+resolve_build_variant
 # Runtime read_ahead_kb applied to mmcblk0 and dm-*. device/qcom/common's
 # init.aospa.perf.common.rc is the only writer that survives boot (it re-applies
 # on vendor.post_boot.parsed=1, after qcom-post-boot); the value is rendered into
@@ -187,11 +197,13 @@ done
 # Patches can contain @NAME@ placeholders for build settings. The recorded
 # blob is that of the filled-in patch, so changing a setting counts as a
 # changed patch.
+OTA_BRANCH=${OTA_BRANCH:-${MANIFEST_BRANCH:-$(git -C "$HERE" symbolic-ref -q --short HEAD 2>/dev/null || echo restructuring)}}
 render_patch() {
   sed -e "s/@SKIN_THROTTLE_MC@/$((SKIN_THROTTLE_C * 1000))/g" \
       -e "s/@DEBLOAT@/$DEBLOAT/g" \
       -e "s/@READAHEAD_KB@/$READAHEAD_KB/g" \
       -e "s/@UPDATER_CHANNEL@/$UPDATER_CHANNEL/g" \
+      -e "s|@OTA_BRANCH@|$OTA_BRANCH|g" \
       "$HERE/patches/$1.patch"
 }
 

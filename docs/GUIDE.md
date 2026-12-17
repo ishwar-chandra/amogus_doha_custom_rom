@@ -411,7 +411,7 @@ tools/gcp-build.sh finish       # ... publishes tag crdroid-<today>
 
 The token needs **Contents: read and write** on the repo (fine-grained) or
 the `repo` scope (classic), and the same write access to the feed repo
-`$OTA_REPO` (`ishwar-chandra/doha-ota`) — `ota`/`promote` commit the JSON there.
+`$OTA_REPO` (`ishwar-chandra/amogus_doha_custom_rom (ota/)`) — `ota`/`promote` commit the JSON there.
 `NO_RELEASE=1` skips publishing, `NO_DELETE=1` keeps the VM.
 
 ### 8.1 Test channel, then promote

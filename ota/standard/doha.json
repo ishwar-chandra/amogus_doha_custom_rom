@@ -1,0 +1,15 @@
+{
+  "response": [
+    {
+      "filename": "crDroid-doha-20261209.zip",
+      "download": "https://github.com/ishwar-chandra/amogus_doha_custom_rom/releases/download/crdroid-20261210/crDroid-doha-20261209.zip",
+      "timestamp": 1796856169,
+      "sha256": "9cae9ea777bed39f0408d6e3b86d090e154508e7ef7afc84991e0957d0a7b586",
+      "size": 1176335877,
+      "version": "13.2.1",
+      "buildtype": "user",
+      "os_patch_level": "2026-12-01",
+      "os_sdk_level": 37
+    }
+  ]
+}

@@ -73,7 +73,7 @@ PROJECT=${PROJECT:-$(gcloud config get-value project 2>/dev/null)}
 ZONE=${ZONE:-}
 NAME=${NAME:-}
 HOURS=${HOURS:-48}
-VARIANT=${VARIANT:-userdebug}
+# VARIANT resolved via resolve_build_variant after flags/OTA_CHANNEL are parsed.
 # Same axis as build.sh's DEBLOAT: 1 leaves the optional crDroid extras out
 # and produces a -debloat zip, which goes into the same release tag and has its
 # own OTA channel picked with OTA_CHANNEL. Development and testing default to
@@ -131,7 +131,8 @@ fi
 OUT=${OUT:-$ROOT/gcp-out}
 SESSION=doha
 GH_REPO=${GH_REPO:-ishwar-chandra/amogus_doha_custom_rom}
-OTA_REPO=${OTA_REPO:-ishwar-chandra/doha-ota}
+OTA_REPO=${OTA_REPO:-$GH_REPO}
+OTA_BRANCH=${OTA_BRANCH:-$BRANCH}
 TAG=${TAG:-crdroid-$(date +%Y%m%d)}
 TOKEN_FILE=${TOKEN_FILE:-$HOME/.config/crdroid-gh-token}
 # mka's -j comes from the build machine, not from nproc at launch time,
@@ -143,6 +144,7 @@ JOBS=${JOBS:-12}
 # `-- <cmd>` tail (ssh, scp) cannot use this and spell the flags out.
 # shellcheck source=tools/lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+resolve_build_variant
 
 # gcloud compute ssh logs in as the *local* username, but the whole build state
 # -- build.log, build.exit, build.channel, the tmux socket, ~/.gh_token -- lives
@@ -696,18 +698,35 @@ ota)  TAG=${1:?usage: ota <tag> <owner/repo> [--dry-run]}
       if [ "$OTA_DRY" = --dry-run ]; then printf '%s\n' "$body"; exit 0; fi
       [ -s "$HOME/.gh_token" ] || { echo "no ~/.gh_token on the VM" >&2; exit 1; }
       token=$(cat "$HOME/.gh_token")
-      api="https://api.github.com/repos/$OTA_REPO/contents/$channel/doha.json"
-      sha=$(curl -fsS -H "Authorization: Bearer $token" "$api" 2>/dev/null \
+      ota_branch=${6:-$BRANCH}
+      api="https://api.github.com/repos/$OTA_REPO/contents/ota/$channel/doha.json"
+      sha=$(curl -fsS -H "Authorization: Bearer $token" "$api?ref=$ota_branch" 2>/dev/null \
               | sed -n 's/.*"sha": "\([^"]*\)".*/\1/p' | head -1)
       curl -fsS -X PUT -H "Authorization: Bearer $token" \
         -H "Accept: application/vnd.github+json" \
         -d "$(python3 -c 'import base64,json,sys
-body,tag,sha=sys.argv[1],sys.argv[2],sys.argv[3]
-d={"message":"ota: "+tag,"content":base64.b64encode(body.encode()).decode()}
+body,tag,sha,branch=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]
+d={"message":"ota: "+tag,"content":base64.b64encode(body.encode()).decode(),"branch":branch}
 if sha: d["sha"]=sha
-print(json.dumps(d))' "$body" "$TAG" "$sha")" \
-        "$api" >/dev/null && rm -f "$HOME/.gh_token"
-      echo "published $channel/doha.json to $OTA_REPO" ;;
+print(json.dumps(d))' "$body" "$TAG" "$sha" "$ota_branch")" \
+        "$api" >/dev/null
+      # Also publish ota/$channel/doha_changelog.txt from CHANGELOG.md when present.
+      cl_body=$(release_notes 2>/dev/null || true)
+      if [ -n "$cl_body" ]; then
+        cl_api="https://api.github.com/repos/$OTA_REPO/contents/ota/$channel/doha_changelog.txt"
+        cl_sha=$(curl -fsS -H "Authorization: Bearer $token" "$cl_api?ref=$ota_branch" 2>/dev/null \
+                   | sed -n 's/.*"sha": "\([^"]*\)".*/\1/p' | head -1)
+        curl -fsS -X PUT -H "Authorization: Bearer $token" \
+          -H "Accept: application/vnd.github+json" \
+          -d "$(python3 -c 'import base64,json,sys
+body,tag,sha,branch=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]
+d={"message":"ota: changelog "+tag,"content":base64.b64encode(body.encode()).decode(),"branch":branch}
+if sha: d["sha"]=sha
+print(json.dumps(d))' "$cl_body" "$TAG" "$cl_sha" "$ota_branch")" \
+          "$cl_api" >/dev/null || true
+      fi
+      rm -f "$HOME/.gh_token"
+      echo "published ota/$channel/doha.json to $OTA_REPO ($ota_branch)" ;;
 
 *) echo "unknown mode: $MODE" >&2; exit 1 ;;
 esac
@@ -820,7 +839,7 @@ ota)
   # Writes the feed entry, so the ROM's Updater finds this release. Runs after
   # the release exists: the JSON points at its download URL.
   printf '%s' "$(resolve_token)" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.gh_token'
-  remote_exec ota "${TAG:-}" "$OTA_REPO" "${OTA_DRY:-}" "$GH_REPO" "$(channel_for_vm)" ;;
+  remote_exec ota "${TAG:-}" "$OTA_REPO" "${OTA_DRY:-}" "$GH_REPO" "$(channel_for_vm)" "$OTA_BRANCH" ;;
 promote)
   # Promote the artifact already tested on the test channel: the exact zip the
   # test feed points at becomes the standard one, with no rebuild. Refuses a
@@ -831,12 +850,12 @@ promote)
   PDRY=${3:-}
   case $PDRY in ''|--dry-run) ;; *) echo "usage: promote <tag> [--dry-run]" >&2; exit 1 ;; esac
   tok=$(resolve_token) || exit 1
-  api="https://api.github.com/repos/$OTA_REPO/contents"
+  api="https://api.github.com/repos/$OTA_REPO/contents/ota"
   hdr=(-H "Authorization: Bearer $tok" -H "Accept: application/vnd.github+json")
   tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-  code=$(curl -sS -o "$tmp/test.json" -w '%{http_code}' "${hdr[@]}" "$api/test/doha.json")
-  [ "$code" = 200 ] || { echo "promote: no test/doha.json in $OTA_REPO (HTTP $code)" >&2; exit 1; }
-  scode=$(curl -sS -o "$tmp/std.json" -w '%{http_code}' "${hdr[@]}" "$api/standard/doha.json")
+  code=$(curl -sS -o "$tmp/test.json" -w '%{http_code}' "${hdr[@]}" "$api/test/doha.json?ref=$OTA_BRANCH")
+  [ "$code" = 200 ] || { echo "promote: no ota/test/doha.json in $OTA_REPO ($OTA_BRANCH, HTTP $code)" >&2; exit 1; }
+  scode=$(curl -sS -o "$tmp/std.json" -w '%{http_code}' "${hdr[@]}" "$api/standard/doha.json?ref=$OTA_BRANCH")
   case $scode in
     200) ;;
     404) rm -f "$tmp/std.json" ;;
@@ -877,16 +896,16 @@ PY
     python3 -c 'import base64,sys; print(base64.b64decode(open(sys.argv[1]).read()).decode())' "$tmp/body.b64"
     exit 0
   fi
-  python3 - "$tmp/body.b64" "$PTAG" "$(cat "$tmp/stdsha")" > "$tmp/put.json" <<'PY'
+  python3 - "$tmp/body.b64" "$PTAG" "$(cat "$tmp/stdsha")" "$OTA_BRANCH" > "$tmp/put.json" <<'PY'
 import json, sys
-b64, tag, sha = sys.argv[1], sys.argv[2], sys.argv[3]
-d = {"message": f"ota: promote {tag} to standard", "content": open(b64).read().strip()}
+b64, tag, sha, branch = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+d = {"message": f"ota: promote {tag} to standard", "content": open(b64).read().strip(), "branch": branch}
 if sha:
     d["sha"] = sha
 print(json.dumps(d))
 PY
   curl -fsS -X PUT "${hdr[@]}" -d @"$tmp/put.json" "$api/standard/doha.json" >/dev/null
-  echo "promoted $(cat "$tmp/meta") to standard/doha.json" ;;
+  echo "promoted $(cat "$tmp/meta") to ota/standard/doha.json ($OTA_BRANCH)" ;;
 finish)
   echo "waiting for the build (hours; Ctrl-C is safe, the build keeps running)"
   while [ -z "$(gcloud_ compute ssh "$VM" --command "cat \$HOME/build.exit 2>/dev/null || true" 2>/dev/null | tr -d '[:space:]')" ]; do
@@ -900,7 +919,7 @@ finish)
   if [ "${NO_OTA:-0}" != 1 ] && [ "${NO_RELEASE:-0}" != 1 ]; then
     # The feed entry points at the release URL, so it has to come after it.
     printf '%s' "$(resolve_token)" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.gh_token'
-    if ! remote_exec ota "${TAG:-}" "$OTA_REPO" "" "$GH_REPO" "$(channel_for_vm)"; then
+    if ! remote_exec ota "${TAG:-}" "$OTA_REPO" "" "$GH_REPO" "$(channel_for_vm)" "$OTA_BRANCH"; then
       echo "OTA feed not updated: check $OTA_REPO and token write access." >&2
       echo "VM kept: fix the feed/token and rerun 'tools/gcp-build.sh finish'." >&2
       exit 1
@@ -1125,6 +1144,7 @@ ssh)    gcloud_ compute ssh "$VM" ;;
 fetch)  fetch_artifacts ;;
 delete) delete_instance ;;
 build-both)
+  export RELEASE=1 VARIANT=user
   export MACHINE=${MACHINE:-n2-custom-12-49152}
   export TAG=${TAG:-crdroid-$(date +%Y%m%d)}
   echo "VM: $NAME | tag: $TAG | machine: $MACHINE"

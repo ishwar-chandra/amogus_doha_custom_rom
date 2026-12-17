@@ -234,7 +234,7 @@ Caveats worth remembering:
 
 ## Variants and OTA (2026-11-17)
 
-- [ ] Create `doha-ota` with `standard/doha.json` and `debloat/doha.json`; add
+- [ ] Create `ota/` in this repo with `standard/doha.json` and `debloat/doha.json`; add
   `tools/gcp-build.sh ota` to publish build.prop-verified entries.
 - [ ] One-click OTA end-to-end: Settings → System update → install → reboot → slot switch.
 - [ ] GApps on the standard build: Play Store + GMS work (GMS self-updated to 26.45.31);

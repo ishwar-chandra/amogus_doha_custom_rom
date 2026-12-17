@@ -64,3 +64,26 @@ gcloud_() { gcloud "$@" --project "$PROJECT" --zone "$ZONE"; }
 instance_status() {
   gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE"     --format='value(status)' 2>/dev/null || echo MISSING
 }
+
+# Resolve build VARIANT from RELEASE / TEST / OTA_CHANNEL / DEV_BUILD / ADB_KEY.
+# - RELEASE=1 forces VARIANT=user and rejects DEV_BUILD=1 or ADB_KEY.
+# - TEST=1 (or OTA_CHANNEL=test, DEV_BUILD=1, ADB_KEY set) defaults to userdebug.
+# - Otherwise (standard/debloat release), defaults to user unless VARIANT is set.
+resolve_build_variant() {
+  RELEASE=${RELEASE:-0}
+  TEST=${TEST:-0}
+  case $RELEASE in 0|1) ;; *) die "RELEASE must be 0 or 1" ;; esac
+  case $TEST in 0|1) ;; *) die "TEST must be 0 or 1" ;; esac
+  if [ "$RELEASE" = 1 ] && [ "$TEST" = 1 ]; then
+    die "RELEASE=1 and TEST=1 are mutually exclusive"
+  fi
+  if [ "$RELEASE" = 1 ]; then
+    [ "${DEV_BUILD:-0}" = 0 ] || die "RELEASE=1 cannot be combined with DEV_BUILD=1"
+    [ -z "${ADB_KEY:-}" ] || die "RELEASE=1 cannot be combined with ADB_KEY"
+    VARIANT=user
+  elif [ "$TEST" = 1 ] || [ "${OTA_CHANNEL:-}" = test ] || [ "${DEV_BUILD:-0}" = 1 ] || [ -n "${ADB_KEY:-}" ]; then
+    VARIANT=${VARIANT:-userdebug}
+  else
+    VARIANT=${VARIANT:-user}
+  fi
+}

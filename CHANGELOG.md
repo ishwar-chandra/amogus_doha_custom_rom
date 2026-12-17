@@ -70,6 +70,29 @@ captured on the 2026-12-09 build after a `kernel_panic` reboot during USB tether
   `tools/gcp-build.sh build-both` and disabled Python bytecode emission
   (`sys.dont_write_bytecode = True`) in `bugreport-scan.py`/`logfmt.py`.
 
+- **Release/test variant defaults (`--release` / `--test`).** Added shared
+  `resolve_build_variant()` in `tools/lib.sh` used by both `build.sh` and
+  `tools/gcp-build.sh`: `--release` / `RELEASE=1` (and `gcp-build.sh build-both`)
+  always builds `VARIANT=user` and rejects `DEV_BUILD=1`/`ADB_KEY`; `--test` /
+  `TEST=1` / `OTA_CHANNEL=test` defaults to `VARIANT=userdebug`.
+- **Responsiveness, memory & GrapheneOS-inspired privacy hardening.** Set
+  `vm.page-cluster=0`, `schedutil` rate limits (`500`/`10000` µs), `lmkd` PSI
+  thresholds (`70`/`700` ms, `kill_heaviest_task=true`), and `cached_apps_freezer`
+  (`patches/device/motorola/amogus.patch`, `amogus_doha.patch`). Added 4.14
+  kernel hardening (`SLAB_FREELIST_RANDOM`, `SLAB_FREELIST_HARDENED`,
+  `HARDENED_USERCOPY`, `SECURITY_YAMA`, `SYN_COOKIES`), `sysctl` hardening
+  (`kptr_restrict=2`, `dmesg_restrict=1`, `perf_event_paranoid=2`,
+  `unprivileged_bpf_disabled=1`, `tcp_timestamps=0`, `rp_filter=1`,
+  `accept/send_redirects=0`, IPv6 `use_tempaddr=2`), and disabled boottrace /
+  auto crash-upload props.
+
+- **In-repo OTA feeds (`ota/`).** Merged the separate `doha-ota` repository
+  directly into `ota/{standard,debloat}/` inside `amogus_doha_custom_rom`.
+  `patches/packages/apps/Updater.patch` now renders `@OTA_BRANCH@/ota/@UPDATER_CHANNEL@/`,
+  and `tools/gcp-build.sh` defaults `OTA_REPO=$GH_REPO` / `OTA_BRANCH=$BRANCH`,
+  publishing both `ota/<channel>/doha.json` and `ota/<channel>/doha_changelog.txt`
+  directly to the same repository.
+
 Pending local-tree patches (see `docs/REMAINING_LOCAL_PATCHES.md`): replace
 `BUG()` in `ipa3_q6_pre_shutdown_cleanup` (`ipa.c:4117`), add a `pidfd_open`
 `ENOSYS` fallback in `frameworks/native/cmds/dumpstate/dumpstate.cpp`, move the

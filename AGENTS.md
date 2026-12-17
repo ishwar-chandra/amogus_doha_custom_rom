@@ -86,6 +86,7 @@ Patch groups (30 total):
 |`default.xml`, `snippets/*.xml`|Remotes, includes, removals, exact revisions|
 |`patches/**`|The 30 fixes; one diff per manifest project (two are binary: `patches/vendor/motorola/amogus.patch`, `patches/device/motorola/amogus_doha.patch`)|
 |`tools/`|13 scripts (11 bash + 2 stdlib Python: `bugreport-scan.py`, `logfmt.py`) + `gms-trim.components`|
+|`ota/`|In-repo OTA JSON feeds & changelogs (`standard/`, `debloat/`, `test/`), written by `tools/gcp-build.sh ota`|
 |`docs/`|`GUIDE.md` procedures, `TODO.md` worklist, `BUGREPORT.md` evidence, `OPTIMIZATION.md` measured tuning, `README.md` index|
 |`gcp-out/`|Gitignored artifact dir; default for `tools/flash.sh`|
 |`bugreports/`|Gitignored bugreport archives|

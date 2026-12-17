@@ -202,7 +202,7 @@ SMS, camera, the file picker, calendar storage and OTA are untouched by it.
 One-click updates use a self-hosted feed and per-channel guard: a standard build
 reads `standard/doha.json`, a debloat build reads `debloat/doha.json`. The feed
 is generated automatically by `tools/gcp-build.sh finish`; it requires the
-public `ishwar-chandra/doha-ota` repo and a token with write access to it. Until
+public `ishwar-chandra/amogus_doha_custom_rom (ota/)` repo and a token with write access to it. Until
 that one-time setup exists, the Updater has nothing to download.
 
 A third feed, `test/`, is the maintainer channel. `OTA_CHANNEL=test` bakes it
@@ -502,7 +502,7 @@ requirements](https://github.com/LineageOS/charter/blob/main/device-support-requ
 (which crDroid builds on), it differs in these ways:
 
 - **OTA is self-hosted.** The build does not use crDroid's OTA repo; it reads
-  `ishwar-chandra/doha-ota` at `<channel>/doha.json` (`standard`, `debloat`, or
+  `ishwar-chandra/amogus_doha_custom_rom (ota/)` at `<channel>/doha.json` (`standard`, `debloat`, or
   the maintainer-only `test`). `tools/gcp-build.sh finish` publishes the release
   and updates that feed, so a standard build only offers standard zips and a
   debloat build only debloat zips; `promote <tag>` moves a tested test build into
