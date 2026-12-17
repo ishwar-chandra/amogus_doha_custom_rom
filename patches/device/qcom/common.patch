@@ -148,7 +148,7 @@ diff --git a/sepolicy/generic/vendor/common/vendor_init.te b/sepolicy/generic/ve
 index 40fbc063..75ba5640 100644
 --- a/sepolicy/generic/vendor/common/vendor_init.te
 +++ b/sepolicy/generic/vendor/common/vendor_init.te
-@@ -1,11 +1,5 @@
+@@ -1,11 +1,8 @@
  # Allow init.aospa.perf.rc to read CPUSets
  allow vendor_init cgroup:file r_file_perms;
  
@@ -160,6 +160,9 @@ index 40fbc063..75ba5640 100644
 -
 -# Allow changing swap settings
 -allow vendor_init vendor_proc_swappiness:file rw_file_perms;
++
++# Allow persist.vendor.cne.feature in vendor build.prop
++set_prop(vendor_init, vendor_cnd_prop)
 diff --git a/sepolicy/qva/vendor/common/file_contexts b/sepolicy/qva/vendor/common/file_contexts
 index e6245da4..55c6d8fb 100644
 --- a/sepolicy/qva/vendor/common/file_contexts

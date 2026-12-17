@@ -15,32 +15,12 @@ set -uo pipefail
 VERBOSE=0
 [ "${1:-}" = --verbose ] && VERBOSE=1
 
-PASS=0 WARN=0 FAIL=0 SKIP=0
-fails=()
-
-if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ] && [ -z "${NO_COLOR:-}" ]; then
-  G=$'\033[32m'; Y=$'\033[33m'; R=$'\033[31m'; D=$'\033[2m'; B=$'\033[1m'; N=$'\033[0m'
-else
-  G= Y= R= D= B= N=
-fi
-
-pass() { PASS=$((PASS+1)); printf '  %sPASS%s %s\n' "$G" "$N" "$*"; }
-warn() { WARN=$((WARN+1)); printf '  %sWARN%s %s\n' "$Y" "$N" "$*"; }
-fail() { FAIL=$((FAIL+1)); fails+=("$*"); printf '  %sFAIL%s %s\n' "$R" "$N" "$*"; }
-skip() { SKIP=$((SKIP+1)); printf '  %sSKIP%s %s\n' "$D" "$N" "$*"; }
-info() { printf '  %sinfo%s %s\n' "$D" "$N" "$*"; }
-head2() { printf '\n%s%s%s\n' "$B" "$1" "$N"; }
-
-sh_() { adb shell "$@" 2>/dev/null | tr -d '\r'; }
-prop() { sh_ getprop "$1"; }
-
-command -v adb >/dev/null || { echo "adb not found" >&2; exit 1; }
-STATE=$(adb devices | awk 'NR>1 && $2!=""{print $2; exit}')
-[ "$STATE" = device ] || {
-  echo "no device in 'device' state (adb sees: ${STATE:-nothing})" >&2
-  echo "boot the ROM, or unlock the phone; recovery shows as 'recovery'" >&2
-  exit 1
-}
+# shellcheck source=tools/lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+init_check_counters
+sh_()  { adb_sh "$@"; }
+prop() { adb_prop "$@"; }
+need_adb_device
 
 MODEL=$(prop ro.product.device) SERIAL=$(adb get-serialno)
 printf '%sdoha health check%s  %s (%s)\n' "$B" "$N" "$MODEL" "$SERIAL"

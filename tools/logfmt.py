@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import sys
+sys.dont_write_bytecode = True
 import textwrap
 
 RESET = "\033[0m"

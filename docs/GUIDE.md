@@ -135,7 +135,7 @@ VM; use `fetch` if you want the artifacts locally first.
 ### 2.5 Both variants on one VM
 
 ```sh
-tools/gcp-build-both.sh
+tools/gcp-build.sh build-both
 ```
 
 This creates one VM (`crdroid-build` by default), builds **standard**, runs

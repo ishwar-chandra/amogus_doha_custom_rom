@@ -6,6 +6,77 @@ in-tree device `amogus_doha`), maintained by **Ishwar Chandra**
 the date in the heading is what `tools/gcp-build.sh release` matches to fill the
 GitHub release notes.
 
+## 2026-12-18 (unreleased)
+
+Fixes from the 2026-12-18 bugreport (`bugreport-doha-CP2A.260605.016-2026-12-18-00-34-52.zip`,
+captured on the 2026-12-09 build after a `kernel_panic` reboot during USB tethering).
+
+- **Legacy IPA hardware tether offload disabled (`vendor.ipacm`).** Active
+  HIDL 1.0 tether offload (`tetheroffload.control@1.0`) under Android 17
+  triggered modem IPA asserts (`ipa_hal.c:2393`, `IRQ_STTS: 0x01812080`)
+  followed by a kernel panic in `ipa3_q6_pre_shutdown_cleanup`. Stopped
+  `vendor.ipacm` via `init.amogus.rc` (`patches/device/motorola/amogus.patch`)
+  so tethering falls back cleanly to software forwarding.
+- **Dolby Atmos (`daxService`) SELinux fixed for Android 17 `platform_app_36`.**
+  Because `DaxUI-patched` and `daxService` are re-signed with the platform key
+  and target SDK ≤ 36, Android 17 runs them in `platform_app_36` rather than
+  `priv_app_36`, causing 101 `hal_dms_hwservice` `find` denials and
+  `NoSuchElementException`. Added `device/motorola/amogus_doha/sepolicy/vendor/dolby.te`
+  via `patches/device/motorola/amogus_doha.patch` granting `platform_app` and
+  `platform_app_36` access to `hal_dms_hwservice` and `binder_call` to
+  `hal_dms_default`.
+- **Netfilter `CONNMARK` enabled in kernel defconfig.** `iptables`/`ip6tables`
+  logged `Extension CONNMARK is not supported` on every tethering/netd rule
+  update. Enabled `CONFIG_NETFILTER_XT_CONNMARK`,
+  `CONFIG_NETFILTER_XT_TARGET_CONNMARK`, and `CONFIG_NETFILTER_XT_MATCH_CONNMARK`
+  in `patches/kernel/motorola/msm-4.14.patch`.
+- **Location daemon (`vendor_location`) sensor service access restored.**
+  Removing `location_slim_daemon.te` from `device/qcom/common` left
+  `vendor_location` denied `find` on `fwk_sensor_service`. Added
+  `sepolicy/vendor/vendor_location.te` in `patches/device/motorola/amogus_doha.patch`.
+- **Persist partition block device labeled and SELinux noise cleaned up.**
+  Labeled `/dev/block/platform/soc/4744000.sdhci/by-name/persist` as
+  `persist_block_device` (`patches/device/motorola/amogus.patch`) so `e2fsck`
+  on `/mnt/product/persist` succeeds. Added `set_prop(vendor_init, vendor_cnd_prop)`
+  (`patches/device/qcom/common.patch`), `vendor_hw_touch_prop` + `proc_cmdline`
+  read for `vendor_moto_init_shell`, `vendor_soc_name_prop` read for
+  `hal_health_default`, and `dontaudit` rules for harmless `installd`,
+  `dumpstate`, and `gpuservice` (`fs_bpf`) probes
+  (`patches/device/motorola/amogus_doha.patch`, `patches/system/sepolicy.patch`).
+
+- **Thermal skin throttling threshold raised from 40 °C to 45 °C.**
+  `dumpsys thermalservice` in Capture K showed `skin` (`xo_therm`) hitting
+  46.34 °C (`Thermal Status: 3`, `SEVERE`) while battery was 38.5 °C. Raised
+  the default `SKIN_THROTTLE_C` in `build.sh` from `40` to `45`.
+- **Build kit efficiency & hygiene improvements.** `build.sh` now checks
+  `snippets/` alongside `default.xml` for uncommitted changes, caches
+  per-project patch hashes and `worktree_id` trees to avoid hashing/scanning
+  unchanged repos twice, sets `ccache` `hash_dir=false` for cross-path cache
+  hits, auto-runs `mka installclean` when `DEBLOAT` flips, and uses
+  `cp --reflink=auto` for artifact copies. Fixed a stray trailing-space line
+  in `patches/vendor/qcom/opensource/media/sm8150.patch` (`media_codecs.xml`
+  hunk count) and added `diagnostics` detectors (`Thermal Status >= 2`,
+  `vendor_init` prop rejections, `dumpstate` `SIGKILL` failures) to
+  `tools/bugreport-scan.py`.
+
+- **DRY script consolidation (`tools/lib.sh`, `gcp-build.sh build-both`).**
+  Extracted duplicated tuning defaults (`DEFAULT_SKIN_THROTTLE_C=45`,
+  `DEFAULT_READAHEAD_KB=128`, `DEFAULT_ZRAM_MB=4096`), ANSI colors,
+  `pass`/`warn`/`fail`/`skip`/`info`/`head2` check reporters, `die`, ADB
+  helpers, and `gcloud_`/`instance_status` into one shared Bash library
+  (`tools/lib.sh`) sourced by `build.sh` and `tools/*.sh`—fixing a silent
+  `SKIN_THROTTLE_C` default drift between `build.sh` and `tools/perf-audit.sh`.
+  Folded the redundant `tools/gcp-build-both.sh` wrapper into
+  `tools/gcp-build.sh build-both` and disabled Python bytecode emission
+  (`sys.dont_write_bytecode = True`) in `bugreport-scan.py`/`logfmt.py`.
+
+Pending local-tree patches (see `docs/REMAINING_LOCAL_PATCHES.md`): replace
+`BUG()` in `ipa3_q6_pre_shutdown_cleanup` (`ipa.c:4117`), add a `pidfd_open`
+`ENOSYS` fallback in `frameworks/native/cmds/dumpstate/dumpstate.cpp`, move the
+remaining 6 rejected vendor properties to system/product props, and switch
+`config-doha` sensors from runtime bind-mount to build-time `PRODUCT_COPY_FILES`.
+All 2026-12-18 changes are code-fixed and pending on-device verification.
+
 ## 2026-12-10 (released)
 
 Fixes from the 2026-12-10 bugreport (first capture on the 2026-12-09 build) and

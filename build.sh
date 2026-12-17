@@ -42,6 +42,8 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=tools/lib.sh
+source "$HERE/tools/lib.sh"
 SRC=$(mkdir -p "${1:-$PWD/crdroid}" && cd "${1:-$PWD/crdroid}" && pwd)
 JOBS=${JOBS:-$(nproc)}
 # Most projects come from android.googlesource.com, which answers too many
@@ -52,7 +54,7 @@ MANIFEST_URL=${MANIFEST_URL:-$HERE}
 DEVICE=amogus_doha
 # Projects patched by the last run, as "<project> <patch blob> <tree>" lines.
 STAMP=$SRC/.repo/doha-patches
-SKIN_THROTTLE_C=${SKIN_THROTTLE_C:-40}
+SKIN_THROTTLE_C=${SKIN_THROTTLE_C:-$DEFAULT_SKIN_THROTTLE_C}
 VARIANT=${VARIANT:-userdebug}
 # Dev-only speed switches. They change artifacts (no dexpreopt, no R8,
 # less debug info), so the zip gets a -dev suffix and must never be
@@ -85,7 +87,7 @@ esac
 # patches/device/qcom/common.patch and patches/device/motorola/amogus.patch, so
 # changing it re-applies those patches.
 # 128 is AOSPA's own value and what the device ran before this knob existed.
-READAHEAD_KB=${READAHEAD_KB:-128}
+READAHEAD_KB=${READAHEAD_KB:-$DEFAULT_READAHEAD_KB}
 case $SKIN_THROTTLE_C in
   ''|*[!0-9]*) echo "SKIN_THROTTLE_C must be a whole number of °C" >&2; exit 1 ;;
 esac
@@ -116,8 +118,8 @@ if [ "${SKIP_SYNC:-0}" != 1 ]; then
         exit 1
       }
     fi
-    if ! git -C "$HERE" diff --quiet HEAD -- default.xml; then
-      echo "default.xml has uncommitted changes; repo would not see them. Commit them first." >&2
+    if ! git -C "$HERE" diff --quiet HEAD -- default.xml snippets/; then
+      echo "default.xml or snippets/ has uncommitted changes; repo would not see them. Commit them first." >&2
       exit 1
     fi
   fi
@@ -193,11 +195,17 @@ render_patch() {
       "$HERE/patches/$1.patch"
 }
 
+declare -A new_patch new_tree
 for proj in "${projects[@]}"; do
-  if [ "$(render_patch "$proj" | git hash-object --stdin)" = "${old_patch[$proj]:-}" ] &&
-     [ "$(worktree_id "$proj")" = "${old_tree[$proj]:-}" ]; then
-    echo "unchanged patches/$proj.patch"
-    continue
+  blob=$(render_patch "$proj" | git hash-object --stdin)
+  new_patch[$proj]=$blob
+  if [ "$blob" = "${old_patch[$proj]:-}" ]; then
+    tree=$(worktree_id "$proj")
+    if [ "$tree" = "${old_tree[$proj]:-}" ]; then
+      new_tree[$proj]=$tree
+      echo "unchanged patches/$proj.patch"
+      continue
+    fi
   fi
   reset_project "$proj"
   render_patch "$proj" | git -C "$proj" apply --whitespace=nowarn
@@ -209,13 +217,16 @@ done
 # directory (it is added to the include path whenever the path exists, and
 # there's no opt-out). The real headers come from
 # PRODUCT_VENDOR_KERNEL_HEADERS, set in patches/device/motorola/targets.patch.
-[ -e device/motorola/amogus_doha/kernel-headers ] ||
+if [ ! -e device/motorola/amogus_doha/kernel-headers ]; then
   : > device/motorola/amogus_doha/kernel-headers
+  unset 'new_tree[device/motorola/amogus_doha]'
+fi
 
 # Record the result only now, after kernel-headers exists, so the next run
-# sees the same trees.
+# sees the same trees; reuse cached hashes/trees for unchanged projects.
 for proj in "${projects[@]}"; do
-  echo "$proj $(render_patch "$proj" | git hash-object --stdin) $(worktree_id "$proj")"
+  tree=${new_tree[$proj]:-$(worktree_id "$proj")}
+  echo "$proj ${new_patch[$proj]} $tree"
 done > "$STAMP.new"
 mv "$STAMP.new" "$STAMP"
 
@@ -264,7 +275,7 @@ if command -v ccache >/dev/null; then
   ccache --set-config=compression_level=1 >/dev/null
   ccache --set-config=compiler_check=content >/dev/null
   ccache --set-config=base_dir=/ >/dev/null
-  ccache --set-config=hash_dir=true >/dev/null
+  ccache --set-config=hash_dir=false >/dev/null
 fi
 
 if [ "$DEV_BUILD" = 1 ]; then
@@ -282,12 +293,17 @@ breakfast "$DEVICE" "$VARIANT" || exit 1
 # incremental out/ still carries the APK installed by an earlier build and
 # would pack it into the system image. One installclean after the filter
 # removes it; later builds stay incremental.
+debloat_stamp=$SRC/.repo/doha-debloat
+prev_debloat=$(cat "$debloat_stamp" 2>/dev/null || echo "")
 if [ "${FORCE_INSTALLCLEAN:-0}" = 1 ] ||
    [ -d "$product/system/app/AudioFX" ] ||
-   [ -d "$product/system/priv-app/AudioFX" ]; then
-  echo "AudioFX still staged in $product: running installclean"
+   [ -d "$product/system/priv-app/AudioFX" ] ||
+   { [ -n "$prev_debloat" ] && [ "$prev_debloat" != "$DEBLOAT" ]; }; then
+  echo "Stale staged packages or DEBLOAT change detected in $product: running installclean"
   mka installclean || exit 1
 fi
+printf '%s
+' "$DEBLOAT" > "$debloat_stamp"
 # bacon alone: crDroid's OTA packaging uses the target-files staging
 # directory and deletes it afterwards. Asking for target-files-package as
 # well makes ninja zip that tree while it is being removed (lstat ENOENT).
@@ -351,14 +367,14 @@ suffix=""
 [ "$DEV_BUILD" = 1 ] && suffix="$suffix-dev"
 name=crDroid-doha-$date${suffix}${ADB_KEY:+-adbkey}
 mkdir -p "$dest"
-cp "$zip" "$dest/$name.zip"
+cp --reflink=auto "$zip" "$dest/$name.zip"
 # Name the images after their zip, not plainly: a standard and a debloat build
 # keep different boot images (the product package list is compiled into the
 # ramdisk), and both variants share ZIP_DIR, so plain boot.img/... would let
 # one variant's images overwrite the other's. flash.sh reads the names out of
 # the sha256sum below either way.
 for img in boot dtbo vbmeta; do
-  cp "$product/$img.img" "$dest/$name-$img.img"
+  cp --reflink=auto "$product/$img.img" "$dest/$name-$img.img"
 done
 (cd "$dest" && sha256sum "$name.zip" "$name"-boot.img "$name"-dtbo.img "$name"-vbmeta.img > "$name.sha256sum")
 

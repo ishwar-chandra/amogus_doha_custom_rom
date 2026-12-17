@@ -15,6 +15,7 @@ import argparse
 import collections
 import re
 import sys
+sys.dont_write_bytecode = True
 import zipfile
 
 # Tags whose output is the dump itself, or a subsystem that always logs at E.
@@ -112,6 +113,14 @@ NEW_AREA_GROUPS = {
          re.compile(r"pm_suspend_noirq|dpm_run_callback|failed to suspend|"
                     r"Some devices failed to suspend", re.I)),
     ],
+    "diagnostics": [
+        ("thermal throttling (status >= 2)",
+         re.compile(r"Thermal Status:\s*[2-6]|mName=skin,\s*mStatus=[2-6]", re.I)),
+        ("vendor_init rejected properties",
+         re.compile(r"Do not have permissions to set '", re.I)),
+        ("dumpstate pidfd / SIGKILL failures",
+         re.compile(r"could not kill command .* even with SIGKILL", re.I)),
+    ],
 }
 
 AREA_GROUPS = {name: [(name, rx)] for name, rx in AREAS.items()}
@@ -139,6 +148,7 @@ NEW_GATES = (
     "target initial wake up", "firmware attempting wakeup",
     "critical event", "fw-down", "fw down", " ssr", "ssr ",
     "pm_suspend_noirq", "dpm_run_callback", "failed to suspend",
+    "mname=skin", "do not have permissions to set", "could not kill command",
 )
 
 

@@ -48,15 +48,13 @@ com.google.android.rkpdapp
 com.google.android.contactkeys"
 TMP_WORK=
 
-die() { printf 'integrity-setup: %s\n' "$*" >&2; exit 1; }
+SCRIPT_NAME=integrity-setup
+# shellcheck source=tools/lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 cleanup() { [ -z "$TMP_WORK" ] || rm -rf "$TMP_WORK"; }
 trap cleanup EXIT
 
-need_device() {
-    command -v "$ADB" >/dev/null || die "adb not found"
-    [ "$("$ADB" devices | awk 'NR>1 && $2=="device"{c++} END{print c+0}')" -ge 1 ] \
-        || die "no device attached"
-}
+need_device() { need_adb_device; }
 sh() { "$ADB" shell "$@"; }
 
 has_pkg() { sh "pm list packages $1" 2>/dev/null | grep -q "package:$1"; }

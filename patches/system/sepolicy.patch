@@ -21,3 +21,10 @@ diff --git a/private/domain.te b/private/domain.te
 +    # system_suspend reads battery stats for suspend wakelocks on 4.14.
 +    -system_suspend
    } sysfs_batteryinfo:file { open read };
+diff --git a/private/gpuservice_doha.te b/private/gpuservice_doha.te
+new file mode 100644
+--- /dev/null
++++ b/private/gpuservice_doha.te
+@@ -0,0 +1,2 @@
++# Silence gpuservice getattr on BPF GPU work map (unsupported on 4.14).
++dontaudit gpuservice fs_bpf:file getattr;

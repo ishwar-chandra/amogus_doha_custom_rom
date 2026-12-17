@@ -148,4 +148,3 @@ diff --git a/conf_files/trinket/media_codecs.xml b/conf_files/trinket/media_code
      <Settings>
          <Setting name="max-video-encoder-input-buffers" value="11" />
      </Settings>
- 

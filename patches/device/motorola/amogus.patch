@@ -208,7 +208,7 @@ index 879062c..68119e6 100644
  
  service vendor.amogus /vendor/bin/init.amogus.sh
      class core
-@@ -50,3 +49,8 @@
+@@ -50,3 +49,16 @@
  # DualSIM
  on property:ro.boot.dualsim=true
      setprop persist.radio.multisim.config dsds
@@ -219,6 +219,12 @@ index 879062c..68119e6 100644
 +# raise the reserve; verify against the camera+Chrome load before calling it fixed.
 +on init
 +    write /proc/sys/vm/min_free_kbytes 32768
++
++# Disable legacy IPA hardware tether offload (ipacm). Active HIDL 1.0 offload
++# on doha's 4.14 kernel triggers modem IPA asserts (ipa_hal.c:2393) and SSR
++# panics under Android 17 tethering; software forwarding works without it.
++on property:init.svc.vendor.ipacm=running
++    stop vendor.ipacm
 diff --git a/sepolicy/file.te b/sepolicy/file.te
 index 4e0bc64..20473d5 100644
 --- a/sepolicy/file.te
@@ -230,7 +236,7 @@ diff --git a/sepolicy/file_contexts b/sepolicy/file_contexts
 index 03c9a0c..074e972 100644
 --- a/sepolicy/file_contexts
 +++ b/sepolicy/file_contexts
-@@ -18,3 +18,9 @@
+@@ -18,3 +18,12 @@
  
  # Sensors
  /vendor/etc/sensors(/.*)? u:object_r:vendor_sensor_data_file:s0
@@ -240,6 +246,9 @@ index 03c9a0c..074e972 100644
 +# older HIDL @2.0 QTI implementation instead, which falls through to
 +# the generic vendor_file label with no init->HAL domain transition.
 +/vendor/bin/hw/android\.hardware\.thermal@2\.0-service\.qti u:object_r:hal_thermal_default_exec:s0
++
++# Persist partition block device (e2fsck on /mnt/product/persist).
++/dev/block/platform/soc/4744000\.sdhci/by-name/persist u:object_r:persist_block_device:s0
 diff --git a/sepolicy/genfs_contexts b/sepolicy/genfs_contexts
 index 0c7be84..116cb09 100644
 --- a/sepolicy/genfs_contexts

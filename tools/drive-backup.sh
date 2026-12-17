@@ -54,11 +54,8 @@ RESTIC_PASS_FILE=${RESTIC_PASSWORD_FILE:-$HOME/.restic-pass}
 BACKUP_WAIT=${BACKUP_WAIT:-0}
 FULL_TREE=${FULL_TREE:-0}
 
-gcloud_() { gcloud "$@" --project "$PROJECT" --zone "$ZONE"; }
-instance_status() {
-  gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE" \
-    --format='value(status)' 2>/dev/null || echo MISSING
-}
+# shellcheck source=tools/lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 need_vm() {
   local s; s=$(instance_status)

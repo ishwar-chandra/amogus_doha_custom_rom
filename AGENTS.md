@@ -71,12 +71,12 @@ Patch groups (30 total):
 
 |Area|Patches|Representative change|
 |---|---|---|
-|Device, storage, policy|8: `device/motorola/{amogus,amogus_doha,common,targets}`, `device/lineage/sepolicy`, `device/qcom/common`, `device/qcom/sepolicy_vndr/legacy-um`, `system/sepolicy`|ext4 system + `/metadata`, `nodiscard` on `/data`, zram 4 GiB, single read-ahead writer, sepolicy dedupe, Dolby Atmos wiring (`vendor/motorola-dolby`, dms@2.0, AudioFX removed)|
+|Device, storage, policy|8: `device/motorola/{amogus,amogus_doha,common,targets}`, `device/lineage/sepolicy`, `device/qcom/common`, `device/qcom/sepolicy_vndr/legacy-um`, `system/sepolicy`|ext4 system + `/metadata`, `nodiscard` on `/data`, zram 4 GiB, single read-ahead writer, `vendor.ipacm` disabled, `persist_block_device`, sepolicy dedupe + `amogus_doha/sepolicy/vendor` (`platform_app_36` Dolby, `vendor_location`, touch/health/init fixes), Dolby Atmos wiring (`vendor/motorola-dolby`, dms@2.0, AudioFX removed)|
 |Android 17 on 4.14|6: `packages/modules/Connectivity`, `hardware/interfaces`, `system/zygote`, `frameworks/base`, `art`, `frameworks/av`|BPF gates→warn, capability-bound `EINVAL` no longer panics, AppOp registration, pre-reboot dexopt symlink, frozen-callback `ENOSYS`|
 |Vendor, HIDL, blobs|11: `vendor/motorola/*`, `vendor/qcom/common`, `vendor/qcom/opensource/{audio/sm8150,interfaces,media/sm8150,thermal}`, `frameworks/hardware/interfaces`, `system/tools/hidl`, `hardware/{motorola,nxp/nfc}`|OEMCrypto, camera blob delta, restored `displayservice@1.0`/`fmt@1.0`, QCC/wificfr removal, thermal HAL rename|
 |Product, OTA, debloat|3: `vendor/lineage`, `packages/apps/Updater`, `packages/apps/crDroidSettings`|`DEBLOAT_BUILD` gating, per-channel OTA JSON, dead-preference pruning|
 |Launcher|1: `packages/apps/Launcher3`|`workspaceLoading` reset in `finally`, missing-drawable guard, DT2S default on|
-|Kernel|1: `kernel/motorola/msm-4.14`|IPA SSR guards and watchdog configs pending in the fork|
+|Kernel|1: `kernel/motorola/msm-4.14`|IPA SSR guards, watchdog configs, and Netfilter `CONNMARK` enabled in `amogus_defconfig`|
 
 ## Key Directories
 
@@ -145,7 +145,7 @@ Release/device operations: `tools/gcp-build.sh create|setup|gh-check|build|state
 `logs [--full]` formats the tail or streams the raw log; the VM is discovered
 from the gcloud project (`NAME`/`ZONE` select one of several; `create` labels
 new VMs `doha-build=1`). Also
-`tools/gcp-build-both.sh` (both variants, one VM/TAG, separate OTA channels),
+`tools/gcp-build.sh build-both` (both variants, one VM/TAG, separate OTA channels),
 `tools/drive-backup.sh backup|restore|status`, `tools/flash.sh gcp-out --list` then without
 `--list` to flash.
 

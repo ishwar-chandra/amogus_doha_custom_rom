@@ -2,7 +2,7 @@ diff --git a/BoardConfig.mk b/BoardConfig.mk
 index 9e00b92..fbca65a 100644
 --- a/BoardConfig.mk
 +++ b/BoardConfig.mk
-@@ -31,9 +31,49 @@ ifneq ($(TARGET_PREBUILT_KERNEL),)
+@@ -31,9 +31,50 @@ ifneq ($(TARGET_PREBUILT_KERNEL),)
        $(wildcard device/motorola/amogus-kernel/modules/*.ko)
  endif
  
@@ -34,6 +34,7 @@ index 9e00b92..fbca65a 100644
 +RECOVERY_KERNEL_MODULES := focaltech_0flash_mmi_doha.ko
 +BOARD_VENDOR_SEPOLICY_DIRS += device/motorola/amogus_doha/sepolicy/recovery
 +BOARD_VENDOR_SEPOLICY_DIRS += vendor/motorola-dolby/dolby/sepolicy/vendor
++BOARD_VENDOR_SEPOLICY_DIRS += device/motorola/amogus_doha/sepolicy/vendor
 +
 +# crDroid: doha has no quick-tap hardware. Without this, crDroid's
 +# vendor/lineage/config/crdroid.mk adds the ColumbusService package, which
@@ -333,6 +334,54 @@ index 0000000..8a22d4b
 +        enabled: false,
 +    },
 +}
+diff --git a/sepolicy/vendor/dolby.te b/sepolicy/vendor/dolby.te
+new file mode 100644
+--- /dev/null
++++ b/sepolicy/vendor/dolby.te
+@@ -0,0 +1,6 @@
++# DaxUI-patched and daxService are re-signed with the platform key and
++# target SDK <= 36, so Android 17 places them in platform_app_36.
++allow platform_app hal_dms_hwservice:hwservice_manager find;
++allow platform_app_36 hal_dms_hwservice:hwservice_manager find;
++binder_call(platform_app, hal_dms_default)
++binder_call(platform_app_36, hal_dms_default)
+diff --git a/sepolicy/vendor/vendor_location.te b/sepolicy/vendor/vendor_location.te
+new file mode 100644
+--- /dev/null
++++ b/sepolicy/vendor/vendor_location.te
+@@ -0,0 +1,4 @@
++# Restore AIDL ISensorManager access for vendor_location (loc_launcher /
++# slim_daemon) after location_slim_daemon.te was dropped from qcom/common.
++allow vendor_location fwk_sensor_service:service_manager find;
++binder_call(vendor_location, system_server)
+diff --git a/sepolicy/vendor/doha_fixes.te b/sepolicy/vendor/doha_fixes.te
+new file mode 100644
+--- /dev/null
++++ b/sepolicy/vendor/doha_fixes.te
+@@ -0,0 +1,11 @@
++# Health HAL reading SoC name prop on trinket.
++get_prop(hal_health_default, vendor_soc_name_prop)
++
++# vendor_moto_init_shell (modprobe cmdline read + FT8719 touch firmware props).
++allow vendor_moto_init_shell proc_cmdline:file r_file_perms;
++set_prop(vendor_moto_init_shell, vendor_hw_touch_prop)
++
++# Silence harmless quota/stat probes on read-only vendor/modem partitions.
++dontaudit installd { firmware_file bt_firmware_file vendor_fsg_file }:filesystem quotaget;
++dontaudit dumpstate vendor_fsg_file:dir getattr;
++dontaudit dumpstate vendor_fsg_file:filesystem getattr;
+diff --git a/sepolicy/vendor/property.te b/sepolicy/vendor/property.te
+new file mode 100644
+--- /dev/null
++++ b/sepolicy/vendor/property.te
+@@ -0,0 +1,1 @@
++vendor_restricted_prop(vendor_hw_touch_prop)
+diff --git a/sepolicy/vendor/property_contexts b/sepolicy/vendor/property_contexts
+new file mode 100644
+--- /dev/null
++++ b/sepolicy/vendor/property_contexts
+@@ -0,0 +1,1 @@
++vendor.hw.touch. u:object_r:vendor_hw_touch_prop:s0
 diff --git a/dolby/DaxUI.apk b/dolby/DaxUI.apk
 new file mode 100644
 index 0000000000000000000000000000000000000000..2c32063192e688e2f8b2f4c2ab21e5c48f032fee

@@ -141,7 +141,8 @@ JOBS=${JOBS:-12}
 
 # --project/--zone must follow the subcommand. Commands taking a
 # `-- <cmd>` tail (ssh, scp) cannot use this and spell the flags out.
-gcloud_() { gcloud "$@" --project "$PROJECT" --zone "$ZONE"; }
+# shellcheck source=tools/lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 # gcloud compute ssh logs in as the *local* username, but the whole build state
 # -- build.log, build.exit, build.channel, the tmux socket, ~/.gh_token -- lives
@@ -206,10 +207,6 @@ resolve_vuser() {
                          $1 ~ /\.value$/ && k=="doha-build-user" {print $2; exit}' || true)
   case ${VUSER:-} in ''|*[!A-Za-z0-9._-]*) VUSER=$(id -un) ;; esac
   VM=$VUSER@$NAME
-}
-instance_status() {
-  gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE" \
-    --format='value(status)' 2>/dev/null || echo MISSING
 }
 delete_instance() {
   [ "$(instance_status)" = MISSING ] || {
@@ -1127,6 +1124,21 @@ logs)
 ssh)    gcloud_ compute ssh "$VM" ;;
 fetch)  fetch_artifacts ;;
 delete) delete_instance ;;
+build-both)
+  export MACHINE=${MACHINE:-n2-custom-12-49152}
+  export TAG=${TAG:-crdroid-$(date +%Y%m%d)}
+  echo "VM: $NAME | tag: $TAG | machine: $MACHINE"
+  if [ "$(instance_status)" = RUNNING ]; then
+    echo "VM $NAME is RUNNING: reusing it, skipping create/setup"
+  else
+    DEBLOAT=0 "$0" create
+    DEBLOAT=0 "$0" setup
+  fi
+  DEBLOAT=0 "$0" build
+  DEBLOAT=0 NO_DELETE=1 "$0" finish
+  DEBLOAT=1 "$0" build
+  DEBLOAT=1 "$0" finish
+  echo "both variants built from one VM, released under $TAG" ;;
 
 *)      sed -n '2,26p' "$0"; exit 1 ;;
 esac

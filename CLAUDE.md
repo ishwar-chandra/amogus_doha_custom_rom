@@ -179,7 +179,7 @@ so the mechanism works unchanged. Never distribute an `-adbkey` build.
 - `gcp-build.sh create|setup|gh-check|build|state|logs|verify|release|ota|finish|auto-finish|fetch|delete|promote`
   drives a remote build and the OTA feed; discovers the gcloud project/VM
   (`NAME`/`ZONE` override). `logs [--full]` formats the tail or streams raw.
-- `gcp-build-both.sh` builds both variants on one VM.
+- `gcp-build.sh build-both` builds both variants on one VM.
 - `flash.sh` (set discovery via `.sha256sum`, checksum verify, both-slot
   flash + sideload), `device-check.sh`, `perf-audit.sh`,
   `perf-multitask.sh`, `bugreport-scan.py`, `logfmt.py`, `app-trace.sh`,

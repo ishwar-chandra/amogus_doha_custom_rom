@@ -24,28 +24,17 @@
 #   zram0 comp_algorithm             reported when readable; unreadable is SKIP
 set -uo pipefail
 
-READAHEAD_KB=${READAHEAD_KB:-128}
-ZRAM_MB=${ZRAM_MB:-4096}
-SKIN_THROTTLE_C=${SKIN_THROTTLE_C:-40}
+# shellcheck source=tools/lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+
+READAHEAD_KB=${READAHEAD_KB:-$DEFAULT_READAHEAD_KB}
+ZRAM_MB=${ZRAM_MB:-$DEFAULT_ZRAM_MB}
+SKIN_THROTTLE_C=${SKIN_THROTTLE_C:-$DEFAULT_SKIN_THROTTLE_C}
 # Internal: run against a fake sysfs tree instead of a phone (used to test this
 # script without hardware). Paths are read as $PERF_AUDIT_ROOT/<path>.
 FAKE_ROOT=${PERF_AUDIT_ROOT:-}
 
-PASS=0 WARN=0 FAIL=0 SKIP=0
-fails=()
-
-if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ] && [ -z "${NO_COLOR:-}" ]; then
-  G=$'\033[32m'; Y=$'\033[33m'; R=$'\033[31m'; D=$'\033[2m'; B=$'\033[1m'; N=$'\033[0m'
-else
-  G= Y= R= D= B= N=
-fi
-
-pass() { PASS=$((PASS+1)); printf '  %sPASS%s %s\n' "$G" "$N" "$*"; }
-warn() { WARN=$((WARN+1)); printf '  %sWARN%s %s\n' "$Y" "$N" "$*"; }
-fail() { FAIL=$((FAIL+1)); fails+=("$*"); printf '  %sFAIL%s %s\n' "$R" "$N" "$*"; }
-skip() { SKIP=$((SKIP+1)); printf '  %sSKIP%s %s\n' "$D" "$N" "$*"; }
-info() { printf '  %sinfo%s %s\n' "$D" "$N" "$*"; }
-head2() { printf '\n%s%s%s\n' "$B" "$1" "$N"; }
+init_check_counters
 
 # Value of a sysfs/proc file, with \r stripped. Empty means "not present".
 val() {

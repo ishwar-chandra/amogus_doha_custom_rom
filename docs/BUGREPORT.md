@@ -741,3 +741,25 @@ It is restored together with the `ro.product.bevice` deletion below.
 rejects. It never had an effect; the property that matters, `ro.product.device`, comes from the
 device tree.
 **Fix:** drop or correct the line where the vendor props are generated; no behaviour change.
+
+
+## Capture K (2026-12-18)
+
+File: `bugreport-doha-CP2A.260605.016-2026-12-18-00-34-52.zip`, captured
+2026-12-18 00:34 on the 2026-12-09 build (`crDroid v13.2-20261209`,
+`CP2A.260605.016`, Android 17 / SDK 37, kernel `4.14.357-openela+ #4`,
+radio `M6125_43.45.03.48R`, BSNL + JIO dual-SIM, uptime 3 min, boot reason
+`kernel_panic`).
+
+| # | Defect | Evidence | Status & Fix Location |
+|---|---|---|---|
+| K1 | Modem IPA assert → kernel panic on USB tethering | `last_kmsg` / `last_kmsg.6`: `ipa_hal.c:2393` (`IRQ_STTS: 0x01812080`) → `ipa3_q6_set_ex_path_to_apps` timeout `-62` → `BUG()` at `ipa.c:4117` while `rndis0` had HIDL 1.0 offload active | **Partially code-fixed**: `vendor.ipacm` disabled in `patches/device/motorola/amogus.patch` (`init.amogus.rc`); `ipa.c:4117` `BUG()` removal tracked in `docs/REMAINING_LOCAL_PATCHES.md` |
+| K2 | Dolby Atmos (`daxService`) unable to bind DMS HAL | 101x `avc: denied { find }` for `platform_app_36` → `hal_dms_hwservice` (`NoSuchElementException`) | **Code-fixed**: `sepolicy/vendor/dolby.te` in `patches/device/motorola/amogus_doha.patch` |
+| K3 | Missing Netfilter `CONNMARK` kernel support | `iptables`/`ip6tables`: `Extension CONNMARK is not supported` | **Code-fixed**: `CONFIG_NETFILTER_XT_{CONNMARK,TARGET_CONNMARK,MATCH_CONNMARK}=y` in `patches/kernel/motorola/msm-4.14.patch` |
+| K4 | `dumpstate` child timeouts (`pidfd_open` `ENOSYS`) | `dumpstate_log.txt` child kills after ~18 ms + `signal`/`sigkill` denials on `derive_sdk`, `perfetto`, `aflags` | **Pending local-tree patch**: `frameworks/native/cmds/dumpstate/dumpstate.cpp` (`docs/REMAINING_LOCAL_PATCHES.md`) |
+| K5 | `vendor_location` denied `ISensorManager` | `avc: denied { find }` on `fwk_sensor_service` | **Code-fixed**: `sepolicy/vendor/vendor_location.te` in `patches/device/motorola/amogus_doha.patch` |
+| K6 | `amogus-sh` sensor bind-mount denied | `amogus-sh` denied `sys_admin` / `mounton` on `/vendor/etc/sensors/config` | **Pending local-tree patch**: build-time `PRODUCT_COPY_FILES` copy (`docs/REMAINING_LOCAL_PATCHES.md`) |
+| K7 | 7 `/vendor/build.prop` props rejected by `vendor_init` | `persist.vendor.cne.feature` + 6 system/BT/radio props denied | **Partially code-fixed**: `vendor_cnd_prop` allowed in `patches/device/qcom/common.patch`; 6 non-vendor props tracked in `docs/REMAINING_LOCAL_PATCHES.md` |
+| K8 | Unlabeled persist block device & minor SELinux denials | `e2fsck` denied on `mmcblk0p47`, `vendor_moto_init_shell` (`proc_cmdline`, `vendor.hw.touch.*`), `hal_health_default` (`vendor_soc_name_prop`), `installd`/`dumpstate`/`gpuservice` probes | **Code-fixed**: `patches/device/motorola/amogus.patch`, `patches/device/motorola/amogus_doha.patch`, `patches/system/sepolicy.patch` |
+| K9 | Premature `SEVERE` thermal throttling (`Thermal Status: 3`) | `dumpsys thermalservice`: `skin` (`xo_therm`) = `46.34°C` (`mStatus=3`) while `battery` = `38.5°C` | **Code-fixed**: raised default `SKIN_THROTTLE_C` from `40` to `45` in `build.sh` |
+| K10 | Widevine L1 → L3 fallback, Wi-Fi `power_profile` inflation, double `zram0` init | `WVCdm`: `Could not initialize L1`; `BatteryUsageStats`: wifi > `3271.0 mAh`; `zram`: `Cannot change disksize for initialized device` | **Logged for follow-up**: tracked in `docs/TODO.md` |

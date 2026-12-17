@@ -164,7 +164,7 @@ tools/gcp-build.sh finish            # or wait on an already-started build
 For both variants on one VM:
 
 ```sh
-tools/gcp-build-both.sh             # standard, release, then debloat, release
+tools/gcp-build.sh build-both             # standard, release, then debloat, release
 ```
 
 The wrapper builds sequentially on `n2-custom-12-49152`; the first `finish`
@@ -397,3 +397,38 @@ the number of knobs the phone is not actually running.
 
 - [x] `AGENTS.md`'s patch-map row for this patch is written; the patch map includes
   the debloat gating and the Dolby/audio changes.
+
+
+## Bugreport follow-ups (2026-12-18)
+
+- [x] Disable legacy IPA hardware tether offload (`vendor.ipacm` stopped in
+  `patches/device/motorola/amogus.patch`) to prevent modem IPA asserts during
+  USB/Wi-Fi tethering.
+- [x] Add `device/motorola/amogus_doha/sepolicy/vendor/` (`dolby.te`,
+  `vendor_location.te`, `doha_fixes.te`, `property.te`, `property_contexts`)
+  for `platform_app_36` Dolby DMS access, `vendor_location` `fwk_sensor_service`,
+  `hal_health_default` `vendor_soc_name_prop`, `vendor_moto_init_shell`
+  (`proc_cmdline`, `vendor_hw_touch_prop`), and harmless `installd`/`dumpstate`
+  `dontaudit` rules.
+- [x] Enable `CONFIG_NETFILTER_XT_CONNMARK` (+ target/match) in
+  `patches/kernel/motorola/msm-4.14.patch`.
+- [x] Label `/dev/block/platform/soc/4744000.sdhci/by-name/persist` as
+  `persist_block_device` (`patches/device/motorola/amogus.patch`), allow
+  `vendor_init` `vendor_cnd_prop` (`patches/device/qcom/common.patch`), and
+  silence `gpuservice` `fs_bpf` getattr (`patches/system/sepolicy.patch`).
+- [ ] Local-tree patches (`docs/REMAINING_LOCAL_PATCHES.md`): remove `BUG()` in
+  `ipa3_q6_pre_shutdown_cleanup` (`ipa.c:4117`), add `pidfd_open` `ENOSYS`
+  fallback in `frameworks/native/cmds/dumpstate/dumpstate.cpp`, switch
+  `config-doha` sensors to build-time copy, and move the 6 remaining rejected
+  vendor props out of vendor prop files.
+- [ ] Device-verify after rebuild: USB tethering stability (no IPA assert or
+  panic), Dolby `daxService` binds `hal_dms_hwservice` cleanly, `e2fsck` on
+  `/mnt/product/persist`, and zero `CONNMARK` warnings in logcat.
+- [x] Raise default `SKIN_THROTTLE_C` from `40` to `45` in `build.sh`, optimize
+  `build.sh` (check `snippets/`, cache `worktree_id`/hashes, `hash_dir=false`,
+  auto-`installclean` on `DEBLOAT` flip, `cp --reflink=auto`), fix trailing
+  space in `patches/vendor/qcom/opensource/media/sm8150.patch`, and add
+  `diagnostics` detectors to `tools/bugreport-scan.py`.
+- [ ] Follow-up investigations from Capture K: Wi-Fi current calibration in
+  `power_profile.xml` (`BatteryUsageStats` wifi > 3271 mAh), skipping duplicate
+  `zram0` setup in `qcom-post-boot`, and Widevine L1 fallback on unlocked BL.

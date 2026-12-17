@@ -31,12 +31,14 @@ set -euo pipefail
 ADB=${ADB:-adb}
 PKG=com.google.android.gms
 HERE="$(dirname "$(readlink -f "$0")")"
+SCRIPT_NAME=gms-trim
+# shellcheck source=tools/lib.sh
+source "$HERE/lib.sh"
 LIST="$HERE/gms-trim.components"
 STATE_FILE="$HERE/.gms-trim.state"
 DEFAULT_GROUPS="ads,analytics,stats"
 
 SU=0
-die() { printf 'gms-trim: %s\n' "$*" >&2; exit 1; }
 
 # pm wrapper: root shell if the device has one, otherwise the adb shell user.
 pm_do() {
