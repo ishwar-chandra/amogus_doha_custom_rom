@@ -10,6 +10,7 @@
 #   FULL_TREE=1  tools/drive-backup.sh backup    # also snapshot the worktrees
 #   tools/drive-backup.sh restore           # latest Drive snapshot -> a fresh VM
 #   tools/drive-backup.sh status            # snapshots on Drive / is a job running
+#   tools/drive-backup.sh reset             # purge old restic repo, generate & upload new pass
 #
 # The work runs inside tmux on the VM, so a dropped laptop connection cannot
 # interrupt it. restic on top of rclone chunks and deduplicates, so a later
@@ -51,6 +52,8 @@ RCLONE_CONF=${RCLONE_CONF:-$HOME/.config/rclone/rclone.conf}
 BACKUP_REMOTE=${BACKUP_REMOTE:-gdrive:doha-backup/crdroid-17.0}
 RESTIC_REPO=${RESTIC_REPOSITORY:-rclone:$BACKUP_REMOTE/restic}
 RESTIC_PASS_FILE=${RESTIC_PASSWORD_FILE:-$HOME/.restic-pass}
+PASS_REMOTE=${PASS_REMOTE:-$BACKUP_REMOTE/restic-pass.txt}
+UPLOAD_PASS=${UPLOAD_PASS:-1}
 BACKUP_WAIT=${BACKUP_WAIT:-0}
 FULL_TREE=${FULL_TREE:-0}
 
@@ -84,7 +87,40 @@ push_prereqs() {
 # restic cannot read the repository without the passphrase, and a fresh VM has
 # never seen it. Push RESTIC_PASSWORD or the file it names, always to the fixed
 # VM path the tmux jobs expect.
+# Try to recover the passphrase from Drive if the local file is missing.
+fetch_pass_from_drive() {
+  command -v rclone >/dev/null || return 1
+  [ -s "$RCLONE_CONF" ] || return 1
+  local tmp; tmp=$(mktemp)
+  if rclone --config "$RCLONE_CONF" copyto "$PASS_REMOTE" "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+    umask 077
+    mkdir -p "$(dirname "$RESTIC_PASS_FILE")"
+    mv "$tmp" "$RESTIC_PASS_FILE"
+    chmod 600 "$RESTIC_PASS_FILE"
+    echo "pass: recovered $RESTIC_PASS_FILE from $PASS_REMOTE"
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+upload_pass_to_drive() {
+  [ "$UPLOAD_PASS" = 1 ] || return 0
+  command -v rclone >/dev/null || return 0
+  [ -s "$RCLONE_CONF" ] || return 0
+  if [ -n "${RESTIC_PASSWORD:-}" ]; then
+    printf '%s\n' "$RESTIC_PASSWORD" | rclone --config "$RCLONE_CONF" rcat "$PASS_REMOTE" \
+      && echo "pass: uploaded passphrase copy to $PASS_REMOTE"
+  elif [ -s "$RESTIC_PASS_FILE" ]; then
+    rclone --config "$RCLONE_CONF" copyto "$RESTIC_PASS_FILE" "$PASS_REMOTE" \
+      && echo "pass: uploaded passphrase copy to $PASS_REMOTE"
+  fi
+}
+
 push_restic_pass() {
+  if [ -z "${RESTIC_PASSWORD:-}" ] && [ ! -s "$RESTIC_PASS_FILE" ]; then
+    fetch_pass_from_drive || true
+  fi
   if [ -n "${RESTIC_PASSWORD:-}" ]; then
     printf '%s\n' "$RESTIC_PASSWORD" \
       | gcloud_ compute ssh "$NAME" --command 'umask 077; cat > ~/.restic-pass' \
@@ -138,6 +174,7 @@ auth)
 backup)
   need_vm backup
   push_restic_pass
+  upload_pass_to_drive
   tmpd=$(mktemp -d); trap 'rm -rf "$tmpd"' EXIT
   cat > "$tmpd/doha-backup.sh" <<'BACKUP_SH'
 #!/bin/bash
@@ -205,9 +242,9 @@ fail() { echo "restore FAILED: $*"; echo 1 > "$HOME/restore.exit"; exit 1; }
 
 echo "=== restore start $(date -u) repo=$RESTIC_REPOSITORY ==="
 mkdir -p "$BUILD" "$CACHE"
-restic snapshots --tag doha --last 1 >/dev/null 2>&1 || fail "no doha snapshot on $RESTIC_REPOSITORY"
+restic snapshots --tag doha --latest 1 >/dev/null 2>&1 || fail "no doha snapshot on $RESTIC_REPOSITORY"
 
-snap=$(restic snapshots --tag doha --last 1 --json | sed -n 's/.*"short_id":"\([0-9a-f]*\)".*/\1/p' | tail -1)
+snap=$(restic snapshots --tag doha --latest 1 --json | sed -n 's/.*"short_id":"\([0-9a-f]*\)".*/\1/p' | tail -1)
 [ -n "$snap" ] || fail "could not read the latest snapshot id"
 echo "restoring snapshot $snap..."
 restic restore "$snap" --target / || fail "restic restore failed"
@@ -217,7 +254,7 @@ echo 0 > "$HOME/restore.exit"
 echo "=== restore done $(date -u) ==="
 RESTORE_SH
   push_prereqs
-  gcloud_ compute ssh "$NAME" --command "RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass restic snapshots --tag doha --last 1 >/dev/null" \
+  gcloud_ compute ssh "$NAME" --command "RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass restic snapshots --tag doha --latest 1 >/dev/null" \
     || { echo "restore: no doha snapshot on $RESTIC_REPO" >&2; exit 1; }
   gcloud_ compute scp --quiet "$tmpd/doha-restore.sh" "$NAME:doha-restore.sh" >/dev/null
   gcloud_ compute ssh "$NAME" --command "
@@ -240,6 +277,17 @@ status)
     RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass \
       restic snapshots --tag doha --compact 2>&1 | tail -5
     df -h /mnt/build /mnt/cache | tail -2" ;;
+
+reset)
+  [ -s "$RCLONE_CONF" ] || { echo "reset: missing rclone config: $RCLONE_CONF" >&2; exit 1; }
+  command -v rclone >/dev/null || { echo "reset: rclone is not installed" >&2; exit 1; }
+  rclone --config "$RCLONE_CONF" purge "${RESTIC_REPO#rclone:}" 2>/dev/null || true
+  umask 077
+  mkdir -p "$(dirname "$RESTIC_PASS_FILE")"
+  openssl rand -base64 32 > "$RESTIC_PASS_FILE"
+  chmod 600 "$RESTIC_PASS_FILE"
+  echo "reset: wrote fresh passphrase to $RESTIC_PASS_FILE"
+  UPLOAD_PASS=1 upload_pass_to_drive ;;
 
 *)
   awk 'NR>1 { if (/^set /) exit; sub(/^# ?/, ""); print }' "$0"

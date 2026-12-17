@@ -11,7 +11,7 @@
 #   finish    wait for the build, verify, release, update OTA, then delete
 #   auto-finish              build both variants, then publish them together in one
 #                            release; runs on the VM, nothing to babysit, no delete
-#   att|logs|state|ssh|delete
+#   att|logs|state|stop|ssh|delete
 #   fetch                    copy zips/ into $OUT and retry until every file's
 #                            size matches the VM (scp truncates big files and
 #                            still exits 0)
@@ -60,7 +60,7 @@
 #                 works from the phone's first boot. Test builds only: the
 #                 zip gets an -adbkey suffix and must never be distributed.
 #   JOBS          compile jobs         (default: MACHINE's vCPUs)
-#   SYNC_JOBS     repo sync jobs       (default: nproc)
+#   SYNC_JOBS     repo sync jobs       (default: 4; avoids AOSP HTTP 429)
 #   REPO_DEPTH    shallow clone depth  (default: 1; empty = full history)
 #   REPO, OUT, GH_REPO, OTA_REPO, TAG
 #   BRANCH        branch to build (default: the branch checked out in this repo)
@@ -68,6 +68,17 @@
 #   AUTO_FINISH=1                       `build` waits for success, releases,
 #                                       updates OTA and deletes in one command
 set -euo pipefail
+
+# Accept leading --release / --test flags before the subcommand (e.g.
+# `tools/gcp-build.sh --test build` or `tools/gcp-build.sh --release build`).
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --release) RELEASE=1; shift ;;
+    --test)    TEST=1; shift ;;
+    --)        shift; break ;;
+    *)         break ;;
+  esac
+done
 
 PROJECT=${PROJECT:-$(gcloud config get-value project 2>/dev/null)}
 ZONE=${ZONE:-}
@@ -111,7 +122,7 @@ SYNC_MACHINE=${SYNC_MACHINE:-$MACHINE}
 DISK=${DISK:-50GB}
 DISK_TYPE=${DISK_TYPE:-pd-standard}
 SWAP_GB=${SWAP_GB:-32}
-SYNC_JOBS=${SYNC_JOBS:-nproc}
+SYNC_JOBS=${SYNC_JOBS:-4}
 REPO_DEPTH=${REPO_DEPTH-1}
 REPO=${REPO:-https://github.com/ishwar-chandra/amogus_doha_custom_rom.git}
 # Repo root, not $PWD: the script may be started from anywhere (tools/, or an
@@ -736,7 +747,7 @@ REMOTE
 # create/delete never log in (and create is the first call on a fresh VM, so
 # there is no metadata to read yet); everything that talks to the VM does.
 case "${1:-}" in
-  setup|build|state|verify|release|ota|att|logs|ssh|fetch|finish|auto-finish|delete)
+  setup|build|state|stop|verify|release|ota|att|logs|ssh|fetch|finish|auto-finish|delete)
     resolve_instance; resolve_vuser ;;
   create)
     # create is the first call on a fresh project, so it needs a name and zone.
@@ -1140,6 +1151,7 @@ logs)
     fi
     sleep 5
   done ;;
+stop)   gcloud_ compute ssh "$VM" --command "tmux kill-session -t '$SESSION' 2>/dev/null || true; pkill -f 'repo/main.py' 2>/dev/null || true; pkill -f 'git-remote-https' 2>/dev/null || true; echo 'stopped $SESSION on $NAME'" ;;
 ssh)    gcloud_ compute ssh "$VM" ;;
 fetch)  fetch_artifacts ;;
 delete) delete_instance ;;

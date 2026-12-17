@@ -19,7 +19,7 @@
 #                 branch, or main when MANIFEST_URL is set)
 #   CCACHE_SIZE   ccache size limit (default: 50G)
 #   SKIN_THROTTLE_C  skin temperature (°C) at which the thermal HAL reports
-#                 throttling (default: 40)
+#                 throttling (default: 45)
 #   OTA_CHANNEL   Updater feed baked into the build: standard (default),
 #                 debloat or test. The test feed is the maintainer-only one
 #                 used before an artifact is promoted to standard; a build
@@ -149,6 +149,17 @@ if [ "${SKIP_SYNC:-0}" != 1 ]; then
   # and the patch application already hard-resets each patched project.
   repo sync -c -j"$SYNC_JOBS" --retry-fetches=5 --optimized-fetch --force-checkout \
     --no-tags --no-clone-bundle
+  # An interrupted sync can leave nested clang-r383902 in place while the parent
+  # prebuilts/clang/host/linux-x86 checkout lacks Android.bp (breaking Soong on
+  # trusty_dirgroup_prebuilts_clang_host_linux-x86). Self-heal automatically.
+  if [ ! -f prebuilts/clang/host/linux-x86/Android.bp ]; then
+    echo "build.sh: prebuilts/clang/host/linux-x86/Android.bp missing; force-resyncing clang prebuilts"
+    rm -rf prebuilts/clang/host/linux-x86 \
+           .repo/projects/prebuilts/clang/host/linux-x86.git \
+           .repo/project-objects/platform/prebuilts/clang/host/linux-x86.git
+    repo sync -c -j"$SYNC_JOBS" --retry-fetches=5 --force-sync --no-tags --no-clone-bundle \
+      prebuilts/clang/host/linux-x86 prebuilts/clang/host/linux-x86/clang-r383902
+  fi
 fi
 
 # The tree object of a project's working tree, including untracked files, so
