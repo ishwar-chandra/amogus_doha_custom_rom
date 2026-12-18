@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """Minimalist Interactive Terminal UI for the amogus_doha custom ROM build kit.
 
-Clean, Claude Code-inspired 30/70 split-pane layout with zero external
-dependencies (Python 3 stdlib + curses): warm coral accent, hairline dividers,
-live `/` command filter, Tab section jumping, built-in guides, and inline live
-log streaming directly in the right 70% pane without leaving the TUI.
+Clean, Claude Code-inspired 20/80 split-pane layout with zero external
+dependencies (Python 3 stdlib + curses): semantic color psychology, live `/`
+filtering, Tab section jumping, unattended VM tmux pipeline, clean vs. full
+raw log streaming directly in the right 80% pane, right-pane-only mouse drag
+selection, clickable controls, and comprehensive error handling.
 """
 
 import base64
 import collections
-import shutil
 import curses
 import datetime
 import os
 import re
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import textwrap
@@ -35,7 +37,7 @@ PROFILES = [
         "env": {"OTA_CHANNEL": "test", "DEBLOAT": "0"},
     },
     {
-        "name": "Release Standard",
+        "name": "Release Std",
         "detail": "user · ota/standard · DEBLOAT=0",
         "flag": "--release",
         "env": {"OTA_CHANNEL": "standard", "DEBLOAT": "0"},
@@ -56,7 +58,7 @@ C_MUTED = 4     # Readable silver (secondary metadata & footer hints)
 C_LINE = 5      # Visible hairline divider
 C_GREEN = 6     # Go / Build / Live / Success / Inline-stream indicator
 C_BLUE = 7      # Infrastructure / VM / Calm control / Script commands
-C_PURPLE = 8    # Milestones / Release & OTA / Flags / Git branch
+C_PURPLE = 8    # Shipping / Pipeline / Release & OTA / Flags / Branch
 C_AMBER = 9     # Storage / Backup / Tips / Caution / ENV overrides
 C_TEAL = 10     # Analysis / Diagnostics & Git
 C_RED = 11      # Stop / Danger / Irreversible / Errors ONLY
@@ -64,20 +66,24 @@ C_SEL_BG = 12   # Selected normal row (subtle slate + pure white)
 C_SEL_BAR = 13  # Selected coral pointer on slate
 C_SEL_RED = 14  # Selected danger row (deep crimson + pure white)
 C_BTN = 15      # Clickable action button pill
-C_LOG_SEL = 16  # Mouse-selected log text highlight
+C_BTN_ALT = 16  # Active toggle button pill (purple/amber)
+C_LOG_SEL = 17  # Mouse-selected log text highlight
 
 CAT_META = {
-    "VM":      {"icon": "◈", "color": C_BLUE},
-    "BUILD":   {"icon": "⚙", "color": C_GREEN},
-    "RELEASE": {"icon": "❖", "color": C_PURPLE},
-    "BACKUP":  {"icon": "↻", "color": C_AMBER},
-    "DEVICE":  {"icon": "◎", "color": C_TEAL},
-    "GIT":     {"icon": "⎇", "color": C_TEAL},
+    "VM":       {"icon": "◈", "color": C_BLUE},
+    "BUILD":    {"icon": "⚙", "color": C_GREEN},
+    "PIPELINE": {"icon": "❖", "color": C_PURPLE},
+    "BACKUP":   {"icon": "↻", "color": C_AMBER},
+    "DEVICE":   {"icon": "◎", "color": C_TEAL},
+    "GIT":      {"icon": "⎇", "color": C_TEAL},
 }
 
 
 def init_theme() -> None:
-    curses.use_default_colors()
+    try:
+        curses.use_default_colors()
+    except curses.error:
+        pass
     if curses.COLORS >= 256:
         curses.init_pair(C_CORAL,   209, -1)   # warm coral (focus)
         curses.init_pair(C_TEXT,    255, -1)   # pure white
@@ -86,7 +92,7 @@ def init_theme() -> None:
         curses.init_pair(C_LINE,    243, -1)   # visible hairline
         curses.init_pair(C_GREEN,   114, -1)   # emerald green (build / go / live)
         curses.init_pair(C_BLUE,    117, -1)   # sky blue (VM / infra / cmd)
-        curses.init_pair(C_PURPLE,  141, -1)   # lavender (release / OTA / flags)
+        curses.init_pair(C_PURPLE,  141, -1)   # lavender (pipeline / release / OTA)
         curses.init_pair(C_AMBER,   221, -1)   # warm gold (backup / tips / warn)
         curses.init_pair(C_TEAL,    80,  -1)   # aqua teal (diagnostics / git)
         curses.init_pair(C_RED,     203, -1)   # coral red (danger / errors)
@@ -94,6 +100,7 @@ def init_theme() -> None:
         curses.init_pair(C_SEL_BAR, 209, 238)  # coral pointer on slate
         curses.init_pair(C_SEL_RED, 255, 52)   # deep crimson + white (danger focus)
         curses.init_pair(C_BTN,     255, 24)   # clean clickable button pill
+        curses.init_pair(C_BTN_ALT, 16,  141)  # lavender toggle button pill
         curses.init_pair(C_LOG_SEL, 16,  117)  # crisp sky-blue text selection
     else:
         curses.init_pair(C_CORAL,   curses.COLOR_YELLOW,  -1)
@@ -111,10 +118,13 @@ def init_theme() -> None:
         curses.init_pair(C_SEL_BAR, curses.COLOR_YELLOW,  -1)
         curses.init_pair(C_SEL_RED, curses.COLOR_WHITE,   curses.COLOR_RED)
         curses.init_pair(C_BTN,     curses.COLOR_BLACK,   curses.COLOR_CYAN)
+        curses.init_pair(C_BTN_ALT, curses.COLOR_BLACK,   curses.COLOR_MAGENTA)
         curses.init_pair(C_LOG_SEL, curses.COLOR_BLACK,   curses.COLOR_CYAN)
 
 
 def disp_width(s: str) -> int:
+    if s.isascii():
+        return len(s)
     w = 0
     for ch in s:
         if unicodedata.combining(ch):
@@ -126,6 +136,10 @@ def disp_width(s: str) -> int:
 def truncate_w(s: str, max_w: int) -> str:
     if max_w <= 0:
         return ""
+    if s.isascii():
+        if len(s) <= max_w:
+            return s
+        return (s[: max_w - 1] + "…") if max_w >= 1 else ""
     if disp_width(s) <= max_w:
         return s
     out = []
@@ -138,6 +152,36 @@ def truncate_w(s: str, max_w: int) -> str:
         out.append(ch)
         cur += cw
     return "".join(out) + ("…" if max_w >= 1 else "")
+
+
+def _fast_wrap(raw: str, width: int) -> list[str]:
+    if not raw:
+        return [""]
+    if width <= 1:
+        return [raw]
+    if raw.isascii():
+        n = len(raw)
+        if n <= width:
+            return [raw]
+        out: list[str] = []
+        i = 0
+        lookback = min(16, width // 4)
+        while i < n:
+            end = i + width
+            if end >= n:
+                out.append(raw[i:])
+                break
+            sp = raw.rfind(" ", end - lookback, end + 1)
+            if sp > i:
+                out.append(raw[i:sp])
+                i = sp + 1
+            else:
+                out.append(raw[i:end])
+                i = end
+        return out or [""]
+    if disp_width(raw) <= width:
+        return [raw]
+    return textwrap.wrap(raw, width=width, replace_whitespace=False, drop_whitespace=False) or [""]
 
 
 def pad_w(s: str, target_w: int) -> str:
@@ -156,17 +200,26 @@ def safe_put(win, y: int, x: int, text: str, max_w: int, attr: int = 0) -> int:
     return disp_width(clipped)
 
 
+def set_drag_tracking(enabled: bool) -> None:
+    """Toggle xterm button-event tracking (?1002h) for live drag selection."""
+    try:
+        sys.stdout.write("\x1b[?1002h" if enabled else "\x1b[?1002l")
+        sys.stdout.flush()
+    except Exception:
+        pass
+
+
 def git_branch() -> str:
     try:
         out = subprocess.check_output(
             ["git", "-C", str(ROOT), "rev-parse", "--abbrev-ref", "HEAD"],
             stderr=subprocess.DEVNULL,
             text=True,
+            timeout=2,
         ).strip()
         return out or "detached"
     except Exception:
         return "unknown"
-
 
 
 def copy_to_clipboard(text: str) -> str:
@@ -183,7 +236,6 @@ def copy_to_clipboard(text: str) -> str:
                     return cmd[0]
             except Exception:
                 pass
-    # Fallback: OSC 52 (works in Kitty, Alacritty, Foot, WezTerm, Konsole, tmux)
     try:
         b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
         sys.stdout.write(f"\x1b]52;c;{b64}\x07")
@@ -193,31 +245,95 @@ def copy_to_clipboard(text: str) -> str:
         return ""
 
 
-class LogStreamer:
-    """Streams command stdout/stderr into a thread-safe buffer for inline display."""
+def validate_command(argv: list) -> str | None:
+    """Preflight-check local script or binary before running; return error message or None."""
+    if not argv:
+        return "Empty command."
+    exe = argv[0]
+    local_p = ROOT / exe
+    if "/" in exe and not exe.startswith("/"):
+        if not local_p.exists():
+            return f"Script not found: {exe} (expected at {local_p})"
+        if not os.access(local_p, os.X_OK):
+            try:
+                local_p.chmod(local_p.stat().st_mode | 0o111)
+            except OSError as exc:
+                return f"Script not executable: {exe} ({exc}). Run: chmod +x {exe}"
+    elif not exe.startswith("/") and shutil.which(exe) is None:
+        return f"Required command not found in PATH: {exe}"
+    return None
 
-    def __init__(self, max_lines: int = 2000) -> None:
+
+class LogStreamer:
+    """Streams command stdout/stderr into a thread-safe buffer with an O(1) incremental wrap cache."""
+
+    def __init__(self, max_lines: int = 8000) -> None:
         self._lock = threading.Lock()
+        self._max_lines = max_lines
         self.lines: collections.deque[str] = collections.deque(maxlen=max_lines)
-        self.active = False      # whether the right pane shows the log viewer
-        self.running = False     # whether the subprocess is currently alive
-        self.stopped = False     # whether the user manually stopped it
+        self.active = False
+        self.running = False
+        self.stopped = False
         self.title = ""
         self.cmd_str = ""
         self.rc: int | None = None
         self.follow = True
-        self.scroll_back = 0     # lines scrolled up from the bottom
-        self.copy_notice = ""    # brief confirmation after yanking logs
+        self.scroll_back = 0
+        self.copy_notice = ""
+        self.raw_mode = False     # True = print full raw log as-is (no tinting/filtering)
+        self.is_build_log = False # Enables [ Clean / Full Raw ] quick toggle button
         self._proc: subprocess.Popen | None = None
         self._thread: threading.Thread | None = None
+        # Incremental wrap-cache state (protected by _lock)
+        self._gen = 0
+        self._seq = 0
+        self._evicted = 0
+        self._ver = 0
+        self._v_w = 0
+        self._v_gen = -1
+        self._v_seq = 0
+        self._v_evicted = 0
+        self._v_lines: list[str] = []
+        self._v_head = 0
+        self._v_counts: collections.deque[int] = collections.deque()
+        self._last_max_sb = 0
 
-    def start(self, title: str, argv: list, extra_env: dict | None = None) -> None:
+    def _append_locked(self, line: str) -> None:
+        if len(self.lines) == self._max_lines:
+            self._evicted += 1
+        self.lines.append(line)
+        self._seq += 1
+        self._ver += 1
+
+    def _reset_cache_locked(self) -> None:
+        self._v_w = 0
+        self._v_gen = -1
+        self._v_seq = 0
+        self._v_evicted = 0
+        self._v_lines = []
+        self._v_head = 0
+        self._v_counts.clear()
+        self._last_max_sb = 0
+
+    def version_token(self) -> int:
+        with self._lock:
+            return self._ver
+
+    def start(
+        self,
+        title: str,
+        argv: list,
+        extra_env: dict | None = None,
+        raw_mode: bool = False,
+        is_build_log: bool = False,
+    ) -> None:
         self.stop()
-        env = os.environ.copy()
-        if extra_env:
-            env.update({k: str(v) for k, v in extra_env.items()})
         with self._lock:
             self.lines.clear()
+            self._gen += 1
+            self._seq = 0
+            self._evicted = 0
+            self._reset_cache_locked()
             self.active = True
             self.running = True
             self.stopped = False
@@ -227,6 +343,21 @@ class LogStreamer:
             self.follow = True
             self.scroll_back = 0
             self.copy_notice = ""
+            self.raw_mode = raw_mode
+            self.is_build_log = is_build_log
+            self._ver += 1
+
+        err = validate_command(argv)
+        if err:
+            with self._lock:
+                self._append_locked(f"ERROR: {err}")
+                self.running = False
+                self.rc = 127
+            return
+
+        env = os.environ.copy()
+        if extra_env:
+            env.update({k: str(v) for k, v in extra_env.items()})
 
         try:
             proc = subprocess.Popen(
@@ -243,7 +374,7 @@ class LogStreamer:
             self._proc = proc
         except Exception as exc:
             with self._lock:
-                self.lines.append(f"Error starting command: {exc}")
+                self._append_locked(f"ERROR: Failed to launch command: {exc}")
                 self.running = False
                 self.rc = 1
             return
@@ -254,15 +385,19 @@ class LogStreamer:
                 for raw in p.stdout:
                     clean = ANSI_RE.sub("", raw.rstrip("\n")).expandtabs(4)
                     with self._lock:
-                        self.lines.append(clean)
+                        self._append_locked(clean)
             except Exception as exc:
                 with self._lock:
-                    self.lines.append(f"[stream error: {exc}]")
+                    self._append_locked(f"ERROR: Stream interrupted ({exc})")
             finally:
-                rc = p.wait()
+                try:
+                    rc = p.wait(timeout=2)
+                except Exception:
+                    rc = -1
                 with self._lock:
                     self.rc = rc
                     self.running = False
+                    self._ver += 1
 
         t = threading.Thread(target=_reader, args=(proc,), daemon=True)
         self._thread = t
@@ -274,6 +409,7 @@ class LogStreamer:
         if p is not None and p.poll() is None:
             with self._lock:
                 self.stopped = True
+                self._ver += 1
             try:
                 p.terminate()
                 p.wait(timeout=1.5)
@@ -284,13 +420,89 @@ class LogStreamer:
                     pass
         with self._lock:
             self.running = False
+            self._ver += 1
 
     def close(self) -> None:
         self.stop()
         with self._lock:
             self.active = False
+            self._ver += 1
 
-    def snapshot(self) -> tuple[list[str], bool, bool, int | None, str, str, bool, int]:
+    def _sync_wrap_cache_locked(self, text_w: int) -> None:
+        if self._v_w != text_w or self._v_gen != self._gen:
+            v_lines: list[str] = []
+            v_counts: collections.deque[int] = collections.deque()
+            for raw in self.lines:
+                chunks = _fast_wrap(raw, text_w)
+                v_lines.extend(chunks)
+                v_counts.append(len(chunks))
+            self._v_lines = v_lines
+            self._v_head = 0
+            self._v_counts = v_counts
+            self._v_w = text_w
+            self._v_gen = self._gen
+            self._v_seq = self._seq
+            self._v_evicted = self._evicted
+            return
+
+        # Incremental update: pop evicted visual lines, wrap only newly arrived raw lines
+        evict_delta = self._evicted - self._v_evicted
+        if evict_delta > 0:
+            if evict_delta >= len(self._v_counts):
+                self._v_lines = []
+                self._v_head = 0
+                self._v_counts.clear()
+            else:
+                drop = 0
+                for _ in range(evict_delta):
+                    drop += self._v_counts.popleft()
+                self._v_head += drop
+            self._v_evicted = self._evicted
+
+        new_delta = self._seq - self._v_seq
+        if new_delta > 0:
+            n_buf = len(self.lines)
+            take = min(new_delta, n_buf)
+            start = n_buf - take
+            for idx in range(start, n_buf):
+                chunks = _fast_wrap(self.lines[idx], text_w)
+                self._v_lines.extend(chunks)
+                self._v_counts.append(len(chunks))
+            self._v_seq = self._seq
+
+        if self._v_head > 4096:
+            self._v_lines = self._v_lines[self._v_head:]
+            self._v_head = 0
+
+    def get_view(self, text_w: int, log_h: int) -> tuple:
+        """Return O(log_h) visible slice + metadata without re-wrapping unchanged lines."""
+        with self._lock:
+            n_raw = len(self.lines)
+            if n_raw == 0:
+                self._last_max_sb = 0
+                return (
+                    [], 0, 0, 0,
+                    self.running, self.stopped, self.rc, self.title, self.cmd_str,
+                    self.follow, 0, self.copy_notice, self.raw_mode, self.is_build_log,
+                )
+            self._sync_wrap_cache_locked(text_w)
+            total_v = len(self._v_lines) - self._v_head
+            max_sb = max(0, total_v - log_h)
+            self._last_max_sb = max_sb
+            eff_sb = 0 if self.follow else min(self.scroll_back, max_sb)
+            if not self.follow:
+                self.scroll_back = eff_sb
+            end_idx = max(0, total_v - eff_sb)
+            start_idx = max(0, end_idx - log_h)
+            base = self._v_head
+            slice_lines = self._v_lines[base + start_idx : base + end_idx]
+            return (
+                slice_lines, n_raw, total_v, max_sb,
+                self.running, self.stopped, self.rc, self.title, self.cmd_str,
+                self.follow, eff_sb, self.copy_notice, self.raw_mode, self.is_build_log,
+            )
+
+    def snapshot(self) -> tuple:
         with self._lock:
             return (
                 list(self.lines),
@@ -301,33 +513,42 @@ class LogStreamer:
                 self.cmd_str,
                 self.follow,
                 self.scroll_back,
+                self.copy_notice,
+                self.raw_mode,
+                self.is_build_log,
             )
 
     def scroll(self, delta: int) -> None:
         with self._lock:
+            cap = max(self._last_max_sb, max(0, len(self._v_lines) - self._v_head - 1), max(0, len(self.lines) - 1))
             if delta > 0:
                 self.follow = False
-                self.scroll_back = min(max(0, len(self.lines) - 1), self.scroll_back + delta)
+                self.scroll_back = min(cap, self.scroll_back + delta)
             else:
                 self.scroll_back = max(0, self.scroll_back + delta)
                 if self.scroll_back == 0:
                     self.follow = True
+            self._ver += 1
 
     def scroll_to_top(self) -> None:
         with self._lock:
             self.follow = False
-            self.scroll_back = max(0, len(self.lines) - 1)
+            cap = max(self._last_max_sb, max(0, len(self._v_lines) - self._v_head - 1), max(0, len(self.lines) - 1))
+            self.scroll_back = cap
+            self._ver += 1
 
     def scroll_to_bottom(self) -> None:
         with self._lock:
             self.follow = True
             self.scroll_back = 0
+            self._ver += 1
 
     def toggle_follow(self) -> None:
         with self._lock:
             self.follow = not self.follow
             if self.follow:
                 self.scroll_back = 0
+            self._ver += 1
 
     def copy_all(self) -> None:
         with self._lock:
@@ -376,6 +597,17 @@ class State:
             env["SKIP_SYNC"] = "1"
         return env
 
+    def pipeline_env(self) -> dict:
+        env = {
+            "SYNC_JOBS": self.sync_jobs,
+            "TAG": self.tag,
+        }
+        if self.skip_sync:
+            env["SKIP_SYNC"] = "1"
+        if self.no_delete:
+            env["NO_DELETE"] = "1"
+        return env
+
     def finish_env(self) -> dict:
         env = self.build_env()
         if self.no_release:
@@ -405,9 +637,20 @@ def run_cmd(
     cmd_str = fmt_cmd(argv, extra_env)
     print(f"\n\033[38;5;209m❯\033[0m \033[38;5;255;1m{cmd_str}\033[0m")
     print(f"\033[38;5;244m{'─' * min(72, max(28, len(cmd_str) + 2))}\033[0m\n")
+
+    err = validate_command(argv)
+    if err:
+        print(f"\033[38;5;203;1m✕ Error:\033[0m {err}")
+        if pause:
+            try:
+                input("\n\033[38;5;250mPress Enter to return…\033[0m")
+            except (KeyboardInterrupt, EOFError):
+                pass
+        return
+
     if confirm:
         try:
-            ans = input(f"\033[38;5;203m{confirm}\033[0m \033[38;5;250m[y/N]\033[0m ").strip().lower()
+            ans = input(f"\033[38;5;203;1m▲ {confirm}\033[0m \033[38;5;250m[y/N]\033[0m ").strip().lower()
         except (KeyboardInterrupt, EOFError):
             ans = ""
         if ans not in ("y", "yes"):
@@ -417,19 +660,21 @@ def run_cmd(
             except (KeyboardInterrupt, EOFError):
                 pass
             return
+
     env = os.environ.copy()
     if extra_env:
         env.update({k: str(v) for k, v in extra_env.items()})
     try:
         rc = subprocess.call(argv, cwd=str(ROOT), env=env)
         if rc == 0:
-            print("\n\033[38;5;114m✓ Done\033[0m")
+            print("\n\033[38;5;114;1m✓ Completed (exit 0)\033[0m")
         else:
-            print(f"\n\033[38;5;203m✕ Exited with code {rc}\033[0m")
+            print(f"\n\033[38;5;203;1m✕ Exited with code {rc}\033[0m")
     except KeyboardInterrupt:
-        print("\n\033[38;5;250mInterrupted.\033[0m")
-    except FileNotFoundError as exc:
-        print(f"\033[38;5;203mError: {exc}\033[0m")
+        print("\n\033[38;5;221m■ Interrupted by user.\033[0m")
+    except Exception as exc:
+        print(f"\033[38;5;203;1m✕ Error:\033[0m {exc}")
+
     if pause:
         try:
             input("\n\033[38;5;250mPress Enter to return…\033[0m")
@@ -438,12 +683,15 @@ def run_cmd(
 
 
 def prompt_ota(st: State) -> None:
-    tag = input(f"\n\033[38;5;209m❯\033[0m Release tag \033[38;5;250m[{st.tag}]\033[0m: ").strip() or st.tag
-    repo = (
-        input("\033[38;5;209m❯\033[0m GitHub repo \033[38;5;250m[ishwar-chandra/amogus_doha_custom_rom]\033[0m: ").strip()
-        or "ishwar-chandra/amogus_doha_custom_rom"
-    )
-    dry = input("\033[38;5;209m❯\033[0m Dry run first? \033[38;5;250m[Y/n]\033[0m: ").strip().lower()
+    try:
+        tag = input(f"\n\033[38;5;209m❯\033[0m Release tag \033[38;5;250m[{st.tag}]\033[0m: ").strip() or st.tag
+        repo = (
+            input("\033[38;5;209m❯\033[0m GitHub repo \033[38;5;250m[ishwar-chandra/amogus_doha_custom_rom]\033[0m: ").strip()
+            or "ishwar-chandra/amogus_doha_custom_rom"
+        )
+        dry = input("\033[38;5;209m❯\033[0m Dry run first? \033[38;5;250m[Y/n]\033[0m: ").strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        return
     argv = ["tools/gcp-build.sh", "ota", tag, repo]
     if dry in ("", "y", "yes"):
         argv.append("--dry-run")
@@ -451,8 +699,11 @@ def prompt_ota(st: State) -> None:
 
 
 def prompt_promote(st: State) -> None:
-    tag = input(f"\n\033[38;5;209m❯\033[0m Tag to promote (ota/test → ota/standard) \033[38;5;250m[{st.tag}]\033[0m: ").strip() or st.tag
-    dry = input("\033[38;5;209m❯\033[0m Dry run first? \033[38;5;250m[Y/n]\033[0m: ").strip().lower()
+    try:
+        tag = input(f"\n\033[38;5;209m❯\033[0m Tag to promote (ota/test → ota/standard) \033[38;5;250m[{st.tag}]\033[0m: ").strip() or st.tag
+        dry = input("\033[38;5;209m❯\033[0m Dry run first? \033[38;5;250m[Y/n]\033[0m: ").strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        return
     argv = ["tools/gcp-build.sh", "promote", tag]
     if dry in ("", "y", "yes"):
         argv.append("--dry-run")
@@ -460,23 +711,40 @@ def prompt_promote(st: State) -> None:
 
 
 def prompt_bugreport() -> None:
-    path = input("\n\033[38;5;209m❯\033[0m Bugreport path (.zip or .txt): ").strip()
+    try:
+        path = input("\n\033[38;5;209m❯\033[0m Bugreport path (.zip or .txt): ").strip()
+    except (KeyboardInterrupt, EOFError):
+        return
     if not path:
         print("\033[38;5;250mCancelled.\033[0m")
-        input("\n\033[38;5;250mPress Enter to return…\033[0m")
+        try:
+            input("\n\033[38;5;250mPress Enter to return…\033[0m")
+        except (KeyboardInterrupt, EOFError):
+            pass
         return
-    area = input("\033[38;5;209m❯\033[0m Area filter \033[38;5;250m(blank=all, or diagnostics/selinux/thermal/panics)\033[0m: ").strip()
+    expanded = os.path.expanduser(path)
+    if not os.path.exists(expanded):
+        print(f"\033[38;5;203;1m✕ File not found:\033[0m {expanded}")
+        try:
+            input("\n\033[38;5;250mPress Enter to return…\033[0m")
+        except (KeyboardInterrupt, EOFError):
+            pass
+        return
+    try:
+        area = input("\033[38;5;209m❯\033[0m Area filter \033[38;5;250m(blank=all, or diagnostics/selinux/thermal/panics)\033[0m: ").strip()
+    except (KeyboardInterrupt, EOFError):
+        return
     argv = ["tools/bugreport-scan.py"]
     if area:
         argv.extend(["--area", area])
-    argv.append(os.path.expanduser(path))
+    argv.append(expanded)
     run_cmd(argv)
 
 
 def quick_commit(st: State) -> None:
     print("\n\033[38;5;250mgit status -s\033[0m")
-    subprocess.call(["git", "-C", str(ROOT), "status", "-s"])
     try:
+        subprocess.call(["git", "-C", str(ROOT), "status", "-s"])
         msg = input("\n\033[38;5;209m❯\033[0m Commit message \033[38;5;250m(blank to cancel)\033[0m: ").strip()
     except (KeyboardInterrupt, EOFError):
         msg = ""
@@ -493,161 +761,56 @@ def quick_commit(st: State) -> None:
 
 def build_menu(st: State, streamer: LogStreamer) -> list:
     b_env = st.build_env()
+    p_env = st.pipeline_env()
     f_env = st.finish_env()
     full = [
-        {"type": "HEADER", "cat": "VM", "label": "VM & Environment"},
+        {"type": "HEADER", "cat": "PIPELINE", "label": "Pipeline (VM)"},
         {
             "type": "ACTION",
-            "cat": "VM",
-            "label": "Create GCP VM",
-            "desc": "Provisions a new GCP compute instance (default n2-custom-12-49152) with two 375 GB local NVMe SSDs.",
-            "tip": "Run once at the start of a build session, then run Setup GCP VM. Streams inline.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "create"]),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start("Create GCP VM", ["tools/gcp-build.sh", "create"]),
-        },
-        {
-            "type": "ACTION",
-            "cat": "VM",
-            "label": "Setup GCP VM",
-            "desc": "Installs Android build packages, formats/mounts NVMe SSDs + swap, clones your repo branch, and saves VM metadata.",
-            "tip": "Run right after Create GCP VM. Safe to re-run if interrupted. Streams inline.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "setup"]),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start("Setup GCP VM", ["tools/gcp-build.sh", "setup"]),
-        },
-        {
-            "type": "ACTION",
-            "cat": "VM",
-            "label": "GH Token Check",
-            "desc": "Checks ~/.config/crdroid-gh-token permissions against GitHub so release/OTA publishing won't fail after a build.",
-            "tip": "Streams output directly in the right pane.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "gh-check"]),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start("GH Token Check", ["tools/gcp-build.sh", "gh-check"]),
-        },
-        {
-            "type": "ACTION",
-            "cat": "VM",
-            "label": "SSH into VM",
-            "desc": "Opens an interactive SSH session on the GCP build VM.",
-            "tip": "Useful for configuring ~/.gitcookies or inspecting /mnt/build/src.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "ssh"]),
-            "danger": False,
-            "inline": False,
-            "fn": lambda: run_cmd(["tools/gcp-build.sh", "ssh"], pause=False),
-        },
-        {
-            "type": "ACTION",
-            "cat": "VM",
-            "label": "Attach Build tmux",
-            "desc": "Attaches directly to the live 'doha' tmux session on the VM.",
-            "tip": "Press Ctrl-B then D to detach safely without stopping the build.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "att"]),
-            "danger": False,
-            "inline": False,
-            "fn": lambda: run_cmd(["tools/gcp-build.sh", "att"], pause=False),
-        },
-        {
-            "type": "ACTION",
-            "cat": "VM",
-            "label": "Delete GCP VM",
-            "desc": "Permanently deletes the GCP instance and its ephemeral local NVMe disks to stop cloud billing immediately.",
-            "tip": "Always run Fetch Zips and Drive Backup first. Confirms before deleting.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "delete"]),
+            "cat": "PIPELINE",
+            "label": "Full Pipeline (VM)",
+            "desc": "100% unattended VM-side tmux pipeline: builds Standard + Debloat (user release), verifies both, publishes GitHub Release + both OTA feeds, runs incremental Google Drive restic backup, and self-deletes the VM (unless NO_DELETE=1).",
+            "tip": "Safe to close/shut down your PC right after it starts! Toggle [d] NO_DELETE or [t] TAG first.",
+            "cmd": fmt_cmd(["tools/gcp-build.sh", "pipeline"], p_env),
             "danger": True,
             "inline": False,
             "fn": lambda: run_cmd(
-                ["tools/gcp-build.sh", "delete"],
-                confirm="Delete the GCP VM now? (Ensure fetch & backup finished!)",
-            ),
-        },
-        {"type": "SPACER"},
-        {"type": "HEADER", "cat": "BUILD", "label": "Build & Monitor"},
-        {
-            "type": "ACTION",
-            "cat": "BUILD",
-            "label": "Start Build",
-            "desc": "Pulls latest pushed commits on the VM, syncs sources, applies all 32 patches, and launches crDroid build in tmux 'doha'.",
-            "tip": "Press p for profile, n for SYNC_JOBS, s for SKIP_SYNC. Streams launch output inline without switching screens.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", st.profile["flag"], "build"], b_env),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start(f"Start Build ({st.profile['name']})", ["tools/gcp-build.sh", st.profile["flag"], "build"], extra_env=b_env),
-        },
-        {
-            "type": "ACTION",
-            "cat": "BUILD",
-            "label": "Build Both Variants",
-            "desc": "Builds both standard (DEBLOAT=0) and debloat (DEBLOAT=1) user release zips and publishes them together.",
-            "tip": "Always builds signed 'user' variant. Best for final public releases.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "build-both"], {"SYNC_JOBS": st.sync_jobs, "TAG": st.tag}),
-            "danger": True,
-            "inline": False,
-            "fn": lambda: run_cmd(
-                ["tools/gcp-build.sh", "build-both"],
-                extra_env={"SYNC_JOBS": st.sync_jobs, "TAG": st.tag},
-                confirm="Start full dual-variant release build (standard + debloat)?",
+                ["tools/gcp-build.sh", "pipeline"],
+                extra_env=p_env,
+                confirm=f"Launch unattended VM tmux 'pipeline' for tag '{st.tag}' (both variants + release + OTA + Drive backup + {'keep VM' if st.no_delete else 'auto-delete VM'})?",
             ),
         },
         {
             "type": "ACTION",
-            "cat": "BUILD",
-            "label": "Watch Build Logs",
-            "desc": "Streams live build output from ~/build.log on the VM directly in the right pane without leaving the TUI.",
-            "tip": "Use x to stop streaming, f to toggle follow, [/] to scroll, c to close.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "logs"]),
+            "cat": "PIPELINE",
+            "label": "Pipeline Logs",
+            "desc": "Streams ~/doha-pipeline.log live from the VM directly inside the right 80% pane so you can monitor all 5 pipeline stages.",
+            "tip": "Streams inline. Safe to close anytime; the VM tmux 'pipeline' keeps running.",
+            "cmd": fmt_cmd(["tools/gcp-build.sh", "pipeline-logs"]),
             "danger": False,
             "inline": True,
-            "fn": lambda: streamer.start("Build Logs (live)", ["tools/gcp-build.sh", "logs"]),
+            "fn": lambda: streamer.start("VM Pipeline Logs", ["tools/gcp-build.sh", "pipeline-logs"], raw_mode=False),
         },
         {
             "type": "ACTION",
-            "cat": "BUILD",
-            "label": "Check Build State",
-            "desc": "Shows whether build.exit exists (0 = success), active tmux sessions, and the last 3 lines of ~/build.log.",
-            "tip": "Streams output directly in the right pane.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "state"]),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start("Build State", ["tools/gcp-build.sh", "state"]),
-        },
-        {
-            "type": "ACTION",
-            "cat": "BUILD",
-            "label": "Stop Build / Sync",
-            "desc": "Kills tmux 'doha' plus any lingering repo/git-remote-https sync processes cleanly on the VM.",
-            "tip": "Use before restarting a sync or changing build flags.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "stop"]),
+            "cat": "PIPELINE",
+            "label": "Stop Pipeline",
+            "desc": "Stops tmux 'pipeline', 'doha', and 'backup' sessions cleanly on the VM.",
+            "tip": "Use only if you want to abort an active unattended pipeline.",
+            "cmd": fmt_cmd(["tools/gcp-build.sh", "pipeline-stop"]),
             "danger": True,
             "inline": False,
             "fn": lambda: run_cmd(
-                ["tools/gcp-build.sh", "stop"],
-                confirm="Stop tmux 'doha' and any running repo/git sync on the VM?",
+                ["tools/gcp-build.sh", "pipeline-stop"],
+                confirm="Stop tmux 'pipeline', 'doha', and 'backup' on the VM?",
             ),
         },
         {
             "type": "ACTION",
-            "cat": "BUILD",
-            "label": "Verify Artifacts",
-            "desc": "Checks /mnt/build/zips on the VM for a releasable zip plus matching boot.img, dtbo.img, and vbmeta.img.",
-            "tip": "Streams output directly in the right pane.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "verify"]),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start("Verify Artifacts", ["tools/gcp-build.sh", "verify"]),
-        },
-        {"type": "SPACER"},
-        {"type": "HEADER", "cat": "RELEASE", "label": "Release & OTA"},
-        {
-            "type": "ACTION",
-            "cat": "RELEASE",
-            "label": "Fetch Zips Locally",
+            "cat": "PIPELINE",
+            "label": "Fetch Zips",
             "desc": "Copies all zips and images from the VM into ./gcp-out/ and verifies exact byte sizes (auto-retrying truncated transfers).",
-            "tip": "Run before Delete VM if you want to flash directly from this PC. Streams inline.",
+            "tip": "Run before VM deletion if you want local flashable copies on this PC.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "fetch"]),
             "danger": False,
             "inline": True,
@@ -655,40 +818,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         },
         {
             "type": "ACTION",
-            "cat": "RELEASE",
-            "label": "Finish Pipeline",
-            "desc": "Waits for the build, verifies artifacts, publishes GitHub release + OTA feed, backs up to Drive, and deletes the VM.",
-            "tip": "Toggle r (NO_RELEASE), o (NO_OTA), d (NO_DELETE) to skip any stage.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "finish"], f_env),
-            "danger": True,
-            "inline": False,
-            "fn": lambda: run_cmd(
-                ["tools/gcp-build.sh", "finish"],
-                extra_env=f_env,
-                confirm="Run Finish pipeline with the exact flags shown?",
-            ),
-        },
-        {
-            "type": "ACTION",
-            "cat": "RELEASE",
-            "label": "Auto-Finish Both",
-            "desc": "Runs unattended inside tmux 'publish' on the VM: finishes current variant, builds the second, publishes both (no VM delete).",
-            "tip": "Safe to disconnect your laptop after starting; check ~/doha-chain.log.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "auto-finish"], b_env),
-            "danger": True,
-            "inline": False,
-            "fn": lambda: run_cmd(
-                ["tools/gcp-build.sh", "auto-finish"],
-                extra_env=b_env,
-                confirm="Start unattended VM-side auto-finish chain for both variants?",
-            ),
-        },
-        {
-            "type": "ACTION",
-            "cat": "RELEASE",
-            "label": "Publish GH Release",
-            "desc": "Uploads all built zips/images in /mnt/build/zips to GitHub Release under the active TAG (creates or appends).",
-            "tip": "Press t first to set TAG (default crdroid-YYYYMMDD).",
+            "cat": "PIPELINE",
+            "label": "Publish Release",
+            "desc": "Uploads all built zips/images in /mnt/build/zips to GitHub Release under the active TAG.",
+            "tip": "Press [t] first to set TAG (default crdroid-YYYYMMDD).",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "release"], {"TAG": st.tag}),
             "danger": True,
             "inline": False,
@@ -700,10 +833,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         },
         {
             "type": "ACTION",
-            "cat": "RELEASE",
+            "cat": "PIPELINE",
             "label": "Update OTA Feed",
             "desc": "Writes ota/<channel>/doha.json and ota/<channel>/doha_changelog.txt in your repo (supports --dry-run preview).",
-            "tip": "Run after Publish GH Release so the download URL resolves.",
+            "tip": "Run after Publish Release so the download URL resolves.",
             "cmd": f"tools/gcp-build.sh ota {shlex.quote(st.tag)} <owner/repo> [--dry-run]",
             "danger": False,
             "inline": False,
@@ -711,9 +844,9 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         },
         {
             "type": "ACTION",
-            "cat": "RELEASE",
-            "label": "Promote Test → Std",
-            "desc": "Copies the tested ota/test/doha.json entry into ota/standard/doha.json so users get the exact verified build.",
+            "cat": "PIPELINE",
+            "label": "Promote Test→Std",
+            "desc": "Copies the tested ota/test/doha.json entry into ota/standard/doha.json without rebuilding.",
             "tip": "Offers a --dry-run preview first before pushing to GitHub.",
             "cmd": f"tools/gcp-build.sh promote {shlex.quote(st.tag)} [--dry-run]",
             "danger": False,
@@ -721,24 +854,159 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "fn": lambda: prompt_promote(st),
         },
         {"type": "SPACER"},
+        {"type": "HEADER", "cat": "BUILD", "label": "Build & Logs"},
+        {
+            "type": "ACTION",
+            "cat": "BUILD",
+            "label": "Start Build",
+            "desc": "Pulls latest pushed commits on the VM, syncs sources, applies all 32 patches, and launches crDroid build in tmux 'doha'.",
+            "tip": "Streams launch output directly in the right pane without switching screens.",
+            "cmd": fmt_cmd(["tools/gcp-build.sh", st.profile["flag"], "build"], b_env),
+            "danger": False,
+            "inline": True,
+            "fn": lambda: streamer.start(
+                f"Start Build ({st.profile['name']})",
+                ["tools/gcp-build.sh", st.profile["flag"], "build"],
+                extra_env=b_env,
+            ),
+        },
+        {
+            "type": "ACTION",
+            "cat": "BUILD",
+            "label": "Logs (Clean)",
+            "desc": "Streams formatted, noise-filtered build logs via tools/logfmt.py directly in the right 80% pane (suppresses Kotlin/shallow-clone chatter).",
+            "tip": "Click [ Full Raw ] or press w anytime to switch to raw unfiltered ~/build.log.",
+            "cmd": fmt_cmd(["tools/gcp-build.sh", "logs"]),
+            "danger": False,
+            "inline": True,
+            "fn": lambda: streamer.start("Build Logs (Clean)", ["tools/gcp-build.sh", "logs"], raw_mode=False, is_build_log=True),
+        },
+        {
+            "type": "ACTION",
+            "cat": "BUILD",
+            "label": "Logs (Full Raw)",
+            "desc": "Streams the entire raw ~/build.log from byte 0 completely as-is with zero filtering or reformatting.",
+            "tip": "Best for inspecting full compiler errors or exact ninja lines. Click [ Clean ] to switch back.",
+            "cmd": fmt_cmd(["tools/gcp-build.sh", "logs", "--full"]),
+            "danger": False,
+            "inline": True,
+            "fn": lambda: streamer.start("Build Logs (Full Raw)", ["tools/gcp-build.sh", "logs", "--full"], raw_mode=True, is_build_log=True),
+        },
+        {
+            "type": "ACTION",
+            "cat": "BUILD",
+            "label": "Build State",
+            "desc": "Shows whether build.exit exists (0 = success), active tmux sessions, and the last 3 lines of ~/build.log.",
+            "tip": "Quick one-shot status check in the right pane.",
+            "cmd": fmt_cmd(["tools/gcp-build.sh", "state"]),
+            "danger": False,
+            "inline": True,
+            "fn": lambda: streamer.start("Build State", ["tools/gcp-build.sh", "state"]),
+        },
+        {
+            "type": "ACTION",
+            "cat": "BUILD",
+            "label": "Verify Zips",
+            "desc": "Checks /mnt/build/zips on the VM for a releasable zip plus matching boot.img, dtbo.img, and vbmeta.img.",
+            "tip": "Streams verification output directly in the right pane.",
+            "cmd": fmt_cmd(["tools/gcp-build.sh", "verify"]),
+            "danger": False,
+            "inline": True,
+            "fn": lambda: streamer.start("Verify Artifacts", ["tools/gcp-build.sh", "verify"]),
+        },
+        {
+            "type": "ACTION",
+            "cat": "BUILD",
+            "label": "Stop Build",
+            "desc": "Kills tmux 'doha' plus any lingering repo/git-remote-https sync processes cleanly on the VM.",
+            "tip": "Use before restarting a sync or changing build flags.",
+            "cmd": fmt_cmd(["tools/gcp-build.sh", "stop"]),
+            "danger": True,
+            "inline": False,
+            "fn": lambda: run_cmd(
+                ["tools/gcp-build.sh", "stop"],
+                confirm="Stop tmux 'doha' and any running repo/git sync on the VM?",
+            ),
+        },
+        {"type": "SPACER"},
+        {"type": "HEADER", "cat": "VM", "label": "VM & Env"},
+        {
+            "type": "ACTION",
+            "cat": "VM",
+            "label": "Create VM",
+            "desc": "Provisions a new GCP compute instance (default n2-custom-12-49152) with two 375 GB local NVMe SSDs and cloud-platform scope.",
+            "tip": "Run once at the start of a build session, then run Setup VM. Streams inline.",
+            "cmd": fmt_cmd(["tools/gcp-build.sh", "create"]),
+            "danger": False,
+            "inline": True,
+            "fn": lambda: streamer.start("Create GCP VM", ["tools/gcp-build.sh", "create"]),
+        },
+        {
+            "type": "ACTION",
+            "cat": "VM",
+            "label": "Setup VM",
+            "desc": "Installs Android build packages, formats/mounts NVMe SSDs + swap, clones your repo branch, and saves VM metadata.",
+            "tip": "Run right after Create VM. Safe to re-run if interrupted. Streams inline.",
+            "cmd": fmt_cmd(["tools/gcp-build.sh", "setup"]),
+            "danger": False,
+            "inline": True,
+            "fn": lambda: streamer.start("Setup GCP VM", ["tools/gcp-build.sh", "setup"]),
+        },
+        {
+            "type": "ACTION",
+            "cat": "VM",
+            "label": "GH Token Check",
+            "desc": "Checks ~/.config/crdroid-gh-token permissions against GitHub so release/OTA publishing won't fail.",
+            "tip": "Run before Full Pipeline to verify your PAT is valid. Streams inline.",
+            "cmd": fmt_cmd(["tools/gcp-build.sh", "gh-check"]),
+            "danger": False,
+            "inline": True,
+            "fn": lambda: streamer.start("GH Token Check", ["tools/gcp-build.sh", "gh-check"]),
+        },
+        {
+            "type": "ACTION",
+            "cat": "VM",
+            "label": "SSH into VM",
+            "desc": "Opens an interactive SSH terminal on the GCP build VM.",
+            "tip": "Useful for configuring ~/.gitcookies or inspecting /mnt/build/src directly.",
+            "cmd": fmt_cmd(["tools/gcp-build.sh", "ssh"]),
+            "danger": False,
+            "inline": False,
+            "fn": lambda: run_cmd(["tools/gcp-build.sh", "ssh"], pause=False),
+        },
+        {
+            "type": "ACTION",
+            "cat": "VM",
+            "label": "Attach tmux",
+            "desc": "Attaches directly to the live 'doha' tmux session on the VM.",
+            "tip": "Press Ctrl-B then D to detach safely without stopping the build.",
+            "cmd": fmt_cmd(["tools/gcp-build.sh", "att"]),
+            "danger": False,
+            "inline": False,
+            "fn": lambda: run_cmd(["tools/gcp-build.sh", "att"], pause=False),
+        },
+        {
+            "type": "ACTION",
+            "cat": "VM",
+            "label": "Delete VM",
+            "desc": "Permanently deletes the GCP instance and its ephemeral local NVMe disks to stop cloud billing immediately.",
+            "tip": "Always ensure Fetch Zips and Drive Backup finished first! Confirms [y/N].",
+            "cmd": fmt_cmd(["tools/gcp-build.sh", "delete"]),
+            "danger": True,
+            "inline": False,
+            "fn": lambda: run_cmd(
+                ["tools/gcp-build.sh", "delete"],
+                confirm="Delete the GCP VM now? (Ensure fetch & backup finished!)",
+            ),
+        },
+        {"type": "SPACER"},
         {"type": "HEADER", "cat": "BACKUP", "label": "Drive Backup"},
         {
             "type": "ACTION",
             "cat": "BACKUP",
-            "label": "Auth Google Drive",
-            "desc": "Configures rclone gdrive: remote in ~/.config/rclone/rclone.conf with your Google OAuth credentials.",
-            "tip": "Only needed once per workstation (or if your OAuth token expired).",
-            "cmd": fmt_cmd(["tools/drive-backup.sh", "auth"]),
-            "danger": False,
-            "inline": False,
-            "fn": lambda: run_cmd(["tools/drive-backup.sh", "auth"]),
-        },
-        {
-            "type": "ACTION",
-            "cat": "BACKUP",
             "label": "Backup to Drive",
-            "desc": "Creates a deduplicated restic snapshot of .repo + ccache in tmux 'backup' and uploads ~/.restic-pass to Drive.",
-            "tip": "First backup uploads ~45 GB; subsequent backups upload only changed chunks. Streams inline.",
+            "desc": "Creates a deduplicated restic snapshot of .repo + ccache in tmux 'backup' on the VM and uploads ~/.restic-pass to Drive.",
+            "tip": "Incremental after first backup (uploads only changed chunks). Safe to close PC.",
             "cmd": fmt_cmd(["tools/drive-backup.sh", "backup"]),
             "danger": False,
             "inline": True,
@@ -747,9 +1015,9 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         {
             "type": "ACTION",
             "cat": "BACKUP",
-            "label": "Restore from Drive",
+            "label": "Restore Drive",
             "desc": "Auto-recovers ~/.restic-pass from Drive if missing and restores .repo + ccache onto a fresh VM in tmux 'restore'.",
-            "tip": "Run right after Create + Setup on a new VM to skip the 9-hour cold sync. Streams inline.",
+            "tip": "Run right after Create + Setup on a new VM to skip the 9-hour cold sync.",
             "cmd": fmt_cmd(["tools/drive-backup.sh", "restore"]),
             "danger": False,
             "inline": True,
@@ -760,7 +1028,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cat": "BACKUP",
             "label": "Backup Status",
             "desc": "Shows active backup/restore tmux sessions, latest log lines, restic snapshots, and VM NVMe disk usage.",
-            "tip": "Streams output directly in the right pane.",
+            "tip": "Streams directly in the right 80% pane.",
             "cmd": fmt_cmd(["tools/drive-backup.sh", "status"]),
             "danger": False,
             "inline": True,
@@ -769,7 +1037,18 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         {
             "type": "ACTION",
             "cat": "BACKUP",
-            "label": "Reset Drive Repo",
+            "label": "Auth Drive",
+            "desc": "Configures rclone gdrive: remote in ~/.config/rclone/rclone.conf with your Google OAuth credentials.",
+            "tip": "Only needed once per workstation (or if your OAuth token expired).",
+            "cmd": fmt_cmd(["tools/drive-backup.sh", "auth"]),
+            "danger": False,
+            "inline": False,
+            "fn": lambda: run_cmd(["tools/drive-backup.sh", "auth"]),
+        },
+        {
+            "type": "ACTION",
+            "cat": "BACKUP",
+            "label": "Reset Repo",
             "desc": "Purges the existing restic repo on Google Drive, generates a fresh ~/.restic-pass (mode 600), and uploads restic-pass.txt.",
             "tip": "Use only if you lost an old passphrase and want a clean slate.",
             "cmd": fmt_cmd(["tools/drive-backup.sh", "reset"]),
@@ -781,13 +1060,13 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             ),
         },
         {"type": "SPACER"},
-        {"type": "HEADER", "cat": "DEVICE", "label": "Diagnostics & Git"},
+        {"type": "HEADER", "cat": "DEVICE", "label": "Device & Git"},
         {
             "type": "ACTION",
             "cat": "DEVICE",
             "label": "ADB Perf Audit",
             "desc": "Checks live thermal ceiling (45°C), schedutil rate limits, lmkd PSI, app freezer, zram, and hardened sysctls over ADB.",
-            "tip": "Streams output directly in the right pane.",
+            "tip": "Connect Moto G8 Plus via USB with ADB enabled. Streams inline.",
             "cmd": fmt_cmd(["tools/perf-audit.sh"]),
             "danger": False,
             "inline": True,
@@ -798,7 +1077,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cat": "DEVICE",
             "label": "Scan Bugreport",
             "desc": "Runs tools/bugreport-scan.py against a captured Android bugreport to surface panics, SELinux denials, and errors.",
-            "tip": "Prompts for the file path and optional area filter.",
+            "tip": "Prompts for file path and optional area filter.",
             "cmd": "tools/bugreport-scan.py [--area <area>] <bugreport.zip>",
             "danger": False,
             "inline": False,
@@ -807,9 +1086,9 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         {
             "type": "ACTION",
             "cat": "GIT",
-            "label": "Git Commit & Push",
+            "label": "Commit & Push",
             "desc": "Displays git status -s, prompts for a commit message, stages all changes (git add -A), commits, and pushes.",
-            "tip": "Push before Start Build so the GCP VM fetches your latest patches.",
+            "tip": "Push before Start Build or Full Pipeline so the GCP VM fetches your latest patches.",
             "cmd": "git add -A && git commit -m '<message>' && git push",
             "danger": False,
             "inline": False,
@@ -827,7 +1106,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
 
 
 def draw_welcome_box(win, y: int, x: int, w: int, st: State, total_actions: int) -> int:
-    """Claude Code's minimalist single rounded coral header box."""
+    """Refined Claude Code-style header box with crisp spaced typography."""
     h = 5
     border = curses.color_pair(C_CORAL)
     try:
@@ -839,116 +1118,48 @@ def draw_welcome_box(win, y: int, x: int, w: int, st: State, total_actions: int)
     except curses.error:
         pass
 
-    safe_put(win, y, x + 2, " ✻ amogus_doha ROM Kit ", w - 4, curses.color_pair(C_CORAL) | curses.A_BOLD)
+    safe_put(win, y, x + 2, " ✻  A M O G U S   D O H A  ", w - 4, curses.color_pair(C_CORAL) | curses.A_BOLD)
 
     ix = x + 3
     iw = w - 6
 
-    left1 = "crDroid 13.2 · Android 17 · Moto G8 Plus (doha)"
+    left1 = "crDroid 13.2  ·  Android 17  ·  Moto G8 Plus (doha)"
     right1 = f"⎇ {st.branch}  ·  {total_actions} actions"
     safe_put(win, y + 1, ix, left1, iw, curses.color_pair(C_TEXT) | curses.A_BOLD)
     rx1 = x + w - 3 - disp_width(right1)
     if rx1 > ix + disp_width(left1) + 2:
-        safe_put(win, y + 1, rx1, right1, disp_width(right1), curses.color_pair(C_PURPLE))
+        safe_put(win, y + 1, rx1, right1, disp_width(right1), curses.color_pair(C_PURPLE) | curses.A_BOLD)
 
     cx = ix
     limit = x + w - 3
-    cx += safe_put(win, y + 2, cx, "Profile ", limit - cx, curses.color_pair(C_MUTED))
+    cx += safe_put(win, y + 2, cx, "PROFILE ", limit - cx, curses.color_pair(C_MUTED))
     cx += safe_put(win, y + 2, cx, st.profile["name"], limit - cx, curses.color_pair(C_GREEN) | curses.A_BOLD)
-    cx += safe_put(win, y + 2, cx, f" ({st.profile['detail']})   ", limit - cx, curses.color_pair(C_MUTED))
-    cx += safe_put(win, y + 2, cx, "Jobs ", limit - cx, curses.color_pair(C_MUTED))
-    cx += safe_put(win, y + 2, cx, f"{st.sync_jobs}   ", limit - cx, curses.color_pair(C_BLUE) | curses.A_BOLD)
-    cx += safe_put(win, y + 2, cx, "SkipSync ", limit - cx, curses.color_pair(C_MUTED))
+    cx += safe_put(win, y + 2, cx, "   JOBS ", limit - cx, curses.color_pair(C_MUTED))
+    cx += safe_put(win, y + 2, cx, f"{st.sync_jobs}", limit - cx, curses.color_pair(C_BLUE) | curses.A_BOLD)
+    cx += safe_put(win, y + 2, cx, "   SKIP_SYNC ", limit - cx, curses.color_pair(C_MUTED))
     cx += safe_put(
         win, y + 2, cx,
-        "on   " if st.skip_sync else "off   ",
+        "ON" if st.skip_sync else "OFF",
         limit - cx,
         (curses.color_pair(C_AMBER) | curses.A_BOLD) if st.skip_sync else curses.color_pair(C_MUTED),
     )
-    cx += safe_put(win, y + 2, cx, "Tag ", limit - cx, curses.color_pair(C_MUTED))
-    safe_put(win, y + 2, cx, st.tag, limit - cx, curses.color_pair(C_PURPLE) | curses.A_BOLD)
+    cx += safe_put(win, y + 2, cx, "   TAG ", limit - cx, curses.color_pair(C_MUTED))
+    cx += safe_put(win, y + 2, cx, st.tag, limit - cx, curses.color_pair(C_PURPLE) | curses.A_BOLD)
+    cx += safe_put(win, y + 2, cx, "   AUTO_DEL ", limit - cx, curses.color_pair(C_MUTED))
+    safe_put(
+        win, y + 2, cx,
+        "OFF" if st.no_delete else "ON",
+        limit - cx,
+        (curses.color_pair(C_AMBER) | curses.A_BOLD) if st.no_delete else curses.color_pair(C_GREEN),
+    )
 
-    skips = []
-    if st.no_release:
-        skips.append("NO_RELEASE=1")
-    if st.no_ota:
-        skips.append("NO_OTA=1")
-    if st.no_delete:
-        skips.append("NO_DELETE=1")
-    if skips:
-        safe_put(win, y + 3, ix, "Finish overrides: ", iw, curses.color_pair(C_MUTED))
-        safe_put(win, y + 3, ix + 18, "  ".join(skips), iw - 18, curses.color_pair(C_AMBER))
-    else:
-        safe_put(
-            win, y + 3, ix,
-            "30/70 layout · / filter · tab section · inline logs stream directly on the right",
-            iw,
-            curses.color_pair(C_MUTED),
-        )
+    safe_put(
+        win, y + 3, ix,
+        "20/80 layout · / filter · tab section · p profile · n jobs · s skip-sync · t tag · d keep-VM",
+        iw,
+        curses.color_pair(C_MUTED),
+    )
     return h
-
-
-def draw_cmd_block(win, y: int, x: int, w: int, max_y: int, cmd_str: str) -> int:
-    if y >= max_y or w < 10:
-        return y
-
-    tokens = cmd_str.split(" ")
-    segs = [("$", C_GREEN, True)]
-    seen_cmd = False
-    for tok in tokens:
-        if not seen_cmd and "=" in tok and not tok.startswith("-"):
-            segs.append((tok, C_AMBER, False))
-        elif not seen_cmd:
-            segs.append((tok, C_BLUE, True))
-            seen_cmd = True
-        elif tok.startswith("-"):
-            segs.append((tok, C_CORAL, False))
-        elif tok in ("&&", "||", "|"):
-            segs.append((tok, C_MUTED, False))
-            seen_cmd = False
-        else:
-            segs.append((tok, C_TEXT, False))
-
-    inner_w = max(8, w - 3)
-    lines: list[list[tuple[str, int, bool]]] = [[]]
-    cur_w = 0
-    for text, pair_id, bold in segs:
-        tw = disp_width(text)
-        sep = 1 if lines[-1] else 0
-        if cur_w + sep + tw <= inner_w:
-            if sep:
-                lines[-1].append((" ", C_TEXT, False))
-                cur_w += 1
-            lines[-1].append((text, pair_id, bold))
-            cur_w += tw
-        else:
-            if lines[-1]:
-                lines.append([])
-                cur_w = 0
-            if tw <= inner_w:
-                lines[-1].append((text, pair_id, bold))
-                cur_w = tw
-            else:
-                rem = text
-                while rem:
-                    chunk = rem[: max(1, inner_w)]
-                    lines[-1].append((chunk, pair_id, bold))
-                    rem = rem[len(chunk) :]
-                    if rem:
-                        lines.append([])
-                cur_w = disp_width(lines[-1][-1][0]) if lines[-1] else 0
-
-    for line_segs in lines:
-        if y >= max_y:
-            break
-        safe_put(win, y, x, "│", 1, curses.color_pair(C_LINE))
-        cx = x + 2
-        limit = x + w
-        for text, pair_id, bold in line_segs:
-            attr = curses.color_pair(pair_id) | (curses.A_BOLD if bold else 0)
-            cx += safe_put(win, y, cx, text, limit - cx, attr)
-        y += 1
-    return y
 
 
 def extract_selection(visible_lines: list[str], p1: tuple[int, int], p2: tuple[int, int]) -> str:
@@ -979,11 +1190,17 @@ def draw_log_pane(
     zoomed: bool = False,
     sel_range: tuple[tuple[int, int], tuple[int, int]] | None = None,
 ) -> dict:
-    """Render live inline log output with clickable Copy/Zoom/Close buttons and right-only selection."""
-    lines, running, stopped, rc, title, cmd_str, follow, scroll_back = streamer.snapshot()
-    buttons: dict[str, tuple[int, int, int]] = {}  # name -> (row, x0, x1)
+    """Render live inline log output (Clean or Full Raw) with clickable header controls."""
+    log_y = y + 3
+    log_h = max(1, h - 3)
+    text_w = max(12, w - 2)
+    (
+        slice_lines, n_raw, total_v, max_sb,
+        running, stopped, rc, title, cmd_str,
+        follow, eff_sb, notice, raw_mode, is_build_log,
+    ) = streamer.get_view(text_w, log_h)
+    buttons: dict[str, tuple[int, int, int]] = {}
 
-    # Row 0: Title + Status + Clickable Buttons ([ Copy All ] [ Zoom ] [ ✕ ])
     if running:
         badge, b_col = "● live", C_GREEN
     elif stopped:
@@ -993,12 +1210,14 @@ def draw_log_pane(
     else:
         badge, b_col = f"✕ exit {rc}", C_RED
 
-    btn_specs = [
-        ("copy", " Copy All "),
-        ("zoom", " Unzoom " if zoomed else " Zoom "),
-        ("close", " ✕ "),
-    ]
-    btn_total = sum(disp_width(lbl) + 1 for _, lbl in btn_specs)
+    btn_specs = []
+    if is_build_log:
+        btn_specs.append(("raw_toggle", " Clean " if raw_mode else " Full Raw ", C_BTN_ALT))
+    btn_specs.append(("copy", " Copy All ", C_BTN))
+    btn_specs.append(("zoom", " Unzoom " if zoomed else " Zoom ", C_BTN))
+    btn_specs.append(("close", " ✕ ", C_BTN))
+
+    btn_total = sum(disp_width(lbl) + 1 for _, lbl, _ in btn_specs)
     right_reserve = btn_total + disp_width(badge) + 3
 
     safe_put(win, y, x, title, max(8, w - right_reserve), curses.color_pair(C_TEXT) | curses.A_BOLD)
@@ -1007,28 +1226,26 @@ def draw_log_pane(
     badge_x = bx - disp_width(badge) - 2
     if badge_x > x + 6:
         safe_put(win, y, badge_x, badge, disp_width(badge), curses.color_pair(b_col) | curses.A_BOLD)
-    for b_name, b_lbl in btn_specs:
+    for b_name, b_lbl, b_pair in btn_specs:
         bw = disp_width(b_lbl)
         if bx + bw <= x + w:
-            b_attr = curses.color_pair(C_BTN) | curses.A_BOLD
-            safe_put(win, y, bx, b_lbl, bw, b_attr)
+            safe_put(win, y, bx, b_lbl, bw, curses.color_pair(b_pair) | curses.A_BOLD)
             buttons[b_name] = (y, bx, bx + bw - 1)
             bx += bw + 1
 
-    # Row 1: Command subtitle + copy confirmation / follow state
+    # Row 1: Command subtitle + copy/follow status
     sub = f"$ {cmd_str}"
-    notice = streamer.copy_notice
     if notice:
         sub_r = f"  {notice}"
         sub_col = C_GREEN if notice.startswith("✓") else C_AMBER
     elif running and not follow:
-        sub_r = f"  [paused +{scroll_back}]"
+        sub_r = f"  [paused +{eff_sb}]"
         sub_col = C_CORAL
     elif running:
         sub_r = "  [follow]"
         sub_col = C_MUTED
     else:
-        sub_r = f"  [{len(lines)} lines]"
+        sub_r = f"  [{n_raw} lines]"
         sub_col = C_MUTED
     safe_put(win, y + 1, x, sub, max(6, w - disp_width(sub_r) - 1), curses.color_pair(C_MUTED))
     safe_put(win, y + 1, x + w - disp_width(sub_r), sub_r, disp_width(sub_r), curses.color_pair(sub_col))
@@ -1036,47 +1253,33 @@ def draw_log_pane(
     # Row 2: Hairline rule
     safe_put(win, y + 2, x, "─" * w, w, curses.color_pair(C_LINE))
 
-    log_y = y + 3
-    log_h = max(1, h - 3)
-    meta = {"buttons": buttons, "log_y": log_y, "log_x": x, "log_h": log_h, "text_w": max(12, w - 2), "visible": []}
+    meta = {"buttons": buttons, "log_y": log_y, "log_x": x, "log_h": log_h, "text_w": text_w, "visible": slice_lines}
 
-    if not lines:
+    if n_raw == 0:
         msg = "Waiting for output…" if running else "(no output)"
         safe_put(win, log_y, x, msg, w, curses.color_pair(C_MUTED))
         return meta
 
-    text_w = meta["text_w"]
-    visual: list[str] = []
-    for raw in lines:
-        if not raw:
-            visual.append("")
-        elif disp_width(raw) <= text_w:
-            visual.append(raw)
-        else:
-            visual.extend(textwrap.wrap(raw, width=text_w, replace_whitespace=False, drop_whitespace=False) or [""])
-
-    total_v = len(visual)
-    max_sb = max(0, total_v - log_h)
-    eff_sb = 0 if follow else min(scroll_back, max_sb)
-    end_idx = max(0, total_v - eff_sb)
-    start_idx = max(0, end_idx - log_h)
-    slice_lines = visual[start_idx:end_idx]
-    meta["visible"] = slice_lines
-
     norm_sel = sorted(sel_range) if sel_range else None
 
     for i, ln in enumerate(slice_lines):
-        low = ln.lower()
-        if "error" in low or "fail" in low or "fatal" in low or "missing" in low:
-            col = C_RED
-        elif "warn" in low:
-            col = C_AMBER
-        elif "completed successfully" in low or ("ok" in low and ("====" in ln or "✓" in ln)):
-            col = C_GREEN
-        elif ln.startswith("===") or ln.startswith("---") or ln.startswith("❯"):
-            col = C_CORAL
+        if raw_mode:
+            # Full raw mode: print completely as-is in crisp uniform text
+            col = C_TEXT
         else:
-            col = C_SUB
+            low = ln.lower()
+            if "error" in low or "fail" in low or "fatal" in low or "missing" in low or ln.startswith("│ ✖"):
+                col = C_RED
+            elif "warn" in low or ln.startswith("│ ▲"):
+                col = C_AMBER
+            elif "completed successfully" in low or "pipeline succeeded" in low or ln.startswith("│ ✔") or ln.startswith("✓"):
+                col = C_GREEN
+            elif ln.startswith("===") or ln.startswith(">>>") or ln.startswith("---") or ln.startswith("│ ▸"):
+                col = C_BLUE
+            elif ln.startswith("│ ▰"):
+                col = C_PURPLE
+            else:
+                col = C_SUB
 
         if norm_sel and norm_sel[0][0] <= i <= norm_sel[1][0]:
             (r1, c1), (r2, c2) = norm_sel
@@ -1104,16 +1307,8 @@ def draw_log_pane(
 
     return meta
 
-def set_drag_tracking(enabled: bool) -> None:
-    """Toggle xterm button-event tracking (?1002h) for smooth live drag selection."""
-    try:
-        sys.stdout.write("\x1b[?1002h" if enabled else "\x1b[?1002l")
-        sys.stdout.flush()
-    except Exception:
-        pass
 
-
-def edit_setting(stdscr, prompt: str, current: str) -> str:
+def edit_setting(stdscr, prompt: str, current: str, mouse_on: bool) -> str:
     set_drag_tracking(False)
     curses.endwin()
     try:
@@ -1124,7 +1319,8 @@ def edit_setting(stdscr, prompt: str, current: str) -> str:
     finally:
         stdscr.clear()
         stdscr.refresh()
-        set_drag_tracking(True)
+        if mouse_on:
+            set_drag_tracking(True)
 
 
 def jump_category(menu: list, selectable: list, sel_pos: int, direction: int) -> int:
@@ -1144,8 +1340,12 @@ def jump_category(menu: list, selectable: list, sel_pos: int, direction: int) ->
 
 
 def tui_main(stdscr) -> None:
-    curses.curs_set(0)
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
     init_theme()
+
     mouse_on = True
     try:
         curses.mouseinterval(0)
@@ -1157,19 +1357,87 @@ def tui_main(stdscr) -> None:
     st = State()
     streamer = LogStreamer()
     sel_pos = 0
-    focus = "left"       # "left" (menu) or "right" (logs / guide)
-    guide_scroll = 0     # scroll offset when viewing Action Guide
+    focus = "left"
+    guide_scroll = 0
     last_sel_idx = -1
-    zoomed = False       # full-width right log pane (hides left menu)
+    zoomed = False
     dragging = False
     drag_start: tuple[int, int] | None = None
     drag_end: tuple[int, int] | None = None
     log_meta: dict = {"buttons": {}, "log_y": 0, "log_x": 0, "log_h": 0, "text_w": 0, "visible": []}
 
+    def toggle_build_log_mode() -> None:
+        if streamer.raw_mode:
+            streamer.start("Build Logs (Clean)", ["tools/gcp-build.sh", "logs"], raw_mode=False, is_build_log=True)
+        else:
+            streamer.start("Build Logs (Full Raw)", ["tools/gcp-build.sh", "logs", "--full"], raw_mode=True, is_build_log=True)
+
+    last_stream_ver = -1
+    need_redraw = True
+
+    def _drain_repeat(target_keys: tuple[int, ...], limit: int = 48) -> int:
+        extra = 0
+        stdscr.nodelay(True)
+        try:
+            while extra < limit:
+                nk = stdscr.getch()
+                if nk == -1:
+                    break
+                if nk in target_keys:
+                    extra += 1
+                else:
+                    curses.ungetch(nk)
+                    break
+        finally:
+            stdscr.nodelay(False)
+            stdscr.timeout(120 if streamer.running else -1)
+        return extra
+
+    def _drain_mouse_wheel(want_up: bool, limit: int = 48) -> int:
+        extra = 0
+        stdscr.nodelay(True)
+        try:
+            while extra < limit:
+                nk = stdscr.getch()
+                if nk == -1:
+                    break
+                if nk != curses.KEY_MOUSE:
+                    curses.ungetch(nk)
+                    break
+                try:
+                    _, _, _, _, nb = curses.getmouse()
+                except curses.error:
+                    break
+                is_up = bool(nb & getattr(curses, "BUTTON4_PRESSED", 0))
+                is_dn = bool(nb & getattr(curses, "BUTTON5_PRESSED", 0))
+                if (want_up and is_up) or ((not want_up) and is_dn):
+                    extra += 1
+                else:
+                    break
+        finally:
+            stdscr.nodelay(False)
+            stdscr.timeout(120 if streamer.running else -1)
+        return extra
+
     try:
         while True:
-            # Poll quickly while streaming logs live; block when idle to save CPU
             stdscr.timeout(120 if streamer.running else -1)
+            cur_ver = streamer.version_token()
+            if not need_redraw and cur_ver == last_stream_ver:
+                try:
+                    key = stdscr.getch()
+                except KeyboardInterrupt:
+                    break
+                if key == -1:
+                    continue
+                if key == curses.KEY_RESIZE:
+                    need_redraw = True
+                    continue
+                curses.ungetch(key)
+                need_redraw = True
+                continue
+            last_stream_ver = cur_ver
+            need_redraw = False
 
             menu = build_menu(st, streamer)
             selectable = [i for i, item in enumerate(menu) if item["type"] == "ACTION"]
@@ -1197,12 +1465,12 @@ def tui_main(stdscr) -> None:
                     break
                 continue
 
-            mx = 2 if w >= 92 else 1
+            mx = 2 if w >= 96 else 1
             uw = w - (mx * 2)
 
-            # ── 1. MINIMALIST WELCOME BOX ─────────────────────────────────
+            # ── 1. HEADER BOX ─────────────────────────────────────────────
             top_y = 1 if h >= 24 else 0
-            hdr_h = draw_welcome_box(stdscr, top_y, mx, uw, st, 26)
+            hdr_h = draw_welcome_box(stdscr, top_y, mx, uw, st, 27)
 
             body_y = top_y + hdr_h + 1
             if st.filtering or st.query:
@@ -1213,7 +1481,7 @@ def tui_main(stdscr) -> None:
                 safe_put(stdscr, body_y, mx + uw - disp_width(match_txt) - 1, match_txt, disp_width(match_txt), curses.color_pair(C_MUTED))
                 body_y += 2
 
-            # ── 2. OPEN 30% / 70% HAIRLINE-DIVIDED WORKSPACE ──────────────
+            # ── 2. STRICT 20% / 80% HAIRLINE-DIVIDED WORKSPACE ────────────
             footer_y = h - 1
             divider_y = h - 2
             body_h = max(4, divider_y - body_y)
@@ -1227,10 +1495,10 @@ def tui_main(stdscr) -> None:
                 right_w = uw - 2
                 right_h = body_h
             elif wide:
-                left_w = max(24, int(uw * 0.30))   # strict 30% left menu
+                left_w = max(21, int(uw * 0.20))   # strict 20% left menu
                 div_x = mx + left_w + 1
                 right_x = div_x + 3
-                right_w = max(24, (mx + uw) - right_x - 1)  # remaining ~70% right window
+                right_w = max(30, (mx + uw) - right_x - 1)  # remaining ~80% right window
                 left_h = body_h
                 right_y = body_y
                 right_h = body_h
@@ -1239,7 +1507,7 @@ def tui_main(stdscr) -> None:
                 for row in range(body_y, body_y + body_h):
                     safe_put(stdscr, row, div_x, "│", 1, curses.color_pair(div_col))
             else:
-                right_h = max(6, int(body_h * 0.65))
+                right_h = max(6, int(body_h * 0.70))
                 left_h = max(3, body_h - right_h - 1)
                 left_w = uw - 2
                 right_x = mx + 1
@@ -1247,7 +1515,7 @@ def tui_main(stdscr) -> None:
                 right_w = uw - 2
                 safe_put(stdscr, body_y + left_h, mx, "─" * uw, uw, curses.color_pair(C_LINE))
 
-            # ── 2A. LEFT (30%): CLEAN ACTION LIST ─────────────────────────
+            # ── 2A. LEFT (20%): SEMANTIC ACTION MENU ──────────────────────
             menu_row_map: dict[int, int] = {}
             list_x = mx + 1
             list_w = max(14, left_w - 1)
@@ -1280,8 +1548,7 @@ def tui_main(stdscr) -> None:
                         if is_sel:
                             if item["danger"]:
                                 safe_put(stdscr, ry, list_x, "❯ ", 2, curses.color_pair(C_SEL_RED) | curses.A_BOLD)
-                                lbl = item["label"] + " ▲"
-                                safe_put(stdscr, ry, list_x + 2, pad_w(lbl, list_w - 2), list_w - 2, curses.color_pair(C_SEL_RED) | curses.A_BOLD)
+                                safe_put(stdscr, ry, list_x + 2, pad_w(item["label"], list_w - 2), list_w - 2, curses.color_pair(C_SEL_RED) | curses.A_BOLD)
                             else:
                                 safe_put(stdscr, ry, list_x, "❯ ", 2, curses.color_pair(C_SEL_BAR) | curses.A_BOLD)
                                 safe_put(stdscr, ry, list_x + 2, pad_w(item["label"], list_w - 2), list_w - 2, curses.color_pair(C_SEL_BG) | curses.A_BOLD)
@@ -1302,7 +1569,7 @@ def tui_main(stdscr) -> None:
                         if thumb_y <= i < thumb_y + thumb_h:
                             safe_put(stdscr, body_y + i, sb_x, "┃", 1, curses.color_pair(C_CORAL))
 
-            # ── 2B. RIGHT (70%): INLINE LOG STREAM OR ACTION GUIDE ────────
+            # ── 2B. RIGHT (80%): INLINE LOGS OR TYPOGRAPHIC GUIDE ─────────
             if streamer.active:
                 sel_r = (drag_start, drag_end) if (drag_start is not None and drag_end is not None) else None
                 log_meta = draw_log_pane(stdscr, right_y, right_x, right_h, right_w, streamer, zoomed=zoomed, sel_range=sel_r)
@@ -1310,24 +1577,22 @@ def tui_main(stdscr) -> None:
                 gw = max(12, right_w - 2)
                 cm = CAT_META.get(cur_item["cat"], CAT_META["VM"])
                 tag_right = "● streams inline" if cur_item.get("inline") else f"{cm['icon']} {cur_item['cat']}"
-                # Each row is either ("__HEADER__", None) or ("__CMD__", list_of_segs) or (text, attr)
                 g_rows: list[tuple] = [("__HEADER__", None)]
                 if cur_item["danger"]:
                     g_rows.append(("▲ Destructive / external — asks [y/N] confirmation before running", curses.color_pair(C_RED) | curses.A_BOLD))
                 g_rows.append(("─" * gw, curses.color_pair(C_LINE)))
                 g_rows.append(("", 0))
-                g_rows.append(("WHAT IT DOES", curses.color_pair(C_BLUE) | curses.A_BOLD))
+                g_rows.append(("W H A T   I T   D O E S", curses.color_pair(C_BLUE) | curses.A_BOLD))
                 for line in textwrap.wrap(cur_item["desc"], width=gw):
                     g_rows.append((line, curses.color_pair(C_TEXT)))
                 g_rows.append(("", 0))
-                g_rows.append(("WHEN TO USE", curses.color_pair(C_AMBER) | curses.A_BOLD))
+                g_rows.append(("W H E N   T O   U S E", curses.color_pair(C_AMBER) | curses.A_BOLD))
                 for idx_l, line in enumerate(textwrap.wrap(cur_item["tip"], width=max(10, gw - 2))):
                     prefix = "↳ " if idx_l == 0 else "  "
                     g_rows.append((prefix + line, curses.color_pair(C_AMBER)))
                 g_rows.append(("", 0))
-                g_rows.append(("COMMAND", curses.color_pair(C_PURPLE) | curses.A_BOLD))
+                g_rows.append(("C O M M A N D", curses.color_pair(C_PURPLE) | curses.A_BOLD))
 
-                # Build syntax-highlighted command lines (ENV=amber, script=blue, --flag=purple, $=green)
                 toks = cur_item["cmd"].split(" ")
                 segs = [("$", C_GREEN, True)]
                 seen_c = False
@@ -1398,18 +1663,25 @@ def tui_main(stdscr) -> None:
             if st.filtering:
                 foot = "type to filter · ↑↓ move · ⏎ run · esc clear"
             elif streamer.active:
-                foot = "drag log to copy · click [Copy All] or y · z zoom · ↑↓/wheel scroll · ←/→ pane · f follow · x stop · c close · q quit"
+                extra_w = " · w clean/raw" if streamer.is_build_log else ""
+                foot = f"drag to copy · y copy all · z zoom{extra_w} · ↑↓/wheel scroll · ←/→ pane · f follow · x stop · c close · q quit"
             elif focus == "right":
                 foot = "↑↓/pgup/pgdn scroll guide · ← menu · ⏎ run · / filter · q quit"
             else:
-                foot = "↑↓ move · → focus right · ⏎ run · / filter · tab section · p/n/s/t flags · q quit"
+                foot = "↑↓ move · → focus right · ⏎ run · / filter · tab section · p/n/s/t/d flags · q quit"
             safe_put(stdscr, footer_y, mx + 1, foot, uw - 2, curses.color_pair(C_MUTED))
 
             stdscr.refresh()
 
             # ── 4. INPUT HANDLING ─────────────────────────────────────────
-            key = stdscr.getch()
-            if key == -1 or key == curses.KEY_RESIZE:
+            try:
+                key = stdscr.getch()
+            except KeyboardInterrupt:
+                break
+            if key == -1:
+                continue
+            need_redraw = True
+            if key == curses.KEY_RESIZE:
                 continue
 
             if st.filtering:
@@ -1422,6 +1694,7 @@ def tui_main(stdscr) -> None:
                     if cur_item is not None:
                         if cur_item.get("inline"):
                             cur_item["fn"]()
+                            focus = "right"
                         else:
                             set_drag_tracking(False)
                             curses.endwin()
@@ -1450,8 +1723,13 @@ def tui_main(stdscr) -> None:
                 if st.query:
                     st.query = ""
                     sel_pos = 0
+                elif drag_start is not None:
+                    dragging = False
+                    drag_start = drag_end = None
                 elif streamer.active:
                     streamer.close()
+                    zoomed = False
+                    focus = "left"
                 else:
                     break
             elif key == curses.KEY_MOUSE:
@@ -1465,20 +1743,19 @@ def tui_main(stdscr) -> None:
                 released = bool(bstate & (curses.BUTTON1_RELEASED | curses.BUTTON1_CLICKED))
                 in_right = (zoomed and streamer.active) or ((mx_ev >= right_x) if wide else (my_ev >= right_y))
 
-                # 1. Mouse wheel scrolling
                 if up_ev or dn_ev:
+                    steps = 1 + _drain_mouse_wheel(up_ev)
                     dragging = False
                     drag_start = drag_end = None
                     if in_right:
                         if streamer.active:
-                            streamer.scroll(3 if up_ev else -3)
+                            streamer.scroll((3 * steps) if up_ev else (-3 * steps))
                         else:
-                            guide_scroll = max(0, guide_scroll - 2) if up_ev else (guide_scroll + 2)
+                            guide_scroll = max(0, guide_scroll - 2 * steps) if up_ev else (guide_scroll + 2 * steps)
                     elif selectable:
-                        sel_pos = (sel_pos - 1) % len(selectable) if up_ev else (sel_pos + 1) % len(selectable)
+                        sel_pos = (sel_pos - steps) % len(selectable) if up_ev else (sel_pos + steps) % len(selectable)
                     continue
 
-                # 2. Clickable buttons in the right log header ([ Copy All ] [ Zoom ] [ ✕ ])
                 if pressed and streamer.active:
                     hit_btn = None
                     for b_name, (br, bx0, bx1) in log_meta.get("buttons", {}).items():
@@ -1487,20 +1764,27 @@ def tui_main(stdscr) -> None:
                             break
                     if hit_btn == "copy":
                         streamer.copy_all()
+                        dragging = False
+                        drag_start = drag_end = None
+                        continue
+                    elif hit_btn == "raw_toggle":
+                        toggle_build_log_mode()
+                        dragging = False
                         drag_start = drag_end = None
                         continue
                     elif hit_btn == "zoom":
                         zoomed = not zoomed
+                        dragging = False
                         drag_start = drag_end = None
                         continue
                     elif hit_btn == "close":
                         streamer.close()
                         zoomed = False
                         focus = "left"
+                        dragging = False
                         drag_start = drag_end = None
                         continue
 
-                # 3. Right-pane-ONLY mouse drag selection (live highlight + auto-copy on release)
                 in_log_box = (
                     streamer.active
                     and log_meta["log_h"] > 0
@@ -1523,10 +1807,8 @@ def tui_main(stdscr) -> None:
                         sel_txt = extract_selection(log_meta["visible"], drag_start, drag_end)
                         if sel_txt.strip():
                             streamer.copy_selection(sel_txt)
-                        # Keep highlight visible until next click or scroll
                     continue
 
-                # 4. Left menu click to select/focus
                 if pressed and not in_right and my_ev in menu_row_map:
                     focus = "left"
                     sel_pos = menu_row_map[my_ev]
@@ -1544,12 +1826,16 @@ def tui_main(stdscr) -> None:
                 streamer.close()
                 zoomed = False
                 focus = "left"
+                dragging = False
+                drag_start = drag_end = None
             elif streamer.active and key in (ord("f"), ord("F")):
                 streamer.toggle_follow()
             elif streamer.active and key in (ord("y"), ord("Y")):
                 streamer.copy_all()
             elif streamer.active and key in (ord("z"), ord("Z")):
                 zoomed = not zoomed
+            elif streamer.active and streamer.is_build_log and key in (ord("w"), ord("W")):
+                toggle_build_log_mode()
             elif key in (ord("m"), ord("M")):
                 mouse_on = not mouse_on
                 dragging = False
@@ -1560,25 +1846,27 @@ def tui_main(stdscr) -> None:
                 except Exception:
                     pass
             elif streamer.active and key == ord("["):
-                streamer.scroll(8)
+                streamer.scroll(8 * (1 + _drain_repeat((ord("["),))))
             elif streamer.active and key == ord("]"):
-                streamer.scroll(-8)
+                streamer.scroll(-8 * (1 + _drain_repeat((ord("]"),))))
             elif key in (curses.KEY_UP, ord("k")):
+                steps = 1 + _drain_repeat((curses.KEY_UP, ord("k")))
                 if focus == "right":
                     if streamer.active:
-                        streamer.scroll(1)
+                        streamer.scroll(steps)
                     else:
-                        guide_scroll = max(0, guide_scroll - 1)
+                        guide_scroll = max(0, guide_scroll - steps)
                 elif selectable:
-                    sel_pos = (sel_pos - 1) % len(selectable)
+                    sel_pos = (sel_pos - steps) % len(selectable)
             elif key in (curses.KEY_DOWN, ord("j")):
+                steps = 1 + _drain_repeat((curses.KEY_DOWN, ord("j")))
                 if focus == "right":
                     if streamer.active:
-                        streamer.scroll(-1)
+                        streamer.scroll(-steps)
                     else:
-                        guide_scroll += 1
+                        guide_scroll += steps
                 elif selectable:
-                    sel_pos = (sel_pos + 1) % len(selectable)
+                    sel_pos = (sel_pos + steps) % len(selectable)
             elif key == 9 and selectable:
                 focus = "left"
                 sel_pos = jump_category(menu, selectable, sel_pos, +1)
@@ -1628,11 +1916,11 @@ def tui_main(stdscr) -> None:
             elif key in (ord("d"), ord("D")):
                 st.no_delete = not st.no_delete
             elif key in (ord("n"), ord("N")):
-                val = edit_setting(stdscr, "SYNC_JOBS (e.g. 2 or 4)", st.sync_jobs)
+                val = edit_setting(stdscr, "SYNC_JOBS (e.g. 2 or 4)", st.sync_jobs, mouse_on)
                 if val.isdigit() and int(val) > 0:
                     st.sync_jobs = val
             elif key in (ord("t"), ord("T")):
-                st.tag = edit_setting(stdscr, "Release TAG", st.tag)
+                st.tag = edit_setting(stdscr, "Release TAG", st.tag, mouse_on)
             elif key in (curses.KEY_ENTER, 10, 13) and cur_item is not None:
                 if cur_item.get("inline"):
                     cur_item["fn"]()
@@ -1659,7 +1947,21 @@ def main() -> int:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print("tools/tui.py requires an interactive terminal (TTY).", file=sys.stderr)
         return 1
-    curses.wrapper(tui_main)
+
+    # Ensure terminal drag tracking is always cleaned up on SIGTERM
+    def _on_term(_sig, _frame):
+        set_drag_tracking(False)
+        raise SystemExit(143)
+
+    signal.signal(signal.SIGTERM, _on_term)
+    try:
+        curses.wrapper(tui_main)
+    except KeyboardInterrupt:
+        set_drag_tracking(False)
+    except Exception as exc:
+        set_drag_tracking(False)
+        print(f"TUI error: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

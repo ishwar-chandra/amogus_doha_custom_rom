@@ -747,10 +747,10 @@ REMOTE
 # create/delete never log in (and create is the first call on a fresh VM, so
 # there is no metadata to read yet); everything that talks to the VM does.
 case "${1:-}" in
-  setup|build|state|stop|verify|release|ota|att|logs|ssh|fetch|finish|auto-finish|delete)
+  setup|build|state|stop|verify|release|ota|att|logs|ssh|fetch|finish|auto-finish|delete|pipeline|pipeline-logs|pipeline-stop)
     resolve_instance; resolve_vuser ;;
-  create)
-    # create is the first call on a fresh project, so it needs a name and zone.
+  create|build-both)
+    # create/build-both may run on a fresh project, so default name and zone.
     NAME=${NAME:-crdroid-build}
     ZONE=${ZONE:-asia-south1-a} ;;
 esac
@@ -1048,8 +1048,8 @@ run verify "$SECOND" || { echo "second variant verify FAILED, nothing published"
 # One release carries every variant now sitting in zips/.
 token; run release "$SECOND" "$TAG" "$GHR" || { echo "release FAILED, nothing published"; exit 1; }
 echo "released $TAG with both variants $(date -u +%H:%M)"
-token; run ota "$SECOND" "$TAG" "$OTAR" "" "$GHR" standard || { echo "standard ota FAILED"; exit 1; }
-token; run ota "$SECOND" "$TAG" "$OTAR" "" "$GHR" debloat || { echo "debloat ota FAILED"; exit 1; }
+token; run ota "$SECOND" "$TAG" "$OTAR" "" "$GHR" standard "$OTAB" || { echo "standard ota FAILED"; exit 1; }
+token; run ota "$SECOND" "$TAG" "$OTAR" "" "$GHR" debloat "$OTAB" || { echo "debloat ota FAILED"; exit 1; }
 
 shred -u "$HOME/.gh_token_master" 2>/dev/null || rm -f "$HOME/.gh_token_master"
 rm -f "$HOME/.gh_token"
@@ -1058,7 +1058,7 @@ CHAIN
   gcloud_ compute scp --quiet "$tmpd/doha-remote.sh" "$VM:doha-remote.sh" >/dev/null
   gcloud_ compute scp --quiet "$tmpd/doha-chain.sh" "$VM:doha-chain.sh" >/dev/null
   printf '%s' "$(resolve_token)" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.gh_token_master'
-  gcloud_ compute ssh "$VM" --command "chmod +x \$HOME/doha-chain.sh; tmux kill-session -t publish 2>/dev/null; tmux new-session -d -s publish \"REPO='$REPO' BRANCH='$BRANCH' VARIANT='$VARIANT' SESS='$SESSION' SYNC='$SYNC_JOBS' SWAP='$SWAP_GB' JOBS_='$JOBS' DEPTH='${REPO_DEPTH:-}' TAG='${TAG:-}' GHR='$GH_REPO' OTAR='$OTA_REPO' FIRST='$first' \$HOME/doha-chain.sh\"; sleep 2; tmux ls; tail -n 3 \$HOME/doha-chain.log 2>/dev/null || true"
+  gcloud_ compute ssh "$VM" --command "chmod +x \$HOME/doha-chain.sh; tmux kill-session -t publish 2>/dev/null; tmux new-session -d -s publish \"REPO='$REPO' BRANCH='$BRANCH' VARIANT='$VARIANT' SESS='$SESSION' SYNC='$SYNC_JOBS' SWAP='$SWAP_GB' JOBS_='$JOBS' DEPTH='${REPO_DEPTH:-}' TAG='${TAG:-}' GHR='$GH_REPO' OTAR='$OTA_REPO' OTAB='$OTA_BRANCH' FIRST='$first' \$HOME/doha-chain.sh\"; sleep 2; tmux ls; tail -n 3 \$HOME/doha-chain.log 2>/dev/null || true"
   echo "auto-finish: chain runs in tmux 'publish' on $VM; log: $VM:~/doha-chain.log"
   echo "auto-finish: builds $([ "$first" = 1 ] && echo debloat || echo standard), then $([ "$first" = 1 ] && echo standard || echo debloat), and publishes both in one release; the VM is not deleted" ;;
 
@@ -1155,6 +1155,203 @@ stop)   gcloud_ compute ssh "$VM" --command "tmux kill-session -t '$SESSION' 2>/
 ssh)    gcloud_ compute ssh "$VM" ;;
 fetch)  fetch_artifacts ;;
 delete) delete_instance ;;
+pipeline)
+  # 100% unattended VM-side full pipeline in tmux 'pipeline':
+  # Builds Standard (DEBLOAT=0) + Debloat (DEBLOAT=1) user release zips,
+  # verifies both, publishes one GitHub Release + both OTA feeds, runs
+  # incremental Google Drive restic backup, and self-deletes the VM (unless
+  # NO_DELETE=1). Your workstation can shut down right after this returns.
+  export RELEASE=1 VARIANT=user
+  export TAG=${TAG:-crdroid-$(date +%Y%m%d)}
+  status=$(instance_status)
+  [ "$status" = RUNNING ] || { echo "pipeline: VM $NAME is $status (run create + setup first)" >&2; exit 1; }
+  tok=$(resolve_token) || exit 1
+
+  RCLONE_CONF=${RCLONE_CONF:-$HOME/.config/rclone/rclone.conf}
+  RESTIC_PASS_FILE=${RESTIC_PASSWORD_FILE:-$HOME/.restic-pass}
+  BACKUP_REMOTE=${BACKUP_REMOTE:-gdrive:doha-backup/crdroid-17.0}
+  RESTIC_REPO=${RESTIC_REPOSITORY:-rclone:$BACKUP_REMOTE/restic}
+  PASS_REMOTE=${PASS_REMOTE:-$BACKUP_REMOTE/restic-pass.txt}
+  DO_BACKUP=${BACKUP:-1}
+  DO_DELETE=$(( ${NO_DELETE:-0} == 1 ? 0 : 1 ))
+
+  if [ "$DO_BACKUP" = 1 ]; then
+    [ -s "$RCLONE_CONF" ] || { echo "pipeline: missing $RCLONE_CONF (run tools/drive-backup.sh auth, or set BACKUP=0)" >&2; exit 1; }
+    if [ -z "${RESTIC_PASSWORD:-}" ] && [ ! -s "$RESTIC_PASS_FILE" ]; then
+      echo "pipeline: missing $RESTIC_PASS_FILE — attempting recovery from $PASS_REMOTE..."
+      if command -v rclone >/dev/null && rclone --config "$RCLONE_CONF" copyto "$PASS_REMOTE" "$RESTIC_PASS_FILE" 2>/dev/null && [ -s "$RESTIC_PASS_FILE" ]; then
+        chmod 600 "$RESTIC_PASS_FILE"
+        echo "pipeline: recovered passphrase from Drive"
+      else
+        echo "pipeline: missing restic passphrase ($RESTIC_PASS_FILE); run drive-backup.sh backup/reset or set BACKUP=0" >&2
+        exit 1
+      fi
+    fi
+  fi
+
+  tmpd=$(mktemp -d); trap 'rm -rf "$tmpd"' EXIT
+  sed -n "/<<'REMOTE'\$/,/^REMOTE\$/p" "$0" | sed '1d;$d' > "$tmpd/doha-remote.sh"
+  grep -q '^MODE=' "$tmpd/doha-remote.sh" || { echo "pipeline: could not extract remote script" >&2; exit 1; }
+
+  {
+    printf '#!/bin/bash\n'
+    printf 'set -uo pipefail\n'
+    printf 'export REPO=%q BRANCH=%q VARIANT=%q SESS=%q SYNC=%q SWAP=%q JOBS_=%q DEPTH=%q\n'       "$REPO" "$BRANCH" "user" "$SESSION" "$SYNC_JOBS" "$SWAP_GB" "$JOBS" "${REPO_DEPTH:-}"
+    printf 'export TAG=%q GHR=%q OTAR=%q OTAB=%q SKIP_SYNC=%q\n'       "$TAG" "$GH_REPO" "$OTA_REPO" "$OTA_BRANCH" "${SKIP_SYNC:-0}"
+    printf 'export DO_BACKUP=%q DO_DELETE=%q RESTIC_REPO=%q PASS_REMOTE=%q\n'       "$DO_BACKUP" "$DO_DELETE" "$RESTIC_REPO" "$PASS_REMOTE"
+    printf 'export VM_NAME=%q VM_ZONE=%q VM_PROJECT=%q\n'       "$NAME" "$ZONE" "$PROJECT"
+  } > "$tmpd/doha-pipeline.sh"
+  cat >> "$tmpd/doha-pipeline.sh" <<'PIPELINE_SH'
+export PATH="$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+R=$HOME/doha-remote.sh
+rm -f "$HOME/pipeline.exit"
+exec > >(tee -a "$HOME/doha-pipeline.log") 2>&1
+
+fail() {
+  echo "=== PIPELINE FAILED ($(date -u)): $* ==="
+  shred -u "$HOME/.gh_token_master" 2>/dev/null || rm -f "$HOME/.gh_token_master"
+  rm -f "$HOME/.gh_token"
+  echo 1 > "$HOME/pipeline.exit"
+  exit 1
+}
+
+run() {
+  local mode=$1 deb=$2; shift 2
+  bash "$R" "$mode" "$REPO" "$BRANCH" "$VARIANT" "$SESS" "$SYNC"        "$SWAP" "$JOBS_" "$DEPTH" "$deb" "$@"
+}
+
+wait_build() {
+  while [ ! -f "$HOME/build.exit" ]; do sleep 30; done
+  local code
+  code=$(tr -d '[:space:]' < "$HOME/build.exit")
+  echo ">>> build.exit=$code ($(date -u +%H:%M))"
+  [ "$code" = 0 ]
+}
+
+token() { cp -f "$HOME/.gh_token_master" "$HOME/.gh_token" && chmod 600 "$HOME/.gh_token"; }
+
+save_prop() {
+  local ch=$1 c
+  for c in /mnt/build/src/out/target/product/amogus_doha/system/build.prop            /mnt/build/src/out/target/product/amogus_doha/obj/ETC/system_build_prop_intermediates/build.prop; do
+    [ -s "$c" ] && cp -f "$c" "$HOME/build.prop.$ch" && return 0
+  done
+  echo "warning: no build.prop found for $ch"
+  return 0
+}
+
+echo "============================================================"
+echo "=== PIPELINE START $(date -u) | tag=$TAG | branch=$BRANCH ==="
+echo "=== backup=$DO_BACKUP | auto_delete=$DO_DELETE | skip_sync=$SKIP_SYNC ==="
+echo "============================================================"
+
+# Stage 1: Standard (DEBLOAT=0) user release build
+echo ">>> [1/5] Building Standard variant (DEBLOAT=0, user)..."
+rm -f "$HOME/build.exit"
+git -C /mnt/build/manifest fetch -q origin "$BRANCH" &&
+  git -C /mnt/build/manifest checkout -q -B "$BRANCH" FETCH_HEAD || fail "manifest git pull failed"
+echo ">>> manifest: $(git -C /mnt/build/manifest log -1 --format='%h %s')"
+run build 0 "$SKIP_SYNC" || fail "Standard build failed to start"
+wait_build || fail "Standard build failed (see ~/build.log)"
+save_prop standard
+run verify 0 || fail "Standard verify failed"
+
+# Stage 2: Debloat (DEBLOAT=1) user release build (always SKIP_SYNC=1)
+echo ">>> [2/5] Building Debloat variant (DEBLOAT=1, user, SKIP_SYNC=1)..."
+rm -f "$HOME/build.exit"
+run build 1 1 || fail "Debloat build failed to start"
+wait_build || fail "Debloat build failed (see ~/build.log)"
+save_prop debloat
+run verify 1 || fail "Debloat verify failed"
+
+# Stage 3: Publish GitHub Release + both OTA feeds
+echo ">>> [3/5] Publishing GitHub Release ($TAG) + OTA feeds (standard & debloat)..."
+token; run release 1 "$TAG" "$GHR" || fail "GitHub Release upload failed"
+token; run ota 1 "$TAG" "$OTAR" "" "$GHR" standard "$OTAB" || fail "Standard OTA update failed"
+token; run ota 1 "$TAG" "$OTAR" "" "$GHR" debloat "$OTAB" || fail "Debloat OTA update failed"
+shred -u "$HOME/.gh_token_master" 2>/dev/null || rm -f "$HOME/.gh_token_master"
+rm -f "$HOME/.gh_token"
+echo ">>> Release & both OTA feeds published under $TAG!"
+
+# Stage 4: Incremental Google Drive restic backup directly on VM
+if [ "$DO_BACKUP" = 1 ]; then
+  echo ">>> [4/5] Running incremental Google Drive backup (restic)..."
+  if ! command -v rclone >/dev/null || ! command -v restic >/dev/null; then
+    sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rclone restic || fail "failed to install rclone/restic"
+  fi
+  export RESTIC_REPOSITORY="$RESTIC_REPO"
+  export RESTIC_PASSWORD_FILE="$HOME/.restic-pass"
+  BUILD=/mnt/build
+  CACHE=$([ -b /dev/nvme0n2 ] && echo /mnt/cache || echo "$BUILD/cache")
+  case $RESTIC_REPOSITORY in
+    rclone:*) rclone mkdir "${RESTIC_REPOSITORY#rclone:}" || fail "rclone mkdir failed" ;;
+  esac
+  restic snapshots --no-lock >/dev/null 2>&1 || restic init || fail "restic init failed"
+  restic backup --tag doha --one-file-system "$BUILD/src/.repo" "$CACHE/ccache" || fail "restic backup failed"
+  restic forget --tag doha --keep-latest 1 --prune || echo "warning: restic prune returned non-zero"
+  rclone copyto "$HOME/.restic-pass" "$PASS_REMOTE" 2>/dev/null || true
+  restic snapshots --tag doha --compact | tail -5
+  echo ">>> Incremental Drive backup complete!"
+else
+  echo ">>> [4/5] Drive backup skipped (BACKUP=0)"
+fi
+
+echo 0 > "$HOME/pipeline.exit"
+echo "=== PIPELINE SUCCEEDED ($(date -u)) — tag=$TAG ==="
+
+# Stage 5: Self-delete GCP VM if requested
+if [ "$DO_DELETE" = 1 ]; then
+  echo ">>> [5/5] Self-deleting VM $VM_NAME in $VM_ZONE..."
+  gcloud compute instances delete "$VM_NAME" ${VM_PROJECT:+--project="$VM_PROJECT"} --zone="$VM_ZONE" --quiet || \
+    echo "warning: self-delete failed (delete manually with tools/gcp-build.sh delete)"
+else
+  echo ">>> [5/5] NO_DELETE=1: VM $VM_NAME kept running."
+fi
+PIPELINE_SH
+
+  gcloud_ compute scp --quiet "$tmpd/doha-remote.sh" "$VM:doha-remote.sh" >/dev/null
+  gcloud_ compute scp --quiet "$tmpd/doha-pipeline.sh" "$VM:doha-pipeline.sh" >/dev/null
+  printf '%s' "$tok" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.gh_token_master'
+  if [ "$DO_BACKUP" = 1 ]; then
+    gcloud_ compute scp --quiet "$RCLONE_CONF" "$VM:.rclone.conf.tmp" >/dev/null
+    gcloud_ compute ssh "$VM" --command 'mkdir -p ~/.config/rclone && mv ~/.rclone.conf.tmp ~/.config/rclone/rclone.conf && chmod 600 ~/.config/rclone/rclone.conf'
+    if [ -n "${RESTIC_PASSWORD:-}" ]; then
+      printf '%s\n' "$RESTIC_PASSWORD" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.restic-pass'
+    else
+      gcloud_ compute scp --quiet "$RESTIC_PASS_FILE" "$VM:.restic-pass.tmp" >/dev/null
+      gcloud_ compute ssh "$VM" --command 'mv ~/.restic-pass.tmp ~/.restic-pass && chmod 600 ~/.restic-pass'
+    fi
+  fi
+
+  gcloud_ compute ssh "$VM" --command 'chmod +x "$HOME/doha-pipeline.sh"; rm -f "$HOME/doha-pipeline.log" "$HOME/pipeline.exit"; tmux kill-session -t pipeline 2>/dev/null || true; tmux new-session -d -s pipeline "$HOME/doha-pipeline.sh"; sleep 2; tmux ls; tail -n 5 "$HOME/doha-pipeline.log" 2>/dev/null || true'
+  echo ""
+  echo "✓ Unattended VM pipeline started in tmux 'pipeline' on $NAME (tag: $TAG)."
+  echo "  Safe to close your laptop — everything runs on the VM (log: ~/doha-pipeline.log)." ;;
+
+pipeline-logs)
+  full=0
+  case ${2:-} in --full|-f|--raw) full=1 ;; '') ;; esac
+  tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT
+  size=$(gcloud_ compute ssh "$VM" --command 'wc -c < $HOME/doha-pipeline.log 2>/dev/null || echo x' 2>/dev/null | tr -d '[:space:]')
+  case ${size:-} in ''|*[!0-9]*)
+    echo "no doha-pipeline.log on $NAME yet (start 'pipeline' first)" >&2
+    exit 1 ;;
+  esac
+  printf -- '-- pipeline log: %s (%s KiB) --\n' "$NAME" "$((size / 1024))" >&2
+  off=0
+  [ "$full" = 0 ] && [ "$size" -gt 16384 ] && off=$((size - 16384))
+  while :; do
+    gcloud_ compute ssh "$VM" --command "tail -c +$((off + 1)) \$HOME/doha-pipeline.log" > "$tmp" 2>/dev/null || true
+    n=$(wc -c < "$tmp")
+    if [ "$n" -gt 0 ]; then
+      off=$((off + n))
+      cat "$tmp"
+    fi
+    sleep 4
+  done ;;
+
+pipeline-stop)
+  gcloud_ compute ssh "$VM" --command "tmux kill-session -t pipeline 2>/dev/null || true; tmux kill-session -t '$SESSION' 2>/dev/null || true; tmux kill-session -t backup 2>/dev/null || true; pkill -f 'repo/main.py' 2>/dev/null || true; echo 'stopped pipeline/build/backup tmux sessions on $NAME'" ;;
+
 build-both)
   export RELEASE=1 VARIANT=user
   export MACHINE=${MACHINE:-n2-custom-12-49152}

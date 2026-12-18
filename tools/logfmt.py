@@ -57,7 +57,12 @@ NOISE_RE = re.compile(
     r"============================================)|"
     r"trace_sys_linux|memory stall|Adding CUSTOM_LOCALES|"
     r"out/soong/release-config/.*was modified|"
-    r"ninja:\s*(SISO|ignore|Entering|no work)|ninja:\s*$)"
+    r"ninja:\s*(SISO|ignore|Entering|no work)|ninja:\s*$|"
+    r"Could not read [0-9a-f]{40}|Failed to traverse parents of commit|"
+    r"See https://youtrack\.jetbrains\.com/issue/KT-|"
+    r"-Xannotation-default-target=param-property|"
+    r"use the '@param:' annotation target|"
+    r"^\s*\^+\s*$)"
 )
 
 
