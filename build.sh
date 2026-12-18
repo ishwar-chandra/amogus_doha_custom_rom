@@ -147,7 +147,7 @@ if [ "${SKIP_SYNC:-0}" != 1 ]; then
   # --optimized-fetch skips fetching a project already at its pinned SHA.
   # --force-sync is deliberately omitted: it can discard local Git data,
   # and the patch application already hard-resets each patched project.
-  repo sync -c -j"$SYNC_JOBS" --retry-fetches=5 --optimized-fetch --force-checkout \
+  repo sync -c -j"$SYNC_JOBS" --retry-fetches=5 --optimized-fetch --force-sync --force-checkout \
     --no-tags --no-clone-bundle
   # An interrupted sync can leave nested clang-r383902 in place while the parent
   # prebuilts/clang/host/linux-x86 checkout lacks Android.bp (breaking Soong on
