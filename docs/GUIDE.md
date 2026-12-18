@@ -82,6 +82,35 @@ Useful variables (all optional, also accepted as `-e NAME=value` in Docker):
 dirty: `repo` reads the committed manifest, patches come from the working
 tree.
 
+### 2.3a Interactive Terminal UI (`tools/tui.py`)
+
+If you prefer an interactive menu instead of memorizing subcommands and
+environment variables, launch the zero-dependency TUI from the repo root:
+
+```sh
+./tools/tui.py
+```
+
+It uses a clean **30% / 70% split layout** with semantic color-coding across all
+26 kit actions (**VM & Environment**, **Build & Monitor**, **Release & OTA**,
+**Drive Backup**, and **Diagnostics & Git**):
+
+- **Inline right-pane output**: Non-interactive actions marked with a green `●`
+  (`Start Build`, `Watch Build Logs`, `Check Build State`, `Verify Artifacts`,
+  `Create/Setup VM`, `Fetch Zips`, `Backup/Restore/Status`, `GH Token Check`,
+  `ADB Perf Audit`) stream directly inside the right 70% pane without leaving
+  the TUI. Interactive/destructive commands (`ssh`, `att`, `delete`, `finish`,
+  `reset`, prompts) open full-screen with `[y/N]` confirmation where required.
+- **Copy & scroll**: Click-and-drag directly in the right log pane to select
+  and auto-copy only right-pane text (zero left-menu bleed), click
+  **`[ Copy All ]`** (or press `y`) for the full log buffer, or click
+  **`[ Zoom ]`** (`z`) for a 100%-width log view. Scroll with the mouse wheel,
+  `→` + `↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`, or `[`/`]`.
+- **Shortcuts**: `/` live filter · `Tab` next section · `p` profile
+  (`Test` / `Release Standard` / `Release Debloat`) · `n` `SYNC_JOBS` ·
+  `s` `SKIP_SYNC` · `t` `TAG` · `r`/`o`/`d` Finish overrides · `f` follow ·
+  `x` stop stream · `c` close logs · `q` quit.
+
 ### 2.3 Build on a GCP VM (the script)
 
 The script provisions a VM, syncs, builds and publishes a release. Commands

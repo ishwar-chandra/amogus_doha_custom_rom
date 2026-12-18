@@ -28,6 +28,13 @@ captured on the 2026-12-09 build after a `kernel_panic` reboot during USB tether
   `up_rate_limit_us` back to `0`. Fixed `write_irq_affinity()` in
   `device/qcom/common/vendor/init/init.aospa.perf.common.sh` so missing legacy
   `MDSS` IRQs on `doha` don't cause the script to exit `1`.
+- **Interactive Terminal UI (`tools/tui.py`).** Added a zero-dependency
+  `curses` TUI covering all 26 VM, build, release/OTA, Google Drive restic
+  backup, ADB audit, bugreport scan, and Git actions in a 30/70 split layout
+  with semantic color-coding, live `/` filtering, inline right-pane command
+  and log streaming (`Start Build`, `Watch Build Logs`, `Backup/Restore`,
+  `Status`, etc.), right-pane-only mouse drag-select copy, and clickable
+  `[ Copy All ]` / `[ Zoom ]` / `[ ✕ ]` controls.
 - **Manifest & build-kit updates.** Tracked `crdroidandroid/android_system_security`
   and `crdroidandroid/android_external_rust_crates_openssl` in `default.xml` and
   `snippets/crdroid.xml`; added clang prebuilts sync auto-heal in `build.sh`;

@@ -12,6 +12,7 @@ The repo has three parts:
 | `default.xml` | crDroid's `repo` manifest, plus our `snippets/doha.xml` with the device projects. The doha projects are pinned to exact commits |
 | `patches/` | Our fixes. `patches/<project path>.patch` applies to that project |
 | `build.sh` | Syncs the sources, applies the patches and builds the zip |
+| `tools/tui.py` | Interactive terminal UI for all VM, build, release/OTA, Drive backup, ADB audit, and Git actions (zero external deps) |
 
 The manifest is built on crDroid's own
 ([`crdroidandroid/android`](https://github.com/crdroidandroid/android),
