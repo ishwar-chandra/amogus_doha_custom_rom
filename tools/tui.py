@@ -1,186 +1,117 @@
 #!/usr/bin/env python3
-"""Modern Interactive Terminal UI for the amogus_doha custom ROM build kit.
+"""Minimalist Interactive Terminal UI for the amogus_doha custom ROM build kit.
 
-Zero external dependencies (Python 3 stdlib + curses). Features a 256-color
-palette with automatic 8-color fallback, crisp single-cell Unicode icons,
-rounded card borders, hero typographic header, syntax-highlighted command
-previews, pill status chips, category jumping (Tab), and responsive layout.
+Clean, Claude Code-inspired 30/70 split-pane layout with zero external
+dependencies (Python 3 stdlib + curses): warm coral accent, hairline dividers,
+live `/` command filter, Tab section jumping, built-in guides, and inline live
+log streaming directly in the right 70% pane without leaving the TUI.
 """
 
+import base64
+import collections
+import shutil
 import curses
 import datetime
 import os
+import re
 import shlex
 import subprocess
 import sys
 import textwrap
+import threading
 import unicodedata
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parent.parent
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\r")
 
 PROFILES = [
     {
         "name": "Test",
-        "short": "test · userdebug",
         "detail": "userdebug · ota/test · DEBLOAT=0",
         "flag": "--test",
         "env": {"OTA_CHANNEL": "test", "DEBLOAT": "0"},
     },
     {
         "name": "Release Standard",
-        "short": "standard · user",
         "detail": "user · ota/standard · DEBLOAT=0",
         "flag": "--release",
         "env": {"OTA_CHANNEL": "standard", "DEBLOAT": "0"},
     },
     {
         "name": "Release Debloat",
-        "short": "debloat · user",
         "detail": "user · ota/debloat · DEBLOAT=1",
         "flag": "--release",
         "env": {"OTA_CHANNEL": "debloat", "DEBLOAT": "1"},
     },
 ]
 
-# Crisp 2-line half-block hero wordmark (pure single-width Unicode blocks)
-HERO_ART = [
-    "▄▀█ █▀▄▀█ █▀█ █▀▀ █ █ █▀   █▀▄ █▀█ █ █ ▄▀█",
-    "█▀█ █ ▀ █ █▄█ █▄█ █▄█ ▄█   █▄▀ █▄█ █▀█ █▀█",
-]
+# Semantic Color Psychology Palette (each hue carries ONE clear meaning)
+C_CORAL = 1     # Focus / "You are here" (active pointer, focused divider, brand)
+C_TEXT = 2      # Pure white (primary titles & key values)
+C_SUB = 3       # Crisp off-white (readable body text & unselected items)
+C_MUTED = 4     # Readable silver (secondary metadata & footer hints)
+C_LINE = 5      # Visible hairline divider
+C_GREEN = 6     # Go / Build / Live / Success / Inline-stream indicator
+C_BLUE = 7      # Infrastructure / VM / Calm control / Script commands
+C_PURPLE = 8    # Milestones / Release & OTA / Flags / Git branch
+C_AMBER = 9     # Storage / Backup / Tips / Caution / ENV overrides
+C_TEAL = 10     # Analysis / Diagnostics & Git
+C_RED = 11      # Stop / Danger / Irreversible / Errors ONLY
+C_SEL_BG = 12   # Selected normal row (subtle slate + pure white)
+C_SEL_BAR = 13  # Selected coral pointer on slate
+C_SEL_RED = 14  # Selected danger row (deep crimson + pure white)
+C_BTN = 15      # Clickable action button pill
+C_LOG_SEL = 16  # Mouse-selected log text highlight
 
-# Color pair IDs
-C_BORDER = 1        # subtle muted border
-C_BORDER_HI = 2     # highlighted / active border (sky)
-C_ACCENT = 3        # primary accent (sky cyan)
-C_LAVENDER = 4      # secondary accent (lavender/purple)
-C_GREEN = 5         # success / build / ON
-C_AMBER = 6         # warning / backup / tip
-C_RED = 7           # danger / destructive
-C_TEAL = 8          # device / diagnostics
-C_ORANGE = 9        # git / tag
-C_TEXT = 10         # bright body text
-C_MUTED = 11        # dimmed secondary text
-C_SEL_ROW = 12      # selected row (normal)
-C_SEL_DANGER = 13   # selected row (danger)
-C_SEL_BAR = 14      # selected left accent bar (sky on dark surface)
-C_SEL_BAR_RED = 15  # selected left accent bar (red on dark surface)
-C_CODE_BG = 16      # code block text on elevated dark bg
-C_CODE_ENV = 17     # code block ENV=val
-C_CODE_CMD = 18     # code block script/command
-C_CODE_FLAG = 19    # code block --flags
-C_CODE_PROMPT = 20  # code block $ prompt
-C_PILL_SKY = 21     # pill badge: sky
-C_PILL_GREEN = 22   # pill badge: green
-C_PILL_LAV = 23     # pill badge: lavender
-C_PILL_AMBER = 24   # pill badge: amber
-C_PILL_RED = 25     # pill badge: red
-C_PILL_TEAL = 26    # pill badge: teal
-C_PILL_ORANGE = 27  # pill badge: orange
-C_PILL_DIM = 28     # pill badge: inactive/off
-C_KEYCAP = 29       # footer/setting keycap badge
-
-CAT_STYLE = {
-    "VM":      {"icon": "◈", "color": C_ACCENT,   "pill": C_PILL_SKY},
-    "BUILD":   {"icon": "⚙", "color": C_GREEN,    "pill": C_PILL_GREEN},
-    "RELEASE": {"icon": "❖", "color": C_LAVENDER, "pill": C_PILL_LAV},
-    "BACKUP":  {"icon": "↻", "color": C_AMBER,    "pill": C_PILL_AMBER},
-    "DEVICE":  {"icon": "◎", "color": C_TEAL,     "pill": C_PILL_TEAL},
-    "GIT":     {"icon": "⎇", "color": C_ORANGE,   "pill": C_PILL_ORANGE},
+CAT_META = {
+    "VM":      {"icon": "◈", "color": C_BLUE},
+    "BUILD":   {"icon": "⚙", "color": C_GREEN},
+    "RELEASE": {"icon": "❖", "color": C_PURPLE},
+    "BACKUP":  {"icon": "↻", "color": C_AMBER},
+    "DEVICE":  {"icon": "◎", "color": C_TEAL},
+    "GIT":     {"icon": "⎇", "color": C_TEAL},
 }
 
 
-def init_theme() -> bool:
-    """Initialize rich 256-color Tokyo Night / Catppuccin palette, with 8-color fallback."""
+def init_theme() -> None:
     curses.use_default_colors()
-    hi = curses.COLORS >= 256
-    if hi:
-        bg_sel = 24       # deep electric ocean blue selection
-        bg_sel_red = 52   # deep crimson selection for danger actions
-        bg_code = 234     # rich dark obsidian code surface
-        bg_pill = 236     # dark chip background for inactive toggles
-        bg_key = 54       # vivid deep violet keycap background
-        c_sky = 45        # #00d7ff electric cyan
-        c_neon = 51       # #00ffff bright neon cyan
-        c_lav = 171       # #d75fff vibrant orchid/magenta
-        c_purp = 135      # #af5fff vivid electric purple
-        c_grn = 48        # #00ff87 vibrant neon mint
-        c_amb = 220       # #ffd700 vivid gold
-        c_red = 197       # #ff005f hot neon crimson
-        c_teal = 50       # #00ffd7 electric turquoise
-        c_org = 208       # #ff8700 vivid tangerine
-        c_txt = 255       # #ffffff crisp pure white
-        c_mut = 146       # #afafd7 soft periwinkle muted text
-        c_brd = 62        # #5f5fd7 vibrant indigo borders & dividers
-
-        curses.init_pair(C_BORDER,      c_brd,  -1)
-        curses.init_pair(C_BORDER_HI,   c_sky,  -1)
-        curses.init_pair(C_ACCENT,      c_sky,  -1)
-        curses.init_pair(C_LAVENDER,    c_lav,  -1)
-        curses.init_pair(C_GREEN,       c_grn,  -1)
-        curses.init_pair(C_AMBER,       c_amb,  -1)
-        curses.init_pair(C_RED,         c_red,  -1)
-        curses.init_pair(C_TEAL,        c_teal, -1)
-        curses.init_pair(C_ORANGE,      c_org,  -1)
-        curses.init_pair(C_TEXT,        c_txt,  -1)
-        curses.init_pair(C_MUTED,       c_mut,  -1)
-
-        curses.init_pair(C_SEL_ROW,     255,    bg_sel)
-        curses.init_pair(C_SEL_DANGER,  255,    bg_sel_red)
-        curses.init_pair(C_SEL_BAR,     c_neon, bg_sel)
-        curses.init_pair(C_SEL_BAR_RED, c_red,  bg_sel_red)
-
-        curses.init_pair(C_CODE_BG,     c_txt,  bg_code)
-        curses.init_pair(C_CODE_ENV,    c_amb,  bg_code)
-        curses.init_pair(C_CODE_CMD,    c_neon, bg_code)
-        curses.init_pair(C_CODE_FLAG,   c_lav,  bg_code)
-        curses.init_pair(C_CODE_PROMPT, c_grn,  bg_code)
-
-        curses.init_pair(C_PILL_SKY,    16,     c_sky)
-        curses.init_pair(C_PILL_GREEN,  16,     c_grn)
-        curses.init_pair(C_PILL_LAV,    16,     c_lav)
-        curses.init_pair(C_PILL_AMBER,  16,     c_amb)
-        curses.init_pair(C_PILL_RED,    255,    c_red)
-        curses.init_pair(C_PILL_TEAL,   16,     c_teal)
-        curses.init_pair(C_PILL_ORANGE, 16,     c_org)
-        curses.init_pair(C_PILL_DIM,    c_mut,  bg_pill)
-        curses.init_pair(C_KEYCAP,      c_neon, bg_key)
+    if curses.COLORS >= 256:
+        curses.init_pair(C_CORAL,   209, -1)   # warm coral (focus)
+        curses.init_pair(C_TEXT,    255, -1)   # pure white
+        curses.init_pair(C_SUB,     252, -1)   # crisp off-white
+        curses.init_pair(C_MUTED,   248, -1)   # clear silver
+        curses.init_pair(C_LINE,    243, -1)   # visible hairline
+        curses.init_pair(C_GREEN,   114, -1)   # emerald green (build / go / live)
+        curses.init_pair(C_BLUE,    117, -1)   # sky blue (VM / infra / cmd)
+        curses.init_pair(C_PURPLE,  141, -1)   # lavender (release / OTA / flags)
+        curses.init_pair(C_AMBER,   221, -1)   # warm gold (backup / tips / warn)
+        curses.init_pair(C_TEAL,    80,  -1)   # aqua teal (diagnostics / git)
+        curses.init_pair(C_RED,     203, -1)   # coral red (danger / errors)
+        curses.init_pair(C_SEL_BG,  255, 238)  # subtle slate + white
+        curses.init_pair(C_SEL_BAR, 209, 238)  # coral pointer on slate
+        curses.init_pair(C_SEL_RED, 255, 52)   # deep crimson + white (danger focus)
+        curses.init_pair(C_BTN,     255, 24)   # clean clickable button pill
+        curses.init_pair(C_LOG_SEL, 16,  117)  # crisp sky-blue text selection
     else:
-        curses.init_pair(C_BORDER,      curses.COLOR_WHITE,   -1)
-        curses.init_pair(C_BORDER_HI,   curses.COLOR_CYAN,    -1)
-        curses.init_pair(C_ACCENT,      curses.COLOR_CYAN,    -1)
-        curses.init_pair(C_LAVENDER,    curses.COLOR_MAGENTA, -1)
-        curses.init_pair(C_GREEN,       curses.COLOR_GREEN,   -1)
-        curses.init_pair(C_AMBER,       curses.COLOR_YELLOW,  -1)
-        curses.init_pair(C_RED,         curses.COLOR_RED,     -1)
-        curses.init_pair(C_TEAL,        curses.COLOR_CYAN,    -1)
-        curses.init_pair(C_ORANGE,      curses.COLOR_YELLOW,  -1)
-        curses.init_pair(C_TEXT,        curses.COLOR_WHITE,   -1)
-        curses.init_pair(C_MUTED,       curses.COLOR_WHITE,   -1)
-
-        curses.init_pair(C_SEL_ROW,     curses.COLOR_BLACK,   curses.COLOR_CYAN)
-        curses.init_pair(C_SEL_DANGER,  curses.COLOR_WHITE,   curses.COLOR_RED)
-        curses.init_pair(C_SEL_BAR,     curses.COLOR_BLACK,   curses.COLOR_CYAN)
-        curses.init_pair(C_SEL_BAR_RED, curses.COLOR_WHITE,   curses.COLOR_RED)
-
-        curses.init_pair(C_CODE_BG,     curses.COLOR_WHITE,   -1)
-        curses.init_pair(C_CODE_ENV,    curses.COLOR_YELLOW,  -1)
-        curses.init_pair(C_CODE_CMD,    curses.COLOR_CYAN,    -1)
-        curses.init_pair(C_CODE_FLAG,   curses.COLOR_MAGENTA, -1)
-        curses.init_pair(C_CODE_PROMPT, curses.COLOR_GREEN,   -1)
-
-        curses.init_pair(C_PILL_SKY,    curses.COLOR_BLACK,   curses.COLOR_CYAN)
-        curses.init_pair(C_PILL_GREEN,  curses.COLOR_BLACK,   curses.COLOR_GREEN)
-        curses.init_pair(C_PILL_LAV,    curses.COLOR_BLACK,   curses.COLOR_MAGENTA)
-        curses.init_pair(C_PILL_AMBER,  curses.COLOR_BLACK,   curses.COLOR_YELLOW)
-        curses.init_pair(C_PILL_RED,    curses.COLOR_WHITE,   curses.COLOR_RED)
-        curses.init_pair(C_PILL_TEAL,   curses.COLOR_BLACK,   curses.COLOR_CYAN)
-        curses.init_pair(C_PILL_ORANGE, curses.COLOR_BLACK,   curses.COLOR_YELLOW)
-        curses.init_pair(C_PILL_DIM,    curses.COLOR_WHITE,   -1)
-        curses.init_pair(C_KEYCAP,      curses.COLOR_BLACK,   curses.COLOR_WHITE)
-    return hi
+        curses.init_pair(C_CORAL,   curses.COLOR_YELLOW,  -1)
+        curses.init_pair(C_TEXT,    curses.COLOR_WHITE,   -1)
+        curses.init_pair(C_SUB,     curses.COLOR_WHITE,   -1)
+        curses.init_pair(C_MUTED,   curses.COLOR_WHITE,   -1)
+        curses.init_pair(C_LINE,    curses.COLOR_WHITE,   -1)
+        curses.init_pair(C_GREEN,   curses.COLOR_GREEN,   -1)
+        curses.init_pair(C_BLUE,    curses.COLOR_CYAN,    -1)
+        curses.init_pair(C_PURPLE,  curses.COLOR_MAGENTA, -1)
+        curses.init_pair(C_AMBER,   curses.COLOR_YELLOW,  -1)
+        curses.init_pair(C_TEAL,    curses.COLOR_CYAN,    -1)
+        curses.init_pair(C_RED,     curses.COLOR_RED,     -1)
+        curses.init_pair(C_SEL_BG,  curses.COLOR_WHITE,   -1)
+        curses.init_pair(C_SEL_BAR, curses.COLOR_YELLOW,  -1)
+        curses.init_pair(C_SEL_RED, curses.COLOR_WHITE,   curses.COLOR_RED)
+        curses.init_pair(C_BTN,     curses.COLOR_BLACK,   curses.COLOR_CYAN)
+        curses.init_pair(C_LOG_SEL, curses.COLOR_BLACK,   curses.COLOR_CYAN)
 
 
 def disp_width(s: str) -> int:
@@ -211,8 +142,18 @@ def truncate_w(s: str, max_w: int) -> str:
 
 def pad_w(s: str, target_w: int) -> str:
     t = truncate_w(s, target_w)
-    gap = max(0, target_w - disp_width(t))
-    return t + (" " * gap)
+    return t + (" " * max(0, target_w - disp_width(t)))
+
+
+def safe_put(win, y: int, x: int, text: str, max_w: int, attr: int = 0) -> int:
+    if max_w <= 0 or y < 0 or x < 0:
+        return 0
+    clipped = truncate_w(text, max_w)
+    try:
+        win.addstr(y, x, clipped, attr)
+    except curses.error:
+        pass
+    return disp_width(clipped)
 
 
 def git_branch() -> str:
@@ -227,6 +168,189 @@ def git_branch() -> str:
         return "unknown"
 
 
+
+def copy_to_clipboard(text: str) -> str:
+    """Copy text to system clipboard (wl-copy / xclip / xsel / OSC 52)."""
+    for cmd in (
+        ["wl-copy"],
+        ["xclip", "-selection", "clipboard"],
+        ["xsel", "--clipboard", "--input"],
+    ):
+        if shutil.which(cmd[0]):
+            try:
+                p = subprocess.run(cmd, input=text, text=True, stderr=subprocess.DEVNULL, timeout=2)
+                if p.returncode == 0:
+                    return cmd[0]
+            except Exception:
+                pass
+    # Fallback: OSC 52 (works in Kitty, Alacritty, Foot, WezTerm, Konsole, tmux)
+    try:
+        b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        sys.stdout.write(f"\x1b]52;c;{b64}\x07")
+        sys.stdout.flush()
+        return "osc52"
+    except Exception:
+        return ""
+
+
+class LogStreamer:
+    """Streams command stdout/stderr into a thread-safe buffer for inline display."""
+
+    def __init__(self, max_lines: int = 2000) -> None:
+        self._lock = threading.Lock()
+        self.lines: collections.deque[str] = collections.deque(maxlen=max_lines)
+        self.active = False      # whether the right pane shows the log viewer
+        self.running = False     # whether the subprocess is currently alive
+        self.stopped = False     # whether the user manually stopped it
+        self.title = ""
+        self.cmd_str = ""
+        self.rc: int | None = None
+        self.follow = True
+        self.scroll_back = 0     # lines scrolled up from the bottom
+        self.copy_notice = ""    # brief confirmation after yanking logs
+        self._proc: subprocess.Popen | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self, title: str, argv: list, extra_env: dict | None = None) -> None:
+        self.stop()
+        env = os.environ.copy()
+        if extra_env:
+            env.update({k: str(v) for k, v in extra_env.items()})
+        with self._lock:
+            self.lines.clear()
+            self.active = True
+            self.running = True
+            self.stopped = False
+            self.title = title
+            self.cmd_str = fmt_cmd(argv, extra_env)
+            self.rc = None
+            self.follow = True
+            self.scroll_back = 0
+            self.copy_notice = ""
+
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(ROOT),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+                errors="replace",
+            )
+            self._proc = proc
+        except Exception as exc:
+            with self._lock:
+                self.lines.append(f"Error starting command: {exc}")
+                self.running = False
+                self.rc = 1
+            return
+
+        def _reader(p: subprocess.Popen) -> None:
+            try:
+                assert p.stdout is not None
+                for raw in p.stdout:
+                    clean = ANSI_RE.sub("", raw.rstrip("\n")).expandtabs(4)
+                    with self._lock:
+                        self.lines.append(clean)
+            except Exception as exc:
+                with self._lock:
+                    self.lines.append(f"[stream error: {exc}]")
+            finally:
+                rc = p.wait()
+                with self._lock:
+                    self.rc = rc
+                    self.running = False
+
+        t = threading.Thread(target=_reader, args=(proc,), daemon=True)
+        self._thread = t
+        t.start()
+
+    def stop(self) -> None:
+        p = self._proc
+        self._proc = None
+        if p is not None and p.poll() is None:
+            with self._lock:
+                self.stopped = True
+            try:
+                p.terminate()
+                p.wait(timeout=1.5)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+        with self._lock:
+            self.running = False
+
+    def close(self) -> None:
+        self.stop()
+        with self._lock:
+            self.active = False
+
+    def snapshot(self) -> tuple[list[str], bool, bool, int | None, str, str, bool, int]:
+        with self._lock:
+            return (
+                list(self.lines),
+                self.running,
+                self.stopped,
+                self.rc,
+                self.title,
+                self.cmd_str,
+                self.follow,
+                self.scroll_back,
+            )
+
+    def scroll(self, delta: int) -> None:
+        with self._lock:
+            if delta > 0:
+                self.follow = False
+                self.scroll_back = min(max(0, len(self.lines) - 1), self.scroll_back + delta)
+            else:
+                self.scroll_back = max(0, self.scroll_back + delta)
+                if self.scroll_back == 0:
+                    self.follow = True
+
+    def scroll_to_top(self) -> None:
+        with self._lock:
+            self.follow = False
+            self.scroll_back = max(0, len(self.lines) - 1)
+
+    def scroll_to_bottom(self) -> None:
+        with self._lock:
+            self.follow = True
+            self.scroll_back = 0
+
+    def toggle_follow(self) -> None:
+        with self._lock:
+            self.follow = not self.follow
+            if self.follow:
+                self.scroll_back = 0
+
+    def copy_all(self) -> None:
+        with self._lock:
+            text = "\n".join(self.lines)
+            n = len(self.lines)
+        if not text:
+            with self._lock:
+                self.copy_notice = "nothing to copy"
+            return
+        via = copy_to_clipboard(text)
+        with self._lock:
+            self.copy_notice = f"✓ copied all {n} lines ({via})" if via else "clipboard unavailable"
+
+    def copy_selection(self, text: str) -> None:
+        if not text:
+            return
+        via = copy_to_clipboard(text)
+        n = text.count("\n") + 1
+        label = f"{len(text)} chars" if n == 1 else f"{n} lines"
+        with self._lock:
+            self.copy_notice = f"✓ copied {label} ({via})" if via else "clipboard unavailable"
+
+
 class State:
     def __init__(self) -> None:
         self.profile_idx = 0
@@ -237,6 +361,8 @@ class State:
         self.no_ota = False
         self.no_delete = False
         self.branch = git_branch()
+        self.query = ""
+        self.filtering = False
 
     @property
     def profile(self) -> dict:
@@ -277,19 +403,17 @@ def run_cmd(
     pause: bool = True,
 ) -> None:
     cmd_str = fmt_cmd(argv, extra_env)
-    line_bar = "─" * min(72, max(36, len(cmd_str) + 4))
-    print(f"\n\033[38;5;45m╭{line_bar}╮\033[0m")
-    print(f"\033[38;5;48;1m❯\033[0m \033[38;5;51;1m{cmd_str}\033[0m")
-    print(f"\033[38;5;45m╰{line_bar}╯\033[0m\n")
+    print(f"\n\033[38;5;209m❯\033[0m \033[38;5;255;1m{cmd_str}\033[0m")
+    print(f"\033[38;5;244m{'─' * min(72, max(28, len(cmd_str) + 2))}\033[0m\n")
     if confirm:
         try:
-            ans = input(f"\033[38;5;197;1m▲ {confirm} [y/N]: \033[0m").strip().lower()
+            ans = input(f"\033[38;5;203m{confirm}\033[0m \033[38;5;250m[y/N]\033[0m ").strip().lower()
         except (KeyboardInterrupt, EOFError):
             ans = ""
         if ans not in ("y", "yes"):
-            print("\033[38;5;244m✕ Cancelled.\033[0m")
+            print("\033[38;5;250mCancelled.\033[0m")
             try:
-                input("\n\033[38;5;244mPress Enter to return to TUI…\033[0m")
+                input("\n\033[38;5;250mPress Enter to return…\033[0m")
             except (KeyboardInterrupt, EOFError):
                 pass
             return
@@ -299,27 +423,27 @@ def run_cmd(
     try:
         rc = subprocess.call(argv, cwd=str(ROOT), env=env)
         if rc == 0:
-            print(f"\n\033[38;5;48;1m✓ Completed (exit 0)\033[0m")
+            print("\n\033[38;5;114m✓ Done\033[0m")
         else:
-            print(f"\n\033[38;5;197;1m✕ Exited with code {rc}\033[0m")
+            print(f"\n\033[38;5;203m✕ Exited with code {rc}\033[0m")
     except KeyboardInterrupt:
-        print("\n\033[38;5;220;1m■ Interrupted\033[0m")
+        print("\n\033[38;5;250mInterrupted.\033[0m")
     except FileNotFoundError as exc:
-        print(f"\033[38;5;197;1m✕ Error: {exc}\033[0m")
+        print(f"\033[38;5;203mError: {exc}\033[0m")
     if pause:
         try:
-            input("\n\033[38;5;244mPress Enter to return to TUI…\033[0m")
+            input("\n\033[38;5;250mPress Enter to return…\033[0m")
         except (KeyboardInterrupt, EOFError):
             pass
 
 
 def prompt_ota(st: State) -> None:
-    tag = input(f"\n\033[38;5;51;1mRelease tag\033[0m [{st.tag}]: ").strip() or st.tag
+    tag = input(f"\n\033[38;5;209m❯\033[0m Release tag \033[38;5;250m[{st.tag}]\033[0m: ").strip() or st.tag
     repo = (
-        input("\033[38;5;51;1mGitHub repo\033[0m [ishwar-chandra/amogus_doha_custom_rom]: ").strip()
+        input("\033[38;5;209m❯\033[0m GitHub repo \033[38;5;250m[ishwar-chandra/amogus_doha_custom_rom]\033[0m: ").strip()
         or "ishwar-chandra/amogus_doha_custom_rom"
     )
-    dry = input("\033[38;5;220;1mDry run first? [Y/n]:\033[0m ").strip().lower()
+    dry = input("\033[38;5;209m❯\033[0m Dry run first? \033[38;5;250m[Y/n]\033[0m: ").strip().lower()
     argv = ["tools/gcp-build.sh", "ota", tag, repo]
     if dry in ("", "y", "yes"):
         argv.append("--dry-run")
@@ -327,8 +451,8 @@ def prompt_ota(st: State) -> None:
 
 
 def prompt_promote(st: State) -> None:
-    tag = input(f"\n\033[38;5;51;1mTag to promote (ota/test -> ota/standard)\033[0m [{st.tag}]: ").strip() or st.tag
-    dry = input("\033[38;5;220;1mDry run first? [Y/n]:\033[0m ").strip().lower()
+    tag = input(f"\n\033[38;5;209m❯\033[0m Tag to promote (ota/test → ota/standard) \033[38;5;250m[{st.tag}]\033[0m: ").strip() or st.tag
+    dry = input("\033[38;5;209m❯\033[0m Dry run first? \033[38;5;250m[Y/n]\033[0m: ").strip().lower()
     argv = ["tools/gcp-build.sh", "promote", tag]
     if dry in ("", "y", "yes"):
         argv.append("--dry-run")
@@ -336,12 +460,12 @@ def prompt_promote(st: State) -> None:
 
 
 def prompt_bugreport() -> None:
-    path = input("\n\033[38;5;51;1mPath to bugreport (.zip or .txt):\033[0m ").strip()
+    path = input("\n\033[38;5;209m❯\033[0m Bugreport path (.zip or .txt): ").strip()
     if not path:
-        print("\033[38;5;244m✕ Cancelled.\033[0m")
-        input("\n\033[38;5;244mPress Enter to return to TUI…\033[0m")
+        print("\033[38;5;250mCancelled.\033[0m")
+        input("\n\033[38;5;250mPress Enter to return…\033[0m")
         return
-    area = input("\033[38;5;51;1mArea filter\033[0m (blank=all, or diagnostics/selinux/thermal/panics): ").strip()
+    area = input("\033[38;5;209m❯\033[0m Area filter \033[38;5;250m(blank=all, or diagnostics/selinux/thermal/panics)\033[0m: ").strip()
     argv = ["tools/bugreport-scan.py"]
     if area:
         argv.extend(["--area", area])
@@ -350,16 +474,16 @@ def prompt_bugreport() -> None:
 
 
 def quick_commit(st: State) -> None:
-    print("\n\033[38;5;215;1m⎇  git status -s\033[0m")
+    print("\n\033[38;5;250mgit status -s\033[0m")
     subprocess.call(["git", "-C", str(ROOT), "status", "-s"])
     try:
-        msg = input("\n\033[38;5;51;1mCommit message\033[0m (blank to cancel): ").strip()
+        msg = input("\n\033[38;5;209m❯\033[0m Commit message \033[38;5;250m(blank to cancel)\033[0m: ").strip()
     except (KeyboardInterrupt, EOFError):
         msg = ""
     if not msg:
-        print("\033[38;5;244m✕ Cancelled.\033[0m")
+        print("\033[38;5;250mCancelled.\033[0m")
         try:
-            input("\n\033[38;5;244mPress Enter to return to TUI…\033[0m")
+            input("\n\033[38;5;250mPress Enter to return…\033[0m")
         except (KeyboardInterrupt, EOFError):
             pass
         return
@@ -367,102 +491,102 @@ def quick_commit(st: State) -> None:
     st.branch = git_branch()
 
 
-def build_menu(st: State) -> list:
+def build_menu(st: State, streamer: LogStreamer) -> list:
     b_env = st.build_env()
     f_env = st.finish_env()
-    return [
-        {"type": "HEADER", "cat": "VM", "icon": "◈", "label": "VM & ENVIRONMENT"},
+    full = [
+        {"type": "HEADER", "cat": "VM", "label": "VM & Environment"},
         {
             "type": "ACTION",
             "cat": "VM",
-            "icon": "+",
             "label": "Create GCP VM",
             "desc": "Provisions a new GCP compute instance (default n2-custom-12-49152) with two 375 GB local NVMe SSDs.",
-            "tip": "Run this once at the start of a build session, then run Setup GCP VM.",
+            "tip": "Run once at the start of a build session, then run Setup GCP VM. Streams inline.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "create"]),
             "danger": False,
-            "fn": lambda: run_cmd(["tools/gcp-build.sh", "create"]),
+            "inline": True,
+            "fn": lambda: streamer.start("Create GCP VM", ["tools/gcp-build.sh", "create"]),
         },
         {
             "type": "ACTION",
             "cat": "VM",
-            "icon": "⚙",
             "label": "Setup GCP VM",
-            "desc": "Installs Android build packages, formats/mounts NVMe SSDs + swap, clones your repo branch, and records VM user metadata.",
-            "tip": "Run right after Create GCP VM. Safe to re-run if interrupted.",
+            "desc": "Installs Android build packages, formats/mounts NVMe SSDs + swap, clones your repo branch, and saves VM metadata.",
+            "tip": "Run right after Create GCP VM. Safe to re-run if interrupted. Streams inline.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "setup"]),
             "danger": False,
-            "fn": lambda: run_cmd(["tools/gcp-build.sh", "setup"]),
+            "inline": True,
+            "fn": lambda: streamer.start("Setup GCP VM", ["tools/gcp-build.sh", "setup"]),
         },
         {
             "type": "ACTION",
             "cat": "VM",
-            "icon": "✓",
-            "label": "GitHub Token Preflight (gh-check)",
-            "desc": "Checks ~/.config/crdroid-gh-token permissions against GitHub so release/OTA publishing won't fail after a long build.",
-            "tip": "Run before a release build to verify your PAT is valid.",
+            "label": "GH Token Check",
+            "desc": "Checks ~/.config/crdroid-gh-token permissions against GitHub so release/OTA publishing won't fail after a build.",
+            "tip": "Streams output directly in the right pane.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "gh-check"]),
             "danger": False,
-            "fn": lambda: run_cmd(["tools/gcp-build.sh", "gh-check"]),
+            "inline": True,
+            "fn": lambda: streamer.start("GH Token Check", ["tools/gcp-build.sh", "gh-check"]),
         },
         {
             "type": "ACTION",
             "cat": "VM",
-            "icon": "❯",
             "label": "SSH into VM",
-            "desc": "Opens an interactive SSH terminal on the GCP build VM.",
-            "tip": "Useful for setting up ~/.gitcookies or inspecting /mnt/build/src directly.",
+            "desc": "Opens an interactive SSH session on the GCP build VM.",
+            "tip": "Useful for configuring ~/.gitcookies or inspecting /mnt/build/src.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "ssh"]),
             "danger": False,
+            "inline": False,
             "fn": lambda: run_cmd(["tools/gcp-build.sh", "ssh"], pause=False),
         },
         {
             "type": "ACTION",
             "cat": "VM",
-            "icon": "▣",
-            "label": "Attach to Build tmux (att)",
+            "label": "Attach Build tmux",
             "desc": "Attaches directly to the live 'doha' tmux session on the VM.",
             "tip": "Press Ctrl-B then D to detach safely without stopping the build.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "att"]),
             "danger": False,
+            "inline": False,
             "fn": lambda: run_cmd(["tools/gcp-build.sh", "att"], pause=False),
         },
         {
             "type": "ACTION",
             "cat": "VM",
-            "icon": "✕",
             "label": "Delete GCP VM",
             "desc": "Permanently deletes the GCP instance and its ephemeral local NVMe disks to stop cloud billing immediately.",
-            "tip": "Always run Fetch Zips and Drive Backup first! Asks confirmation before deleting.",
+            "tip": "Always run Fetch Zips and Drive Backup first. Confirms before deleting.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "delete"]),
             "danger": True,
+            "inline": False,
             "fn": lambda: run_cmd(
                 ["tools/gcp-build.sh", "delete"],
-                confirm="DELETE the GCP VM now? (Make sure fetch & backup finished!)",
+                confirm="Delete the GCP VM now? (Ensure fetch & backup finished!)",
             ),
         },
         {"type": "SPACER"},
-        {"type": "HEADER", "cat": "BUILD", "icon": "⚙", "label": "BUILD & MONITOR"},
+        {"type": "HEADER", "cat": "BUILD", "label": "Build & Monitor"},
         {
             "type": "ACTION",
             "cat": "BUILD",
-            "icon": "▶",
-            "label": "Start Build (active profile)",
-            "desc": "Pulls latest pushed commits on the VM, syncs sources, applies all 32 patches, and compiles crDroid in tmux 'doha'.",
-            "tip": "Press [p] to switch Test / Release Standard / Release Debloat, [n] for SYNC_JOBS, [s] for SKIP_SYNC.",
+            "label": "Start Build",
+            "desc": "Pulls latest pushed commits on the VM, syncs sources, applies all 32 patches, and launches crDroid build in tmux 'doha'.",
+            "tip": "Press p for profile, n for SYNC_JOBS, s for SKIP_SYNC. Streams launch output inline without switching screens.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", st.profile["flag"], "build"], b_env),
             "danger": False,
-            "fn": lambda: run_cmd(["tools/gcp-build.sh", st.profile["flag"], "build"], extra_env=b_env),
+            "inline": True,
+            "fn": lambda: streamer.start(f"Start Build ({st.profile['name']})", ["tools/gcp-build.sh", st.profile["flag"], "build"], extra_env=b_env),
         },
         {
             "type": "ACTION",
             "cat": "BUILD",
-            "icon": "❖",
-            "label": "Build Both Variants (Release)",
+            "label": "Build Both Variants",
             "desc": "Builds both standard (DEBLOAT=0) and debloat (DEBLOAT=1) user release zips and publishes them together.",
-            "tip": "Always builds signed 'user' variant. Best used for final public releases.",
+            "tip": "Always builds signed 'user' variant. Best for final public releases.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "build-both"], {"SYNC_JOBS": st.sync_jobs, "TAG": st.tag}),
             "danger": True,
+            "inline": False,
             "fn": lambda: run_cmd(
                 ["tools/gcp-build.sh", "build-both"],
                 extra_env={"SYNC_JOBS": st.sync_jobs, "TAG": st.tag},
@@ -472,34 +596,34 @@ def build_menu(st: State) -> list:
         {
             "type": "ACTION",
             "cat": "BUILD",
-            "icon": "≡",
             "label": "Watch Build Logs",
-            "desc": "Streams formatted, colorized live build output from ~/build.log on the VM.",
-            "tip": "Press Ctrl-C anytime to return to this TUI; the build keeps running on the VM.",
+            "desc": "Streams live build output from ~/build.log on the VM directly in the right pane without leaving the TUI.",
+            "tip": "Use x to stop streaming, f to toggle follow, [/] to scroll, c to close.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "logs"]),
             "danger": False,
-            "fn": lambda: run_cmd(["tools/gcp-build.sh", "logs"], pause=False),
+            "inline": True,
+            "fn": lambda: streamer.start("Build Logs (live)", ["tools/gcp-build.sh", "logs"]),
         },
         {
             "type": "ACTION",
             "cat": "BUILD",
-            "icon": "◉",
             "label": "Check Build State",
-            "desc": "Displays whether build.exit exists (0 = success), active tmux sessions, and the last 3 lines of ~/build.log.",
-            "tip": "Quick one-shot check without attaching to logs.",
+            "desc": "Shows whether build.exit exists (0 = success), active tmux sessions, and the last 3 lines of ~/build.log.",
+            "tip": "Streams output directly in the right pane.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "state"]),
             "danger": False,
-            "fn": lambda: run_cmd(["tools/gcp-build.sh", "state"]),
+            "inline": True,
+            "fn": lambda: streamer.start("Build State", ["tools/gcp-build.sh", "state"]),
         },
         {
             "type": "ACTION",
             "cat": "BUILD",
-            "icon": "■",
-            "label": "Stop Running Build / Sync",
+            "label": "Stop Build / Sync",
             "desc": "Kills tmux 'doha' plus any lingering repo/git-remote-https sync processes cleanly on the VM.",
             "tip": "Use before restarting a sync or changing build flags.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "stop"]),
             "danger": True,
+            "inline": False,
             "fn": lambda: run_cmd(
                 ["tools/gcp-build.sh", "stop"],
                 confirm="Stop tmux 'doha' and any running repo/git sync on the VM?",
@@ -508,51 +632,51 @@ def build_menu(st: State) -> list:
         {
             "type": "ACTION",
             "cat": "BUILD",
-            "icon": "✓",
-            "label": "Verify Built Artifacts",
+            "label": "Verify Artifacts",
             "desc": "Checks /mnt/build/zips on the VM for a releasable zip plus matching boot.img, dtbo.img, and vbmeta.img.",
-            "tip": "Automatically runs inside Finish, or run standalone to double-check.",
+            "tip": "Streams output directly in the right pane.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "verify"]),
             "danger": False,
-            "fn": lambda: run_cmd(["tools/gcp-build.sh", "verify"]),
+            "inline": True,
+            "fn": lambda: streamer.start("Verify Artifacts", ["tools/gcp-build.sh", "verify"]),
         },
         {"type": "SPACER"},
-        {"type": "HEADER", "cat": "RELEASE", "icon": "❖", "label": "ARTIFACTS, RELEASE & OTA"},
+        {"type": "HEADER", "cat": "RELEASE", "label": "Release & OTA"},
         {
             "type": "ACTION",
             "cat": "RELEASE",
-            "icon": "⇩",
-            "label": "Fetch Zips Locally (./gcp-out)",
-            "desc": "Copies all zips and images from the VM into ./gcp-out/ and verifies exact byte sizes (auto-retrying truncated scp transfers).",
-            "tip": "Run before Delete VM if you want to flash directly from this PC.",
+            "label": "Fetch Zips Locally",
+            "desc": "Copies all zips and images from the VM into ./gcp-out/ and verifies exact byte sizes (auto-retrying truncated transfers).",
+            "tip": "Run before Delete VM if you want to flash directly from this PC. Streams inline.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "fetch"]),
             "danger": False,
-            "fn": lambda: run_cmd(["tools/gcp-build.sh", "fetch"]),
+            "inline": True,
+            "fn": lambda: streamer.start("Fetch Zips Locally", ["tools/gcp-build.sh", "fetch"]),
         },
         {
             "type": "ACTION",
             "cat": "RELEASE",
-            "icon": "★",
-            "label": "Finish Pipeline (All-in-One)",
-            "desc": "Waits for the build, verifies artifacts, publishes GitHub release + in-repo OTA feed, backs up to Drive, and deletes the VM.",
-            "tip": "Toggle [r] NO_RELEASE, [o] NO_OTA, [d] NO_DELETE above to skip any stage.",
+            "label": "Finish Pipeline",
+            "desc": "Waits for the build, verifies artifacts, publishes GitHub release + OTA feed, backs up to Drive, and deletes the VM.",
+            "tip": "Toggle r (NO_RELEASE), o (NO_OTA), d (NO_DELETE) to skip any stage.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "finish"], f_env),
             "danger": True,
+            "inline": False,
             "fn": lambda: run_cmd(
                 ["tools/gcp-build.sh", "finish"],
                 extra_env=f_env,
-                confirm="Run Finish pipeline with the exact flags shown above?",
+                confirm="Run Finish pipeline with the exact flags shown?",
             ),
         },
         {
             "type": "ACTION",
             "cat": "RELEASE",
-            "icon": "↻",
-            "label": "Auto-Finish Both Variants (VM-side)",
-            "desc": "Runs unattended inside tmux 'publish' on the VM: finishes current variant, builds the second variant, publishes both (no VM delete).",
-            "tip": "Safe to disconnect your laptop after starting; check ~/doha-chain.log on the VM.",
+            "label": "Auto-Finish Both",
+            "desc": "Runs unattended inside tmux 'publish' on the VM: finishes current variant, builds the second, publishes both (no VM delete).",
+            "tip": "Safe to disconnect your laptop after starting; check ~/doha-chain.log.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "auto-finish"], b_env),
             "danger": True,
+            "inline": False,
             "fn": lambda: run_cmd(
                 ["tools/gcp-build.sh", "auto-finish"],
                 extra_env=b_env,
@@ -562,12 +686,12 @@ def build_menu(st: State) -> list:
         {
             "type": "ACTION",
             "cat": "RELEASE",
-            "icon": "⇧",
-            "label": "Publish GitHub Release Only",
+            "label": "Publish GH Release",
             "desc": "Uploads all built zips/images in /mnt/build/zips to GitHub Release under the active TAG (creates or appends).",
-            "tip": "Press [t] first to set TAG (default crdroid-YYYYMMDD).",
+            "tip": "Press t first to set TAG (default crdroid-YYYYMMDD).",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "release"], {"TAG": st.tag}),
             "danger": True,
+            "inline": False,
             "fn": lambda: run_cmd(
                 ["tools/gcp-build.sh", "release"],
                 extra_env={"TAG": st.tag},
@@ -577,299 +701,442 @@ def build_menu(st: State) -> list:
         {
             "type": "ACTION",
             "cat": "RELEASE",
-            "icon": "◈",
-            "label": "Update OTA Feed Only",
+            "label": "Update OTA Feed",
             "desc": "Writes ota/<channel>/doha.json and ota/<channel>/doha_changelog.txt in your repo (supports --dry-run preview).",
-            "tip": "Run after Publish GitHub Release so the download URL resolves.",
+            "tip": "Run after Publish GH Release so the download URL resolves.",
             "cmd": f"tools/gcp-build.sh ota {shlex.quote(st.tag)} <owner/repo> [--dry-run]",
             "danger": False,
+            "inline": False,
             "fn": lambda: prompt_ota(st),
         },
         {
             "type": "ACTION",
             "cat": "RELEASE",
-            "icon": "⇪",
-            "label": "Promote Test -> Standard OTA",
-            "desc": "Copies the tested ota/test/doha.json entry into ota/standard/doha.json so users get the exact verified build without rebuilding.",
+            "label": "Promote Test → Std",
+            "desc": "Copies the tested ota/test/doha.json entry into ota/standard/doha.json so users get the exact verified build.",
             "tip": "Offers a --dry-run preview first before pushing to GitHub.",
             "cmd": f"tools/gcp-build.sh promote {shlex.quote(st.tag)} [--dry-run]",
             "danger": False,
+            "inline": False,
             "fn": lambda: prompt_promote(st),
         },
         {"type": "SPACER"},
-        {"type": "HEADER", "cat": "BACKUP", "icon": "↻", "label": "GOOGLE DRIVE BACKUP (RESTIC)"},
+        {"type": "HEADER", "cat": "BACKUP", "label": "Drive Backup"},
         {
             "type": "ACTION",
             "cat": "BACKUP",
-            "icon": "◈",
-            "label": "Authorize Google Drive (auth)",
-            "desc": "Configures rclone gdrive: remote in ~/.config/rclone/rclone.conf using your personal Google OAuth client ID, secret, and token.",
+            "label": "Auth Google Drive",
+            "desc": "Configures rclone gdrive: remote in ~/.config/rclone/rclone.conf with your Google OAuth credentials.",
             "tip": "Only needed once per workstation (or if your OAuth token expired).",
             "cmd": fmt_cmd(["tools/drive-backup.sh", "auth"]),
             "danger": False,
+            "inline": False,
             "fn": lambda: run_cmd(["tools/drive-backup.sh", "auth"]),
         },
         {
             "type": "ACTION",
             "cat": "BACKUP",
-            "icon": "⇧",
-            "label": "Backup to Drive (.repo + ccache)",
-            "desc": "Creates a deduplicated restic snapshot of .repo + ccache in tmux 'backup' and uploads a copy of ~/.restic-pass to Drive.",
-            "tip": "First backup uploads ~45 GB; subsequent backups only upload changed chunks (minutes).",
+            "label": "Backup to Drive",
+            "desc": "Creates a deduplicated restic snapshot of .repo + ccache in tmux 'backup' and uploads ~/.restic-pass to Drive.",
+            "tip": "First backup uploads ~45 GB; subsequent backups upload only changed chunks. Streams inline.",
             "cmd": fmt_cmd(["tools/drive-backup.sh", "backup"]),
             "danger": False,
-            "fn": lambda: run_cmd(["tools/drive-backup.sh", "backup"]),
+            "inline": True,
+            "fn": lambda: streamer.start("Backup to Drive", ["tools/drive-backup.sh", "backup"]),
         },
         {
             "type": "ACTION",
             "cat": "BACKUP",
-            "icon": "⇩",
-            "label": "Restore Latest Snapshot from Drive",
-            "desc": "Auto-recovers ~/.restic-pass from Drive if missing locally and restores .repo + ccache onto a fresh VM in tmux 'restore'.",
-            "tip": "Run right after Create + Setup on a new VM to skip the 9-hour cold sync/compile.",
+            "label": "Restore from Drive",
+            "desc": "Auto-recovers ~/.restic-pass from Drive if missing and restores .repo + ccache onto a fresh VM in tmux 'restore'.",
+            "tip": "Run right after Create + Setup on a new VM to skip the 9-hour cold sync. Streams inline.",
             "cmd": fmt_cmd(["tools/drive-backup.sh", "restore"]),
             "danger": False,
-            "fn": lambda: run_cmd(["tools/drive-backup.sh", "restore"]),
+            "inline": True,
+            "fn": lambda: streamer.start("Restore from Drive", ["tools/drive-backup.sh", "restore"]),
         },
         {
             "type": "ACTION",
             "cat": "BACKUP",
-            "icon": "◉",
-            "label": "Backup / Restore Status",
-            "desc": "Shows active backup/restore tmux sessions, latest log lines, restic snapshot list, and VM NVMe disk usage.",
-            "tip": "Wait for 'backup' to leave tmux and a snapshot ID to appear before rebuilding or deleting VM.",
+            "label": "Backup Status",
+            "desc": "Shows active backup/restore tmux sessions, latest log lines, restic snapshots, and VM NVMe disk usage.",
+            "tip": "Streams output directly in the right pane.",
             "cmd": fmt_cmd(["tools/drive-backup.sh", "status"]),
             "danger": False,
-            "fn": lambda: run_cmd(["tools/drive-backup.sh", "status"]),
+            "inline": True,
+            "fn": lambda: streamer.start("Drive Backup Status", ["tools/drive-backup.sh", "status"]),
         },
         {
             "type": "ACTION",
             "cat": "BACKUP",
-            "icon": "✕",
-            "label": "Reset Drive Repo & New Passphrase",
-            "desc": "Purges the existing restic repo on Google Drive, generates a fresh ~/.restic-pass (mode 600), and uploads restic-pass.txt to Drive.",
+            "label": "Reset Drive Repo",
+            "desc": "Purges the existing restic repo on Google Drive, generates a fresh ~/.restic-pass (mode 600), and uploads restic-pass.txt.",
             "tip": "Use only if you lost an old passphrase and want a clean slate.",
             "cmd": fmt_cmd(["tools/drive-backup.sh", "reset"]),
             "danger": True,
+            "inline": False,
             "fn": lambda: run_cmd(
                 ["tools/drive-backup.sh", "reset"],
-                confirm="PURGE the entire Drive restic repo and generate a new passphrase?",
+                confirm="Purge the entire Drive restic repo and generate a new passphrase?",
             ),
         },
         {"type": "SPACER"},
-        {"type": "HEADER", "cat": "DEVICE", "icon": "◎", "label": "DEVICE DIAGNOSTICS & GIT"},
+        {"type": "HEADER", "cat": "DEVICE", "label": "Diagnostics & Git"},
         {
             "type": "ACTION",
             "cat": "DEVICE",
-            "icon": "◎",
-            "label": "ADB Perf & Hardening Audit",
+            "label": "ADB Perf Audit",
             "desc": "Checks live thermal ceiling (45°C), schedutil rate limits, lmkd PSI, app freezer, zram, and hardened sysctls over ADB.",
-            "tip": "Connect your Moto G8 Plus via USB with ADB enabled after flashing a new build.",
+            "tip": "Streams output directly in the right pane.",
             "cmd": fmt_cmd(["tools/perf-audit.sh"]),
             "danger": False,
-            "fn": lambda: run_cmd(["tools/perf-audit.sh"]),
+            "inline": True,
+            "fn": lambda: streamer.start("ADB Perf & Hardening Audit", ["tools/perf-audit.sh"]),
         },
         {
             "type": "ACTION",
             "cat": "DEVICE",
-            "icon": "◈",
-            "label": "Scan Bugreport (.zip / .txt)",
-            "desc": "Runs tools/bugreport-scan.py against a captured Android bugreport to surface panics, SELinux denials, thermal throttling, and errors.",
-            "tip": "Prompts for the file path and optional area filter (e.g. diagnostics, selinux, thermal).",
+            "label": "Scan Bugreport",
+            "desc": "Runs tools/bugreport-scan.py against a captured Android bugreport to surface panics, SELinux denials, and errors.",
+            "tip": "Prompts for the file path and optional area filter.",
             "cmd": "tools/bugreport-scan.py [--area <area>] <bugreport.zip>",
             "danger": False,
+            "inline": False,
             "fn": prompt_bugreport,
         },
         {
             "type": "ACTION",
             "cat": "GIT",
-            "icon": "⎇",
-            "label": "Git Status + Quick Commit & Push",
-            "desc": "Displays git status -s, prompts for a commit message, stages all changes (git add -A), commits, and pushes to origin.",
-            "tip": "Push before running Start Build so the GCP VM fetches your latest patches.",
+            "label": "Git Commit & Push",
+            "desc": "Displays git status -s, prompts for a commit message, stages all changes (git add -A), commits, and pushes.",
+            "tip": "Push before Start Build so the GCP VM fetches your latest patches.",
             "cmd": "git add -A && git commit -m '<message>' && git push",
             "danger": False,
+            "inline": False,
             "fn": lambda: quick_commit(st),
         },
     ]
+    if not st.query:
+        return full
+
+    q = st.query.lower()
+    return [
+        item for item in full
+        if item["type"] == "ACTION" and q in f"{item['label']} {item['cat']} {item['desc']} {item['cmd']}".lower()
+    ]
 
 
-def safe_put(win, y: int, x: int, text: str, max_w: int, attr: int = 0) -> int:
-    """Safely draw display-width-truncated text and return the number of columns drawn."""
-    if max_w <= 0 or y < 0 or x < 0:
-        return 0
-    clipped = truncate_w(text, max_w)
+def draw_welcome_box(win, y: int, x: int, w: int, st: State, total_actions: int) -> int:
+    """Claude Code's minimalist single rounded coral header box."""
+    h = 5
+    border = curses.color_pair(C_CORAL)
     try:
-        win.addstr(y, x, clipped, attr)
+        win.addstr(y, x, "╭" + "─" * (w - 2) + "╮", border)
+        for row in range(y + 1, y + h - 1):
+            win.addstr(row, x, "│", border)
+            win.addstr(row, x + w - 1, "│", border)
+        win.addstr(y + h - 1, x, "╰" + "─" * (w - 2) + "╯", border)
     except curses.error:
         pass
-    return disp_width(clipped)
+
+    safe_put(win, y, x + 2, " ✻ amogus_doha ROM Kit ", w - 4, curses.color_pair(C_CORAL) | curses.A_BOLD)
+
+    ix = x + 3
+    iw = w - 6
+
+    left1 = "crDroid 13.2 · Android 17 · Moto G8 Plus (doha)"
+    right1 = f"⎇ {st.branch}  ·  {total_actions} actions"
+    safe_put(win, y + 1, ix, left1, iw, curses.color_pair(C_TEXT) | curses.A_BOLD)
+    rx1 = x + w - 3 - disp_width(right1)
+    if rx1 > ix + disp_width(left1) + 2:
+        safe_put(win, y + 1, rx1, right1, disp_width(right1), curses.color_pair(C_PURPLE))
+
+    cx = ix
+    limit = x + w - 3
+    cx += safe_put(win, y + 2, cx, "Profile ", limit - cx, curses.color_pair(C_MUTED))
+    cx += safe_put(win, y + 2, cx, st.profile["name"], limit - cx, curses.color_pair(C_GREEN) | curses.A_BOLD)
+    cx += safe_put(win, y + 2, cx, f" ({st.profile['detail']})   ", limit - cx, curses.color_pair(C_MUTED))
+    cx += safe_put(win, y + 2, cx, "Jobs ", limit - cx, curses.color_pair(C_MUTED))
+    cx += safe_put(win, y + 2, cx, f"{st.sync_jobs}   ", limit - cx, curses.color_pair(C_BLUE) | curses.A_BOLD)
+    cx += safe_put(win, y + 2, cx, "SkipSync ", limit - cx, curses.color_pair(C_MUTED))
+    cx += safe_put(
+        win, y + 2, cx,
+        "on   " if st.skip_sync else "off   ",
+        limit - cx,
+        (curses.color_pair(C_AMBER) | curses.A_BOLD) if st.skip_sync else curses.color_pair(C_MUTED),
+    )
+    cx += safe_put(win, y + 2, cx, "Tag ", limit - cx, curses.color_pair(C_MUTED))
+    safe_put(win, y + 2, cx, st.tag, limit - cx, curses.color_pair(C_PURPLE) | curses.A_BOLD)
+
+    skips = []
+    if st.no_release:
+        skips.append("NO_RELEASE=1")
+    if st.no_ota:
+        skips.append("NO_OTA=1")
+    if st.no_delete:
+        skips.append("NO_DELETE=1")
+    if skips:
+        safe_put(win, y + 3, ix, "Finish overrides: ", iw, curses.color_pair(C_MUTED))
+        safe_put(win, y + 3, ix + 18, "  ".join(skips), iw - 18, curses.color_pair(C_AMBER))
+    else:
+        safe_put(
+            win, y + 3, ix,
+            "30/70 layout · / filter · tab section · inline logs stream directly on the right",
+            iw,
+            curses.color_pair(C_MUTED),
+        )
+    return h
 
 
-def draw_card(
+def draw_cmd_block(win, y: int, x: int, w: int, max_y: int, cmd_str: str) -> int:
+    if y >= max_y or w < 10:
+        return y
+
+    tokens = cmd_str.split(" ")
+    segs = [("$", C_GREEN, True)]
+    seen_cmd = False
+    for tok in tokens:
+        if not seen_cmd and "=" in tok and not tok.startswith("-"):
+            segs.append((tok, C_AMBER, False))
+        elif not seen_cmd:
+            segs.append((tok, C_BLUE, True))
+            seen_cmd = True
+        elif tok.startswith("-"):
+            segs.append((tok, C_CORAL, False))
+        elif tok in ("&&", "||", "|"):
+            segs.append((tok, C_MUTED, False))
+            seen_cmd = False
+        else:
+            segs.append((tok, C_TEXT, False))
+
+    inner_w = max(8, w - 3)
+    lines: list[list[tuple[str, int, bool]]] = [[]]
+    cur_w = 0
+    for text, pair_id, bold in segs:
+        tw = disp_width(text)
+        sep = 1 if lines[-1] else 0
+        if cur_w + sep + tw <= inner_w:
+            if sep:
+                lines[-1].append((" ", C_TEXT, False))
+                cur_w += 1
+            lines[-1].append((text, pair_id, bold))
+            cur_w += tw
+        else:
+            if lines[-1]:
+                lines.append([])
+                cur_w = 0
+            if tw <= inner_w:
+                lines[-1].append((text, pair_id, bold))
+                cur_w = tw
+            else:
+                rem = text
+                while rem:
+                    chunk = rem[: max(1, inner_w)]
+                    lines[-1].append((chunk, pair_id, bold))
+                    rem = rem[len(chunk) :]
+                    if rem:
+                        lines.append([])
+                cur_w = disp_width(lines[-1][-1][0]) if lines[-1] else 0
+
+    for line_segs in lines:
+        if y >= max_y:
+            break
+        safe_put(win, y, x, "│", 1, curses.color_pair(C_LINE))
+        cx = x + 2
+        limit = x + w
+        for text, pair_id, bold in line_segs:
+            attr = curses.color_pair(pair_id) | (curses.A_BOLD if bold else 0)
+            cx += safe_put(win, y, cx, text, limit - cx, attr)
+        y += 1
+    return y
+
+
+def extract_selection(visible_lines: list[str], p1: tuple[int, int], p2: tuple[int, int]) -> str:
+    """Extract selected text strictly from the right-pane visible log lines."""
+    if not visible_lines:
+        return ""
+    (r1, c1), (r2, c2) = sorted((p1, p2))
+    r1 = max(0, min(r1, len(visible_lines) - 1))
+    r2 = max(0, min(r2, len(visible_lines) - 1))
+    if r1 == r2:
+        ln = visible_lines[r1]
+        a, b = max(0, min(c1, len(ln))), max(0, min(c2 + 1, len(ln)))
+        return ln[a:b] if b > a else ln
+    out = [visible_lines[r1][max(0, c1):]]
+    for r in range(r1 + 1, r2):
+        out.append(visible_lines[r])
+    out.append(visible_lines[r2][: max(0, c2 + 1)])
+    return "\n".join(out)
+
+
+def draw_log_pane(
     win,
     y: int,
     x: int,
     h: int,
     w: int,
-    title: str,
-    right_badge: str,
-    border_attr: int,
-    title_attr: int,
-    badge_attr: int,
-) -> None:
-    """Draw a sleek rounded card with embedded left title and optional right badge."""
-    if h < 3 or w < 6:
-        return
-    try:
-        win.addstr(y, x, "╭" + "─" * (w - 2) + "╮", border_attr)
-        for row in range(y + 1, y + h - 1):
-            win.addstr(row, x, "│", border_attr)
-            win.addstr(row, x + w - 1, "│", border_attr)
-        win.addstr(y + h - 1, x, "╰" + "─" * (w - 2) + "╯", border_attr)
-    except curses.error:
-        pass
+    streamer: LogStreamer,
+    zoomed: bool = False,
+    sel_range: tuple[tuple[int, int], tuple[int, int]] | None = None,
+) -> dict:
+    """Render live inline log output with clickable Copy/Zoom/Close buttons and right-only selection."""
+    lines, running, stopped, rc, title, cmd_str, follow, scroll_back = streamer.snapshot()
+    buttons: dict[str, tuple[int, int, int]] = {}  # name -> (row, x0, x1)
 
-    if title:
-        t_str = f" {title} "
-        safe_put(win, y, x + 2, t_str, w - 4, title_attr)
+    # Row 0: Title + Status + Clickable Buttons ([ Copy All ] [ Zoom ] [ ✕ ])
+    if running:
+        badge, b_col = "● live", C_GREEN
+    elif stopped:
+        badge, b_col = "■ stopped", C_AMBER
+    elif rc == 0:
+        badge, b_col = "✓ exit 0", C_GREEN
+    else:
+        badge, b_col = f"✕ exit {rc}", C_RED
 
-    if right_badge:
-        b_str = f" {right_badge} "
-        bw = disp_width(b_str)
-        bx = x + w - 2 - bw
-        min_bx = x + 4 + (disp_width(title) if title else 0)
-        if bx >= min_bx:
-            safe_put(win, y, bx, b_str, bw, badge_attr)
+    btn_specs = [
+        ("copy", " Copy All "),
+        ("zoom", " Unzoom " if zoomed else " Zoom "),
+        ("close", " ✕ "),
+    ]
+    btn_total = sum(disp_width(lbl) + 1 for _, lbl in btn_specs)
+    right_reserve = btn_total + disp_width(badge) + 3
 
+    safe_put(win, y, x, title, max(8, w - right_reserve), curses.color_pair(C_TEXT) | curses.A_BOLD)
 
-def draw_chip(win, y: int, x: int, limit_x: int, key: str, label: str, value: str, val_attr: int) -> int:
-    """Draw a keycap + label + value chip and return next x coordinate."""
-    avail = limit_x - x
-    if avail < 6:
-        return x
-    cx = x
-    if key:
-        cx += safe_put(win, y, cx, f" {key} ", limit_x - cx, curses.color_pair(C_KEYCAP) | curses.A_BOLD)
-        cx += safe_put(win, y, cx, " ", limit_x - cx, 0)
-    if label:
-        cx += safe_put(win, y, cx, f"{label} ", limit_x - cx, curses.color_pair(C_MUTED))
-    if value:
-        cx += safe_put(win, y, cx, value, limit_x - cx, val_attr)
-    return cx
+    bx = x + w - btn_total + 1
+    badge_x = bx - disp_width(badge) - 2
+    if badge_x > x + 6:
+        safe_put(win, y, badge_x, badge, disp_width(badge), curses.color_pair(b_col) | curses.A_BOLD)
+    for b_name, b_lbl in btn_specs:
+        bw = disp_width(b_lbl)
+        if bx + bw <= x + w:
+            b_attr = curses.color_pair(C_BTN) | curses.A_BOLD
+            safe_put(win, y, bx, b_lbl, bw, b_attr)
+            buttons[b_name] = (y, bx, bx + bw - 1)
+            bx += bw + 1
 
+    # Row 1: Command subtitle + copy confirmation / follow state
+    sub = f"$ {cmd_str}"
+    notice = streamer.copy_notice
+    if notice:
+        sub_r = f"  {notice}"
+        sub_col = C_GREEN if notice.startswith("✓") else C_AMBER
+    elif running and not follow:
+        sub_r = f"  [paused +{scroll_back}]"
+        sub_col = C_CORAL
+    elif running:
+        sub_r = "  [follow]"
+        sub_col = C_MUTED
+    else:
+        sub_r = f"  [{len(lines)} lines]"
+        sub_col = C_MUTED
+    safe_put(win, y + 1, x, sub, max(6, w - disp_width(sub_r) - 1), curses.color_pair(C_MUTED))
+    safe_put(win, y + 1, x + w - disp_width(sub_r), sub_r, disp_width(sub_r), curses.color_pair(sub_col))
 
-def draw_syntax_cmd(win, y: int, x: int, w: int, max_y: int, cmd_str: str) -> int:
-    """Render a shaded code card with syntax-highlighted shell command tokens."""
-    if y >= max_y or w < 10:
-        return y
+    # Row 2: Hairline rule
+    safe_put(win, y + 2, x, "─" * w, w, curses.color_pair(C_LINE))
 
-    # Tokenize while preserving readable wrapping
-    tokens = cmd_str.split(" ")
-    # Build (text, color_pair_id, is_bold) segments
-    styled_tokens = [("$", C_CODE_PROMPT, True)]
-    seen_cmd = False
-    for tok in tokens:
-        if not seen_cmd and "=" in tok and not tok.startswith("-"):
-            styled_tokens.append((tok, C_CODE_ENV, False))
-        elif not seen_cmd:
-            styled_tokens.append((tok, C_CODE_CMD, True))
-            seen_cmd = True
-        elif tok.startswith("-"):
-            styled_tokens.append((tok, C_CODE_FLAG, False))
-        elif tok in ("&&", "||", "|"):
-            styled_tokens.append((tok, C_CODE_PROMPT, True))
-            seen_cmd = False
+    log_y = y + 3
+    log_h = max(1, h - 3)
+    meta = {"buttons": buttons, "log_y": log_y, "log_x": x, "log_h": log_h, "text_w": max(12, w - 2), "visible": []}
+
+    if not lines:
+        msg = "Waiting for output…" if running else "(no output)"
+        safe_put(win, log_y, x, msg, w, curses.color_pair(C_MUTED))
+        return meta
+
+    text_w = meta["text_w"]
+    visual: list[str] = []
+    for raw in lines:
+        if not raw:
+            visual.append("")
+        elif disp_width(raw) <= text_w:
+            visual.append(raw)
         else:
-            styled_tokens.append((tok, C_CODE_BG, False))
+            visual.extend(textwrap.wrap(raw, width=text_w, replace_whitespace=False, drop_whitespace=False) or [""])
 
-    # Wrap tokens into visual lines of width (w - 4)
-    inner_w = max(8, w - 4)
-    lines: list[list[tuple[str, int, bool]]] = [[]]
-    cur_len = 0
-    for text, pair_id, is_bold in styled_tokens:
-        tw = disp_width(text)
-        sep = 1 if lines[-1] else 0
-        if cur_len + sep + tw <= inner_w:
-            if sep:
-                lines[-1].append((" ", C_CODE_BG, False))
-                cur_len += 1
-            lines[-1].append((text, pair_id, is_bold))
-            cur_len += tw
+    total_v = len(visual)
+    max_sb = max(0, total_v - log_h)
+    eff_sb = 0 if follow else min(scroll_back, max_sb)
+    end_idx = max(0, total_v - eff_sb)
+    start_idx = max(0, end_idx - log_h)
+    slice_lines = visual[start_idx:end_idx]
+    meta["visible"] = slice_lines
+
+    norm_sel = sorted(sel_range) if sel_range else None
+
+    for i, ln in enumerate(slice_lines):
+        low = ln.lower()
+        if "error" in low or "fail" in low or "fatal" in low or "missing" in low:
+            col = C_RED
+        elif "warn" in low:
+            col = C_AMBER
+        elif "completed successfully" in low or ("ok" in low and ("====" in ln or "✓" in ln)):
+            col = C_GREEN
+        elif ln.startswith("===") or ln.startswith("---") or ln.startswith("❯"):
+            col = C_CORAL
         else:
-            # Start new line (or split overly long token)
-            if lines[-1]:
-                lines.append([])
-                cur_len = 0
-            if tw <= inner_w:
-                lines[-1].append((text, pair_id, is_bold))
-                cur_len = tw
+            col = C_SUB
+
+        if norm_sel and norm_sel[0][0] <= i <= norm_sel[1][0]:
+            (r1, c1), (r2, c2) = norm_sel
+            s_col = max(0, c1) if i == r1 else 0
+            e_col = min(len(ln), c2 + 1) if i == r2 else len(ln)
+            if s_col > 0:
+                safe_put(win, log_y + i, x, ln[:s_col], s_col, curses.color_pair(col))
+            if e_col > s_col:
+                safe_put(win, log_y + i, x + s_col, ln[s_col:e_col], text_w - s_col, curses.color_pair(C_LOG_SEL))
+            if e_col < len(ln):
+                safe_put(win, log_y + i, x + e_col, ln[e_col:], text_w - e_col, curses.color_pair(col))
+        else:
+            safe_put(win, log_y + i, x, ln, text_w, curses.color_pair(col))
+
+    if total_v > log_h:
+        sb_x = x + w - 1
+        thumb_h = max(1, int(log_h * log_h / total_v))
+        frac = 1.0 - (eff_sb / max(1, max_sb))
+        thumb_y = int((log_h - thumb_h) * frac)
+        for i in range(log_h):
+            if thumb_y <= i < thumb_y + thumb_h:
+                safe_put(win, log_y + i, sb_x, "┃", 1, curses.color_pair(C_CORAL))
             else:
-                rem = text
-                while rem:
-                    chunk = truncate_w(rem, inner_w)
-                    if chunk.endswith("…") and disp_width(rem) > inner_w:
-                        chunk = rem[: max(1, inner_w)]
-                    lines[-1].append((chunk, pair_id, is_bold))
-                    rem = rem[len(chunk) :]
-                    if rem:
-                        lines.append([])
-                cur_len = disp_width(lines[-1][-1][0]) if lines[-1] else 0
+                safe_put(win, log_y + i, sb_x, "│", 1, curses.color_pair(C_LINE))
 
-    bg_attr = curses.color_pair(C_CODE_BG)
-    bar_attr = curses.color_pair(C_LAVENDER) | curses.A_BOLD
+    return meta
 
-    # Top breathing line of code card if room allows
-    if y + len(lines) + 1 < max_y:
-        safe_put(win, y, x, "┃", 1, bar_attr)
-        safe_put(win, y, x + 1, " " * (w - 1), w - 1, bg_attr)
-        y += 1
-
-    for line_segs in lines:
-        if y >= max_y:
-            break
-        safe_put(win, y, x, "┃", 1, bar_attr)
-        safe_put(win, y, x + 1, " " * (w - 1), w - 1, bg_attr)
-        cx = x + 3
-        limit_x = x + w - 1
-        for text, pair_id, is_bold in line_segs:
-            attr = curses.color_pair(pair_id) | (curses.A_BOLD if is_bold else 0)
-            cx += safe_put(win, y, cx, text, limit_x - cx, attr)
-        y += 1
-
-    if y < max_y:
-        safe_put(win, y, x, "┃", 1, bar_attr)
-        safe_put(win, y, x + 1, " " * (w - 1), w - 1, bg_attr)
-        y += 1
-
-    return y
+def set_drag_tracking(enabled: bool) -> None:
+    """Toggle xterm button-event tracking (?1002h) for smooth live drag selection."""
+    try:
+        sys.stdout.write("\x1b[?1002h" if enabled else "\x1b[?1002l")
+        sys.stdout.flush()
+    except Exception:
+        pass
 
 
 def edit_setting(stdscr, prompt: str, current: str) -> str:
+    set_drag_tracking(False)
     curses.endwin()
     try:
-        val = input(f"\n\033[38;5;51;1m◆ {prompt}\033[0m [{current}]: ").strip()
+        val = input(f"\n\033[38;5;209m❯\033[0m {prompt} \033[38;5;250m[{current}]\033[0m: ").strip()
         return val or current
     except (KeyboardInterrupt, EOFError):
         return current
     finally:
         stdscr.clear()
         stdscr.refresh()
+        set_drag_tracking(True)
 
 
 def jump_category(menu: list, selectable: list, sel_pos: int, direction: int) -> int:
-    """Jump selection to the first item of the next (+1) or previous (-1) category."""
     headers = [i for i, item in enumerate(menu) if item["type"] == "HEADER"]
-    if not headers:
+    if not headers or not selectable:
         return sel_pos
     cur_idx = selectable[sel_pos]
-    # Find current header index
     cur_h = 0
     for hi, h_idx in enumerate(headers):
         if h_idx < cur_idx:
             cur_h = hi
-    target_h = (cur_h + direction) % len(headers)
-    target_h_idx = headers[target_h]
+    target_h_idx = headers[(cur_h + direction) % len(headers)]
     for pos, m_idx in enumerate(selectable):
         if m_idx > target_h_idx:
             return pos
@@ -879,362 +1146,510 @@ def jump_category(menu: list, selectable: list, sel_pos: int, direction: int) ->
 def tui_main(stdscr) -> None:
     curses.curs_set(0)
     init_theme()
+    mouse_on = True
+    try:
+        curses.mouseinterval(0)
+        curses.mousemask(curses.ALL_MOUSE_EVENTS | getattr(curses, "REPORT_MOUSE_POSITION", 0))
+        set_drag_tracking(True)
+    except Exception:
+        mouse_on = False
 
     st = State()
+    streamer = LogStreamer()
     sel_pos = 0
+    focus = "left"       # "left" (menu) or "right" (logs / guide)
+    guide_scroll = 0     # scroll offset when viewing Action Guide
+    last_sel_idx = -1
+    zoomed = False       # full-width right log pane (hides left menu)
+    dragging = False
+    drag_start: tuple[int, int] | None = None
+    drag_end: tuple[int, int] | None = None
+    log_meta: dict = {"buttons": {}, "log_y": 0, "log_x": 0, "log_h": 0, "text_w": 0, "visible": []}
 
-    while True:
-        menu = build_menu(st)
-        selectable = [i for i, item in enumerate(menu) if item["type"] == "ACTION"]
-        sel_pos = max(0, min(sel_pos, len(selectable) - 1))
-        cur_idx = selectable[sel_pos]
-        cur_item = menu[cur_idx]
+    try:
+        while True:
+            # Poll quickly while streaming logs live; block when idle to save CPU
+            stdscr.timeout(120 if streamer.running else -1)
 
-        stdscr.erase()
-        h, w = stdscr.getmaxyx()
-
-        if h < 16 or w < 56:
-            msg = "▲ Terminal too small — resize to at least 56×16 (press q to quit)"
-            safe_put(stdscr, max(0, h // 2), max(0, (w - disp_width(msg)) // 2), msg, w - 1, curses.color_pair(C_RED) | curses.A_BOLD)
-            stdscr.refresh()
-            k = stdscr.getch()
-            if k in (ord("q"), ord("Q"), 27):
-                break
-            continue
-
-        # Outer horizontal margin for visual breathing room
-        mx = 2 if w >= 100 else (1 if w >= 76 else 0)
-        uw = w - (mx * 2)  # usable inner width
-
-        # ── 1. HERO HEADER ────────────────────────────────────────────────
-        show_hero = (h >= 28 and uw >= 82)
-        if show_hero:
-            # 2-line crisp half-block wordmark + right-aligned metadata stack
-            safe_put(stdscr, 1, mx + 1, HERO_ART[0], uw - 2, curses.color_pair(C_ACCENT) | curses.A_BOLD)
-            safe_put(stdscr, 2, mx + 1, HERO_ART[1], uw - 2, curses.color_pair(C_LAVENDER) | curses.A_BOLD)
-
-            r1_badge = f" ⎇ {st.branch} "
-            r1_title = "crDroid 13.2 · Android 17  "
-            r1_w = disp_width(r1_title) + disp_width(r1_badge)
-            r1_x = mx + uw - r1_w - 1
-            if r1_x > mx + disp_width(HERO_ART[0]) + 3:
-                safe_put(stdscr, 1, r1_x, r1_title, uw, curses.color_pair(C_TEXT) | curses.A_BOLD)
-                safe_put(stdscr, 1, r1_x + disp_width(r1_title), r1_badge, uw, curses.color_pair(C_PILL_ORANGE) | curses.A_BOLD)
-
-            r2_sub = f"Moto G8 Plus (doha)  ·  {len(selectable)} Actions  ·  32 Patches"
-            r2_x = mx + uw - disp_width(r2_sub) - 1
-            if r2_x > mx + disp_width(HERO_ART[1]) + 3:
-                safe_put(stdscr, 2, r2_x, r2_sub, uw, curses.color_pair(C_MUTED))
-
-            cfg_y = 4
-        else:
-            # Compact single-line modern header
-            title_l = "◆  A M O G U S   D O H A"
-            sub_l = "   crDroid 13.2 · ROM Kit"
-            safe_put(stdscr, 0, mx + 1, title_l, uw - 2, curses.color_pair(C_ACCENT) | curses.A_BOLD)
-            safe_put(stdscr, 0, mx + 1 + disp_width(title_l), sub_l, uw - disp_width(title_l) - 2, curses.color_pair(C_MUTED))
-
-            b_pill = f" ⎇ {st.branch} "
-            bx = mx + uw - disp_width(b_pill) - 1
-            if bx > mx + disp_width(title_l) + 4:
-                safe_put(stdscr, 0, bx, b_pill, uw, curses.color_pair(C_PILL_ORANGE) | curses.A_BOLD)
-            cfg_y = 1
-
-        # ── 2. CONFIGURATION RIBBON (PILL CHIPS) ──────────────────────────
-        cfg_h = 4
-        draw_card(
-            stdscr,
-            cfg_y,
-            mx,
-            cfg_h,
-            uw,
-            "◈  ACTIVE CONFIGURATION",
-            f"{st.profile['short']}",
-            curses.color_pair(C_TEAL),
-            curses.color_pair(C_ACCENT) | curses.A_BOLD,
-            curses.color_pair(C_GREEN) | curses.A_BOLD,
-        )
-
-        # Row 1 inside config card: Profile + Sync + Tag
-        rx = mx + 2
-        limit_x = mx + uw - 2
-        prof_pill = f" {st.profile['name']} "
-        rx = draw_chip(stdscr, cfg_y + 1, rx, limit_x, "p", "Profile", prof_pill, curses.color_pair(C_PILL_GREEN) | curses.A_BOLD)
-        rx += 3
-        rx = draw_chip(stdscr, cfg_y + 1, rx, limit_x, "n", "Jobs", f" {st.sync_jobs} ", curses.color_pair(C_PILL_SKY) | curses.A_BOLD)
-        rx += 3
-        skip_pill = " ON " if st.skip_sync else " OFF "
-        skip_attr = (curses.color_pair(C_PILL_AMBER) | curses.A_BOLD) if st.skip_sync else curses.color_pair(C_PILL_DIM)
-        rx = draw_chip(stdscr, cfg_y + 1, rx, limit_x, "s", "SkipSync", skip_pill, skip_attr)
-        rx += 3
-        draw_chip(stdscr, cfg_y + 1, rx, limit_x, "t", "Tag", st.tag, curses.color_pair(C_ORANGE) | curses.A_BOLD)
-
-        # Row 2 inside config card: Profile detail + Finish toggles
-        rx2 = mx + 2
-        safe_put(stdscr, cfg_y + 2, rx2, f"● {st.profile['detail']}", limit_x - rx2, curses.color_pair(C_MUTED))
-
-        fin_label = "Finish skips:"
-        r_pill = " NO_REL " if st.no_release else " rel "
-        o_pill = " NO_OTA " if st.no_ota else " ota "
-        d_pill = " NO_DEL " if st.no_delete else " del "
-        r_attr = (curses.color_pair(C_PILL_AMBER) | curses.A_BOLD) if st.no_release else curses.color_pair(C_PILL_DIM)
-        o_attr = (curses.color_pair(C_PILL_AMBER) | curses.A_BOLD) if st.no_ota else curses.color_pair(C_PILL_DIM)
-        d_attr = (curses.color_pair(C_PILL_RED) | curses.A_BOLD) if st.no_delete else curses.color_pair(C_PILL_DIM)
-
-        # Place finish flags cleanly on the right side of row 2 when room allows
-        fin_block_w = disp_width(fin_label) + 1 + 4 + disp_width(r_pill) + 2 + 4 + disp_width(o_pill) + 2 + 4 + disp_width(d_pill)
-        fin_x = limit_x - fin_block_w
-        if fin_x > rx2 + disp_width(st.profile["detail"]) + 4:
-            fx = fin_x
-            fx += safe_put(stdscr, cfg_y + 2, fx, fin_label + " ", limit_x - fx, curses.color_pair(C_MUTED))
-            fx = draw_chip(stdscr, cfg_y + 2, fx, limit_x, "r", "", r_pill, r_attr) + 2
-            fx = draw_chip(stdscr, cfg_y + 2, fx, limit_x, "o", "", o_pill, o_attr) + 2
-            draw_chip(stdscr, cfg_y + 2, fx, limit_x, "d", "", d_pill, d_attr)
-
-        # ── 3. RESPONSIVE BODY (SPLIT vs STACKED) ─────────────────────────
-        body_y = cfg_y + cfg_h + (1 if h >= 26 else 0)
-        footer_h = 2 if h >= 22 else 1
-        body_h = h - body_y - footer_h
-        wide = uw >= 92
-
-        if wide:
-            gap = 2
-            left_w = max(42, int((uw - gap) * 0.45))
-            right_x = mx + left_w + gap
-            right_w = uw - left_w - gap
-            left_h = body_h
-            right_y = body_y
-            right_h = body_h
-        else:
-            right_h = min(13, max(9, body_h // 2 - 1))
-            left_h = body_h - right_h
-            left_w = uw
-            right_x = mx
-            right_y = body_y + left_h
-            right_h = max(7, right_h)
-            right_w = uw
-
-        # ── 3A. LEFT PANE: ACTIONS MENU ───────────────────────────────────
-        draw_card(
-            stdscr,
-            body_y,
-            mx,
-            left_h,
-            left_w,
-            "▸  ACTIONS",
-            f"{sel_pos + 1} / {len(selectable)}",
-            curses.color_pair(C_BORDER_HI),
-            curses.color_pair(C_ACCENT) | curses.A_BOLD,
-            curses.color_pair(C_MUTED) | curses.A_BOLD,
-        )
-
-        # Padding inside left card
-        pad_top = 1 if left_h >= 12 else 0
-        inner_y0 = body_y + 1 + pad_top
-        inner_h = max(1, left_h - 2 - (pad_top * 2))
-        inner_x = mx + 2
-        inner_w = max(10, left_w - 5)  # leave room for right scrollbar
-
-        # Smooth centered scroll
-        scroll = 0
-        if len(menu) > inner_h:
-            scroll = max(0, min(len(menu) - inner_h, cur_idx - inner_h // 2))
-
-        for offset in range(inner_h):
-            m_idx = scroll + offset
-            if m_idx >= len(menu):
-                break
-            item = menu[m_idx]
-            ry = inner_y0 + offset
-
-            if item["type"] == "SPACER":
-                continue
-            elif item["type"] == "HEADER":
-                cstyle = CAT_STYLE.get(item["cat"], CAT_STYLE["VM"])
-                h_prefix = f"{item['icon']}  {item['label']} "
-                rule_len = max(0, inner_w - disp_width(h_prefix))
-                safe_put(stdscr, ry, inner_x, h_prefix, inner_w, curses.color_pair(cstyle["color"]) | curses.A_BOLD)
-                if rule_len > 0:
-                    safe_put(stdscr, ry, inner_x + disp_width(h_prefix), "╌" * rule_len, rule_len, curses.color_pair(C_BORDER))
+            menu = build_menu(st, streamer)
+            selectable = [i for i, item in enumerate(menu) if item["type"] == "ACTION"]
+            if selectable:
+                sel_pos = max(0, min(sel_pos, len(selectable) - 1))
+                cur_idx = selectable[sel_pos]
+                cur_item = menu[cur_idx]
+                if cur_idx != last_sel_idx:
+                    guide_scroll = 0
+                    last_sel_idx = cur_idx
             else:
-                is_sel = (m_idx == cur_idx)
-                cstyle = CAT_STYLE.get(item["cat"], CAT_STYLE["VM"])
-                icon = item.get("icon", "•")
-                danger_tag = " ▲" if item["danger"] else ""
+                sel_pos = 0
+                cur_idx = -1
+                cur_item = None
 
-                if is_sel:
-                    bar_attr = curses.color_pair(C_SEL_BAR_RED if item["danger"] else C_SEL_BAR) | curses.A_BOLD
-                    row_attr = curses.color_pair(C_SEL_DANGER if item["danger"] else C_SEL_ROW) | curses.A_BOLD
-                    safe_put(stdscr, ry, inner_x, "▎", 1, bar_attr)
-                    body_txt = f" {icon}  {item['label']}{danger_tag}"
-                    safe_put(stdscr, ry, inner_x + 1, pad_w(body_txt, inner_w - 1), inner_w - 1, row_attr)
-                else:
-                    ic_color = C_RED if item["danger"] else cstyle["color"]
-                    txt_color = C_RED if item["danger"] else C_TEXT
-                    safe_put(stdscr, ry, inner_x + 2, icon, 2, curses.color_pair(ic_color))
-                    safe_put(stdscr, ry, inner_x + 5, item["label"], inner_w - 7, curses.color_pair(txt_color))
-                    if item["danger"]:
-                        dx = inner_x + inner_w - 2
-                        safe_put(stdscr, ry, dx, "▲", 2, curses.color_pair(C_RED) | curses.A_BOLD)
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
 
-        # Vertical scrollbar on right inner edge of Actions card
-        if len(menu) > inner_h and inner_h >= 3:
-            sb_x = mx + left_w - 2
-            thumb_h = max(1, int(inner_h * inner_h / len(menu)))
-            max_scroll = max(1, len(menu) - inner_h)
-            thumb_y = int((inner_h - thumb_h) * (scroll / max_scroll))
-            for i in range(inner_h):
-                ch = "┃" if thumb_y <= i < thumb_y + thumb_h else "│"
-                attr = curses.color_pair(C_ACCENT) if thumb_y <= i < thumb_y + thumb_h else curses.color_pair(C_BORDER)
-                safe_put(stdscr, inner_y0 + i, sb_x, ch, 1, attr)
-
-        # ── 3B. RIGHT/BOTTOM PANE: INSPECTOR & GUIDE ──────────────────────
-        cstyle = CAT_STYLE.get(cur_item["cat"], CAT_STYLE["VM"])
-        draw_card(
-            stdscr,
-            right_y,
-            right_x,
-            right_h,
-            right_w,
-            "✦  ACTION GUIDE",
-            cur_item["cat"],
-            curses.color_pair(cstyle["color"]),
-            curses.color_pair(C_LAVENDER) | curses.A_BOLD,
-            curses.color_pair(cstyle["color"]) | curses.A_BOLD,
-        )
-
-        ix = right_x + 3
-        iw = max(12, right_w - 6)
-        iy = right_y + (2 if right_h >= 14 else 1)
-        max_iy = right_y + right_h - 1
-
-        # Action Header: Category Pill + Prominent Bold Title
-        pill_txt = f" {cur_item['cat']} "
-        px = safe_put(stdscr, iy, ix, pill_txt, iw, curses.color_pair(cstyle["pill"]) | curses.A_BOLD)
-        safe_put(stdscr, iy, ix + px + 2, cur_item["label"], iw - px - 2, curses.color_pair(C_TEXT) | curses.A_BOLD)
-        iy += 1
-
-        # Subtle horizontal divider under title
-        if iy < max_iy:
-            safe_put(stdscr, iy, ix, "─" * iw, iw, curses.color_pair(C_BORDER))
-            iy += 1
-
-        # Danger notice callout
-        if cur_item["danger"] and iy < max_iy:
-            safe_put(stdscr, iy, ix, "▎", 1, curses.color_pair(C_RED) | curses.A_BOLD)
-            safe_put(
-                stdscr,
-                iy,
-                ix + 2,
-                "▲ Destructive / external action — confirms [y/N] before running",
-                iw - 2,
-                curses.color_pair(C_RED) | curses.A_BOLD,
-            )
-            iy += 1
-
-        if right_h >= 16 and iy < max_iy:
-            iy += 1  # extra breathing room
-
-        # Section 1: WHAT IT DOES
-        if iy < max_iy:
-            safe_put(stdscr, iy, ix, "▸  WHAT IT DOES", iw, curses.color_pair(C_GREEN) | curses.A_BOLD)
-            iy += 1
-            for line in textwrap.wrap(cur_item["desc"], width=max(10, iw - 3)):
-                if iy >= max_iy:
-                    break
-                safe_put(stdscr, iy, ix, "│", 1, curses.color_pair(C_BORDER))
-                safe_put(stdscr, iy, ix + 3, line, iw - 3, curses.color_pair(C_TEXT))
-                iy += 1
-
-        if iy < max_iy:
-            iy += 1
-
-        # Section 2: WHEN TO USE
-        if iy < max_iy:
-            safe_put(stdscr, iy, ix, "✦  WHEN TO USE", iw, curses.color_pair(C_AMBER) | curses.A_BOLD)
-            iy += 1
-            for line in textwrap.wrap(cur_item["tip"], width=max(10, iw - 3)):
-                if iy >= max_iy:
-                    break
-                safe_put(stdscr, iy, ix, "│", 1, curses.color_pair(C_BORDER))
-                safe_put(stdscr, iy, ix + 3, line, iw - 3, curses.color_pair(C_AMBER))
-                iy += 1
-
-        if iy < max_iy:
-            iy += 1
-
-        # Section 3: COMMAND PREVIEW (Syntax-highlighted dark code block)
-        if iy < max_iy:
-            safe_put(stdscr, iy, ix, "❯  COMMAND PREVIEW", iw, curses.color_pair(C_LAVENDER) | curses.A_BOLD)
-            iy += 1
-            draw_syntax_cmd(stdscr, iy, ix, iw, max_iy, cur_item["cmd"])
-
-        # ── 4. KEYCAP FOOTER BAR ──────────────────────────────────────────
-        fy = h - 1
-        fx = mx + 1
-        flimit = mx + uw - 1
-        footer_items = [
-            ("↑↓/jk", "Move"),
-            ("Tab", "Section"),
-            ("Enter", "Run"),
-            ("p/n/s/t", "Build"),
-            ("r/o/d", "Finish"),
-            ("q", "Quit"),
-        ]
-        for k_txt, d_txt in footer_items:
-            need = disp_width(k_txt) + disp_width(d_txt) + 5
-            if fx + need > flimit:
-                break
-            fx += safe_put(stdscr, fy, fx, f" {k_txt} ", flimit - fx, curses.color_pair(C_KEYCAP) | curses.A_BOLD)
-            fx += safe_put(stdscr, fy, fx, f" {d_txt}   ", flimit - fx, curses.color_pair(C_MUTED))
-
-        stdscr.refresh()
-
-        # ── 5. INPUT HANDLING ─────────────────────────────────────────────
-        key = stdscr.getch()
-        if key == curses.KEY_RESIZE:
-            continue
-        elif key in (ord("q"), ord("Q"), 27):
-            break
-        elif key in (curses.KEY_UP, ord("k")):
-            sel_pos = (sel_pos - 1) % len(selectable)
-        elif key in (curses.KEY_DOWN, ord("j")):
-            sel_pos = (sel_pos + 1) % len(selectable)
-        elif key == 9:  # Tab -> next category
-            sel_pos = jump_category(menu, selectable, sel_pos, +1)
-        elif key == curses.KEY_BTAB:  # Shift-Tab -> prev category
-            sel_pos = jump_category(menu, selectable, sel_pos, -1)
-        elif key == curses.KEY_PPAGE:
-            sel_pos = max(0, sel_pos - 5)
-        elif key == curses.KEY_NPAGE:
-            sel_pos = min(len(selectable) - 1, sel_pos + 5)
-        elif key == curses.KEY_HOME:
-            sel_pos = 0
-        elif key == curses.KEY_END:
-            sel_pos = len(selectable) - 1
-        elif key in (ord("p"), ord("P")):
-            st.profile_idx = (st.profile_idx + 1) % len(PROFILES)
-        elif key in (ord("s"), ord("S")):
-            st.skip_sync = not st.skip_sync
-        elif key in (ord("r"), ord("R")):
-            st.no_release = not st.no_release
-        elif key in (ord("o"), ord("O")):
-            st.no_ota = not st.no_ota
-        elif key in (ord("d"), ord("D")):
-            st.no_delete = not st.no_delete
-        elif key in (ord("n"), ord("N")):
-            val = edit_setting(stdscr, "SYNC_JOBS (e.g. 2 or 4)", st.sync_jobs)
-            if val.isdigit() and int(val) > 0:
-                st.sync_jobs = val
-        elif key in (ord("t"), ord("T")):
-            st.tag = edit_setting(stdscr, "Release TAG", st.tag)
-        elif key in (curses.KEY_ENTER, 10, 13):
-            curses.endwin()
-            try:
-                cur_item["fn"]()
-            finally:
-                stdscr.clear()
+            if h < 16 or w < 56:
+                msg = "Terminal too small — resize to at least 56×16 (q to quit)"
+                safe_put(stdscr, max(0, h // 2), max(0, (w - len(msg)) // 2), msg, w - 1, curses.color_pair(C_CORAL))
                 stdscr.refresh()
+                k = stdscr.getch()
+                if k in (ord("q"), ord("Q"), 27):
+                    break
+                continue
+
+            mx = 2 if w >= 92 else 1
+            uw = w - (mx * 2)
+
+            # ── 1. MINIMALIST WELCOME BOX ─────────────────────────────────
+            top_y = 1 if h >= 24 else 0
+            hdr_h = draw_welcome_box(stdscr, top_y, mx, uw, st, 26)
+
+            body_y = top_y + hdr_h + 1
+            if st.filtering or st.query:
+                safe_put(stdscr, body_y, mx + 1, "/ ", 3, curses.color_pair(C_CORAL) | curses.A_BOLD)
+                q_disp = st.query + ("▌" if st.filtering else "")
+                safe_put(stdscr, body_y, mx + 3, q_disp, uw - 24, curses.color_pair(C_TEXT) | curses.A_BOLD)
+                match_txt = f"{len(selectable)} matches  (Esc to clear)"
+                safe_put(stdscr, body_y, mx + uw - disp_width(match_txt) - 1, match_txt, disp_width(match_txt), curses.color_pair(C_MUTED))
+                body_y += 2
+
+            # ── 2. OPEN 30% / 70% HAIRLINE-DIVIDED WORKSPACE ──────────────
+            footer_y = h - 1
+            divider_y = h - 2
+            body_h = max(4, divider_y - body_y)
+            wide = uw >= 80
+
+            if zoomed and streamer.active:
+                left_w = 0
+                left_h = 0
+                right_x = mx + 1
+                right_y = body_y
+                right_w = uw - 2
+                right_h = body_h
+            elif wide:
+                left_w = max(24, int(uw * 0.30))   # strict 30% left menu
+                div_x = mx + left_w + 1
+                right_x = div_x + 3
+                right_w = max(24, (mx + uw) - right_x - 1)  # remaining ~70% right window
+                left_h = body_h
+                right_y = body_y
+                right_h = body_h
+
+                div_col = C_CORAL if focus == "right" else C_LINE
+                for row in range(body_y, body_y + body_h):
+                    safe_put(stdscr, row, div_x, "│", 1, curses.color_pair(div_col))
+            else:
+                right_h = max(6, int(body_h * 0.65))
+                left_h = max(3, body_h - right_h - 1)
+                left_w = uw - 2
+                right_x = mx + 1
+                right_y = body_y + left_h + 1
+                right_w = uw - 2
+                safe_put(stdscr, body_y + left_h, mx, "─" * uw, uw, curses.color_pair(C_LINE))
+
+            # ── 2A. LEFT (30%): CLEAN ACTION LIST ─────────────────────────
+            menu_row_map: dict[int, int] = {}
+            list_x = mx + 1
+            list_w = max(14, left_w - 1)
+
+            if zoomed and streamer.active:
+                pass
+            elif not selectable:
+                safe_put(stdscr, body_y + 1, list_x, "No matches. Esc clears.", list_w, curses.color_pair(C_MUTED))
+            else:
+                scroll = 0
+                if len(menu) > left_h:
+                    scroll = max(0, min(len(menu) - left_h, cur_idx - left_h // 2))
+
+                for offset in range(left_h):
+                    m_idx = scroll + offset
+                    if m_idx >= len(menu):
+                        break
+                    item = menu[m_idx]
+                    ry = body_y + offset
+
+                    if item["type"] == "SPACER":
+                        continue
+                    elif item["type"] == "HEADER":
+                        cm = CAT_META.get(item["cat"], CAT_META["VM"])
+                        hdr_txt = f"{cm['icon']} {item['label'].upper()}"
+                        safe_put(stdscr, ry, list_x, hdr_txt, list_w, curses.color_pair(cm["color"]) | curses.A_BOLD)
+                    else:
+                        menu_row_map[ry] = selectable.index(m_idx)
+                        is_sel = (m_idx == cur_idx)
+                        if is_sel:
+                            if item["danger"]:
+                                safe_put(stdscr, ry, list_x, "❯ ", 2, curses.color_pair(C_SEL_RED) | curses.A_BOLD)
+                                lbl = item["label"] + " ▲"
+                                safe_put(stdscr, ry, list_x + 2, pad_w(lbl, list_w - 2), list_w - 2, curses.color_pair(C_SEL_RED) | curses.A_BOLD)
+                            else:
+                                safe_put(stdscr, ry, list_x, "❯ ", 2, curses.color_pair(C_SEL_BAR) | curses.A_BOLD)
+                                safe_put(stdscr, ry, list_x + 2, pad_w(item["label"], list_w - 2), list_w - 2, curses.color_pair(C_SEL_BG) | curses.A_BOLD)
+                        else:
+                            if item["danger"]:
+                                safe_put(stdscr, ry, list_x, "▲", 1, curses.color_pair(C_RED))
+                                safe_put(stdscr, ry, list_x + 2, item["label"], list_w - 3, curses.color_pair(C_RED))
+                            else:
+                                mark = "●" if item.get("inline") else " "
+                                safe_put(stdscr, ry, list_x, mark, 1, curses.color_pair(C_GREEN) if item.get("inline") else 0)
+                                safe_put(stdscr, ry, list_x + 2, item["label"], list_w - 3, curses.color_pair(C_SUB))
+
+                if len(menu) > left_h:
+                    sb_x = mx + left_w
+                    thumb_h = max(1, int(left_h * left_h / len(menu)))
+                    thumb_y = int((left_h - thumb_h) * (scroll / max(1, len(menu) - left_h)))
+                    for i in range(left_h):
+                        if thumb_y <= i < thumb_y + thumb_h:
+                            safe_put(stdscr, body_y + i, sb_x, "┃", 1, curses.color_pair(C_CORAL))
+
+            # ── 2B. RIGHT (70%): INLINE LOG STREAM OR ACTION GUIDE ────────
+            if streamer.active:
+                sel_r = (drag_start, drag_end) if (drag_start is not None and drag_end is not None) else None
+                log_meta = draw_log_pane(stdscr, right_y, right_x, right_h, right_w, streamer, zoomed=zoomed, sel_range=sel_r)
+            elif cur_item is not None:
+                gw = max(12, right_w - 2)
+                cm = CAT_META.get(cur_item["cat"], CAT_META["VM"])
+                tag_right = "● streams inline" if cur_item.get("inline") else f"{cm['icon']} {cur_item['cat']}"
+                # Each row is either ("__HEADER__", None) or ("__CMD__", list_of_segs) or (text, attr)
+                g_rows: list[tuple] = [("__HEADER__", None)]
+                if cur_item["danger"]:
+                    g_rows.append(("▲ Destructive / external — asks [y/N] confirmation before running", curses.color_pair(C_RED) | curses.A_BOLD))
+                g_rows.append(("─" * gw, curses.color_pair(C_LINE)))
+                g_rows.append(("", 0))
+                g_rows.append(("WHAT IT DOES", curses.color_pair(C_BLUE) | curses.A_BOLD))
+                for line in textwrap.wrap(cur_item["desc"], width=gw):
+                    g_rows.append((line, curses.color_pair(C_TEXT)))
+                g_rows.append(("", 0))
+                g_rows.append(("WHEN TO USE", curses.color_pair(C_AMBER) | curses.A_BOLD))
+                for idx_l, line in enumerate(textwrap.wrap(cur_item["tip"], width=max(10, gw - 2))):
+                    prefix = "↳ " if idx_l == 0 else "  "
+                    g_rows.append((prefix + line, curses.color_pair(C_AMBER)))
+                g_rows.append(("", 0))
+                g_rows.append(("COMMAND", curses.color_pair(C_PURPLE) | curses.A_BOLD))
+
+                # Build syntax-highlighted command lines (ENV=amber, script=blue, --flag=purple, $=green)
+                toks = cur_item["cmd"].split(" ")
+                segs = [("$", C_GREEN, True)]
+                seen_c = False
+                for tok in toks:
+                    if not seen_c and "=" in tok and not tok.startswith("-"):
+                        segs.append((tok, C_AMBER, False))
+                    elif not seen_c:
+                        segs.append((tok, C_BLUE, True))
+                        seen_c = True
+                    elif tok.startswith("-"):
+                        segs.append((tok, C_PURPLE, False))
+                    elif tok in ("&&", "||", "|"):
+                        segs.append((tok, C_MUTED, False))
+                        seen_c = False
+                    else:
+                        segs.append((tok, C_TEXT, False))
+                c_lines: list[list[tuple[str, int, bool]]] = [[]]
+                cw_cur = 0
+                cw_lim = max(10, gw - 3)
+                for txt_s, cid, bld in segs:
+                    tw = disp_width(txt_s)
+                    sep = 1 if c_lines[-1] else 0
+                    if cw_cur + sep + tw <= cw_lim:
+                        if sep:
+                            c_lines[-1].append((" ", C_TEXT, False))
+                            cw_cur += 1
+                        c_lines[-1].append((txt_s, cid, bld))
+                        cw_cur += tw
+                    else:
+                        if c_lines[-1]:
+                            c_lines.append([])
+                            cw_cur = 0
+                        c_lines[-1].append((txt_s, cid, bld))
+                        cw_cur = tw
+                for cl in c_lines:
+                    g_rows.append(("__CMD__", cl))
+
+                max_gs = max(0, len(g_rows) - right_h)
+                guide_scroll = max(0, min(guide_scroll, max_gs))
+                visible = g_rows[guide_scroll:guide_scroll + right_h]
+                for i, (kind, payload) in enumerate(visible):
+                    if kind == "__HEADER__":
+                        safe_put(stdscr, right_y + i, right_x, cur_item["label"], gw - disp_width(tag_right) - 2, curses.color_pair(C_TEXT) | curses.A_BOLD)
+                        cx_cat = right_x + gw - disp_width(tag_right)
+                        if cx_cat > right_x + 4:
+                            col_tag = C_GREEN if cur_item.get("inline") else cm["color"]
+                            safe_put(stdscr, right_y + i, cx_cat, tag_right, disp_width(tag_right), curses.color_pair(col_tag) | curses.A_BOLD)
+                    elif kind == "__CMD__":
+                        safe_put(stdscr, right_y + i, right_x, "│", 1, curses.color_pair(C_PURPLE))
+                        cx_c = right_x + 2
+                        for txt_s, cid, bld in payload:
+                            cx_c += safe_put(stdscr, right_y + i, cx_c, txt_s, right_x + gw - cx_c, curses.color_pair(cid) | (curses.A_BOLD if bld else 0))
+                    elif kind:
+                        safe_put(stdscr, right_y + i, right_x, kind, gw, payload)
+
+                if len(g_rows) > right_h:
+                    sb_x = right_x + right_w - 1
+                    thumb_h = max(1, int(right_h * right_h / len(g_rows)))
+                    thumb_y = int((right_h - thumb_h) * (guide_scroll / max(1, max_gs)))
+                    for i in range(right_h):
+                        if thumb_y <= i < thumb_y + thumb_h:
+                            safe_put(stdscr, right_y + i, sb_x, "┃", 1, curses.color_pair(C_CORAL))
+                        else:
+                            safe_put(stdscr, right_y + i, sb_x, "│", 1, curses.color_pair(C_LINE))
+
+            # ── 3. CLEAN FOOTER ───────────────────────────────────────────
+            safe_put(stdscr, divider_y, mx, "─" * uw, uw, curses.color_pair(C_LINE))
+            if st.filtering:
+                foot = "type to filter · ↑↓ move · ⏎ run · esc clear"
+            elif streamer.active:
+                foot = "drag log to copy · click [Copy All] or y · z zoom · ↑↓/wheel scroll · ←/→ pane · f follow · x stop · c close · q quit"
+            elif focus == "right":
+                foot = "↑↓/pgup/pgdn scroll guide · ← menu · ⏎ run · / filter · q quit"
+            else:
+                foot = "↑↓ move · → focus right · ⏎ run · / filter · tab section · p/n/s/t flags · q quit"
+            safe_put(stdscr, footer_y, mx + 1, foot, uw - 2, curses.color_pair(C_MUTED))
+
+            stdscr.refresh()
+
+            # ── 4. INPUT HANDLING ─────────────────────────────────────────
+            key = stdscr.getch()
+            if key == -1 or key == curses.KEY_RESIZE:
+                continue
+
+            if st.filtering:
+                if key == 27:
+                    st.filtering = False
+                    st.query = ""
+                    sel_pos = 0
+                elif key in (curses.KEY_ENTER, 10, 13):
+                    st.filtering = False
+                    if cur_item is not None:
+                        if cur_item.get("inline"):
+                            cur_item["fn"]()
+                        else:
+                            set_drag_tracking(False)
+                            curses.endwin()
+                            try:
+                                cur_item["fn"]()
+                            finally:
+                                stdscr.clear()
+                                stdscr.refresh()
+                                if mouse_on:
+                                    set_drag_tracking(True)
+                elif key in (curses.KEY_BACKSPACE, 127, 8):
+                    st.query = st.query[:-1]
+                    sel_pos = 0
+                elif key == curses.KEY_UP and selectable:
+                    sel_pos = (sel_pos - 1) % len(selectable)
+                elif key == curses.KEY_DOWN and selectable:
+                    sel_pos = (sel_pos + 1) % len(selectable)
+                elif 32 <= key <= 126:
+                    st.query += chr(key)
+                    sel_pos = 0
+                continue
+
+            if key in (ord("q"), ord("Q")):
+                break
+            elif key == 27:
+                if st.query:
+                    st.query = ""
+                    sel_pos = 0
+                elif streamer.active:
+                    streamer.close()
+                else:
+                    break
+            elif key == curses.KEY_MOUSE:
+                try:
+                    _, mx_ev, my_ev, _, bstate = curses.getmouse()
+                except curses.error:
+                    continue
+                up_ev = bool(bstate & getattr(curses, "BUTTON4_PRESSED", 0))
+                dn_ev = bool(bstate & getattr(curses, "BUTTON5_PRESSED", 0))
+                pressed = bool(bstate & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED))
+                released = bool(bstate & (curses.BUTTON1_RELEASED | curses.BUTTON1_CLICKED))
+                in_right = (zoomed and streamer.active) or ((mx_ev >= right_x) if wide else (my_ev >= right_y))
+
+                # 1. Mouse wheel scrolling
+                if up_ev or dn_ev:
+                    dragging = False
+                    drag_start = drag_end = None
+                    if in_right:
+                        if streamer.active:
+                            streamer.scroll(3 if up_ev else -3)
+                        else:
+                            guide_scroll = max(0, guide_scroll - 2) if up_ev else (guide_scroll + 2)
+                    elif selectable:
+                        sel_pos = (sel_pos - 1) % len(selectable) if up_ev else (sel_pos + 1) % len(selectable)
+                    continue
+
+                # 2. Clickable buttons in the right log header ([ Copy All ] [ Zoom ] [ ✕ ])
+                if pressed and streamer.active:
+                    hit_btn = None
+                    for b_name, (br, bx0, bx1) in log_meta.get("buttons", {}).items():
+                        if my_ev == br and bx0 <= mx_ev <= bx1:
+                            hit_btn = b_name
+                            break
+                    if hit_btn == "copy":
+                        streamer.copy_all()
+                        drag_start = drag_end = None
+                        continue
+                    elif hit_btn == "zoom":
+                        zoomed = not zoomed
+                        drag_start = drag_end = None
+                        continue
+                    elif hit_btn == "close":
+                        streamer.close()
+                        zoomed = False
+                        focus = "left"
+                        drag_start = drag_end = None
+                        continue
+
+                # 3. Right-pane-ONLY mouse drag selection (live highlight + auto-copy on release)
+                in_log_box = (
+                    streamer.active
+                    and log_meta["log_h"] > 0
+                    and log_meta["log_y"] <= my_ev < log_meta["log_y"] + log_meta["log_h"]
+                    and mx_ev >= log_meta["log_x"]
+                )
+                if streamer.active and (in_log_box or dragging):
+                    max_r = max(0, len(log_meta["visible"]) - 1)
+                    rel_r = max(0, min(max_r, my_ev - log_meta["log_y"]))
+                    rel_c = max(0, min(log_meta["text_w"], mx_ev - log_meta["log_x"]))
+                    if pressed and in_log_box:
+                        focus = "right"
+                        dragging = True
+                        drag_start = (rel_r, rel_c)
+                        drag_end = (rel_r, rel_c)
+                    elif dragging:
+                        drag_end = (rel_r, rel_c)
+                    if released and dragging and drag_start is not None and drag_end is not None:
+                        dragging = False
+                        sel_txt = extract_selection(log_meta["visible"], drag_start, drag_end)
+                        if sel_txt.strip():
+                            streamer.copy_selection(sel_txt)
+                        # Keep highlight visible until next click or scroll
+                    continue
+
+                # 4. Left menu click to select/focus
+                if pressed and not in_right and my_ev in menu_row_map:
+                    focus = "left"
+                    sel_pos = menu_row_map[my_ev]
+            elif key in (curses.KEY_RIGHT, ord("l")):
+                focus = "right"
+            elif key in (curses.KEY_LEFT, ord("h")):
+                focus = "left"
+            elif key == ord("/"):
+                st.filtering = True
+                focus = "left"
+                sel_pos = 0
+            elif streamer.active and key in (ord("x"), ord("X")):
+                streamer.stop()
+            elif streamer.active and key in (ord("c"), ord("C")):
+                streamer.close()
+                zoomed = False
+                focus = "left"
+            elif streamer.active and key in (ord("f"), ord("F")):
+                streamer.toggle_follow()
+            elif streamer.active and key in (ord("y"), ord("Y")):
+                streamer.copy_all()
+            elif streamer.active and key in (ord("z"), ord("Z")):
+                zoomed = not zoomed
+            elif key in (ord("m"), ord("M")):
+                mouse_on = not mouse_on
+                dragging = False
+                drag_start = drag_end = None
+                try:
+                    curses.mousemask((curses.ALL_MOUSE_EVENTS | getattr(curses, "REPORT_MOUSE_POSITION", 0)) if mouse_on else 0)
+                    set_drag_tracking(mouse_on)
+                except Exception:
+                    pass
+            elif streamer.active and key == ord("["):
+                streamer.scroll(8)
+            elif streamer.active and key == ord("]"):
+                streamer.scroll(-8)
+            elif key in (curses.KEY_UP, ord("k")):
+                if focus == "right":
+                    if streamer.active:
+                        streamer.scroll(1)
+                    else:
+                        guide_scroll = max(0, guide_scroll - 1)
+                elif selectable:
+                    sel_pos = (sel_pos - 1) % len(selectable)
+            elif key in (curses.KEY_DOWN, ord("j")):
+                if focus == "right":
+                    if streamer.active:
+                        streamer.scroll(-1)
+                    else:
+                        guide_scroll += 1
+                elif selectable:
+                    sel_pos = (sel_pos + 1) % len(selectable)
+            elif key == 9 and selectable:
+                focus = "left"
+                sel_pos = jump_category(menu, selectable, sel_pos, +1)
+            elif key == curses.KEY_BTAB and selectable:
+                focus = "left"
+                sel_pos = jump_category(menu, selectable, sel_pos, -1)
+            elif key == curses.KEY_PPAGE:
+                if focus == "right":
+                    if streamer.active:
+                        streamer.scroll(max(3, right_h - 4))
+                    else:
+                        guide_scroll = max(0, guide_scroll - max(3, right_h - 2))
+                elif selectable:
+                    sel_pos = max(0, sel_pos - 5)
+            elif key == curses.KEY_NPAGE:
+                if focus == "right":
+                    if streamer.active:
+                        streamer.scroll(-max(3, right_h - 4))
+                    else:
+                        guide_scroll += max(3, right_h - 2)
+                elif selectable:
+                    sel_pos = min(len(selectable) - 1, sel_pos + 5)
+            elif key == curses.KEY_HOME:
+                if focus == "right":
+                    if streamer.active:
+                        streamer.scroll_to_top()
+                    else:
+                        guide_scroll = 0
+                elif selectable:
+                    sel_pos = 0
+            elif key == curses.KEY_END:
+                if focus == "right":
+                    if streamer.active:
+                        streamer.scroll_to_bottom()
+                    else:
+                        guide_scroll = 9999
+                elif selectable:
+                    sel_pos = len(selectable) - 1
+            elif key in (ord("p"), ord("P")):
+                st.profile_idx = (st.profile_idx + 1) % len(PROFILES)
+            elif key in (ord("s"), ord("S")):
+                st.skip_sync = not st.skip_sync
+            elif key in (ord("r"), ord("R")):
+                st.no_release = not st.no_release
+            elif key in (ord("o"), ord("O")):
+                st.no_ota = not st.no_ota
+            elif key in (ord("d"), ord("D")):
+                st.no_delete = not st.no_delete
+            elif key in (ord("n"), ord("N")):
+                val = edit_setting(stdscr, "SYNC_JOBS (e.g. 2 or 4)", st.sync_jobs)
+                if val.isdigit() and int(val) > 0:
+                    st.sync_jobs = val
+            elif key in (ord("t"), ord("T")):
+                st.tag = edit_setting(stdscr, "Release TAG", st.tag)
+            elif key in (curses.KEY_ENTER, 10, 13) and cur_item is not None:
+                if cur_item.get("inline"):
+                    cur_item["fn"]()
+                    focus = "right"
+                else:
+                    set_drag_tracking(False)
+                    curses.endwin()
+                    try:
+                        cur_item["fn"]()
+                    finally:
+                        stdscr.clear()
+                        stdscr.refresh()
+                        if mouse_on:
+                            set_drag_tracking(True)
+    finally:
+        set_drag_tracking(False)
+        streamer.stop()
 
 
 def main() -> int:
