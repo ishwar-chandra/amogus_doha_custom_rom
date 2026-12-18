@@ -551,6 +551,7 @@ build)
         # Feed baked into this build (build.sh's OTA_CHANNEL): handed in by a
         # normal `build`, derived from the variant when auto-finish starts it.
         CHANNEL=${2:-}
+        SKIP_SYNC_BUILD=${3:-${SKIP_SYNC:-0}}
         [ -n "$CHANNEL" ] || {
           if [ "$DEBLOAT_BUILD" = 1 ]; then CHANNEL=debloat; else CHANNEL=standard; fi
         }
@@ -609,7 +610,7 @@ EOS
         adb_env=
         [ "$ADB_KEY_BUILD" = 1 ] && adb_env="ADB_KEY='$HOME/adbkey.pub' "
         tmux new-session -d -s "$SESSION" \
-          "$adb_env VARIANT='$VARIANT' DEBLOAT='$DEBLOAT_BUILD' OTA_CHANNEL='$CHANNEL' SYNC_JOBS='$SYNC_JOBS' JOBS='$JOBS_BUILD' REPO_DEPTH='$REPO_DEPTH' '$HOME/run-build.sh' 2>&1 | tee '$LOG'"
+          "$adb_env SKIP_SYNC='$SKIP_SYNC_BUILD' VARIANT='$VARIANT' DEBLOAT='$DEBLOAT_BUILD' OTA_CHANNEL='$CHANNEL' SYNC_JOBS='$SYNC_JOBS' JOBS='$JOBS_BUILD' REPO_DEPTH='$REPO_DEPTH' '$HOME/run-build.sh' 2>&1 | tee '$LOG'"
         sleep 3; tmux ls
         echo "started in tmux '$SESSION'; log: $LOG" ;;
 
@@ -975,7 +976,7 @@ build)
     adb_arg=1
     echo "ADB_KEY: copied $(basename "$ADB_KEY") to $NAME, build gets -adbkey suffix"
   fi
-  remote_exec build "$adb_arg" "$(ota_channel)"
+  remote_exec build "$adb_arg" "$(ota_channel)" "${SKIP_SYNC:-0}"
   if [ "${AUTO_FINISH:-0}" = 1 ]; then
     echo "AUTO_FINISH=1: waiting for the build and releasing it"
     "$0" finish
@@ -1197,7 +1198,8 @@ pipeline)
     printf '#!/bin/bash\n'
     printf 'set -uo pipefail\n'
     printf 'export REPO=%q BRANCH=%q VARIANT=%q SESS=%q SYNC=%q SWAP=%q JOBS_=%q DEPTH=%q\n'       "$REPO" "$BRANCH" "user" "$SESSION" "$SYNC_JOBS" "$SWAP_GB" "$JOBS" "${REPO_DEPTH:-}"
-    printf 'export TAG=%q GHR=%q OTAR=%q OTAB=%q SKIP_SYNC=%q\n'       "$TAG" "$GH_REPO" "$OTA_REPO" "$OTA_BRANCH" "${SKIP_SYNC:-0}"
+    DO_SKIP_STD=$(( ${RESUME:-0} == 1 || ${SKIP_STD:-0} == 1 ? 1 : 0 ))
+    printf 'export TAG=%q GHR=%q OTAR=%q OTAB=%q SKIP_SYNC=%q SKIP_STD=%q\n' "$TAG" "$GH_REPO" "$OTA_REPO" "$OTA_BRANCH" "${SKIP_SYNC:-0}" "$DO_SKIP_STD"
     printf 'export DO_BACKUP=%q DO_DELETE=%q RESTIC_REPO=%q PASS_REMOTE=%q\n'       "$DO_BACKUP" "$DO_DELETE" "$RESTIC_REPO" "$PASS_REMOTE"
     printf 'export VM_NAME=%q VM_ZONE=%q VM_PROJECT=%q\n'       "$NAME" "$ZONE" "$PROJECT"
   } > "$tmpd/doha-pipeline.sh"
@@ -1245,20 +1247,25 @@ echo "=== backup=$DO_BACKUP | auto_delete=$DO_DELETE | skip_sync=$SKIP_SYNC ==="
 echo "============================================================"
 
 # Stage 1: Standard (DEBLOAT=0) user release build
-echo ">>> [1/5] Building Standard variant (DEBLOAT=0, user)..."
-rm -f "$HOME/build.exit"
 git -C /mnt/build/manifest fetch -q origin "$BRANCH" &&
   git -C /mnt/build/manifest checkout -q -B "$BRANCH" FETCH_HEAD || fail "manifest git pull failed"
 echo ">>> manifest: $(git -C /mnt/build/manifest log -1 --format='%h %s')"
-run build 0 "$SKIP_SYNC" || fail "Standard build failed to start"
-wait_build || fail "Standard build failed (see ~/build.log)"
-save_prop standard
-run verify 0 || fail "Standard verify failed"
+if [ "${SKIP_STD:-0}" = 1 ] && [ -s "$HOME/build.prop.standard" ] && ls /mnt/build/zips/crDroid-doha-*.zip 2>/dev/null | grep -vq -- -debloat; then
+  echo ">>> [1/5] Resuming at Stage 2 — reusing verified Standard build + build.prop.standard"
+  run verify 0 || fail "Existing Standard verify failed"
+else
+  echo ">>> [1/5] Building Standard variant (DEBLOAT=0, user)..."
+  rm -f "$HOME/build.exit"
+  run build 0 0 standard "$SKIP_SYNC" || fail "Standard build failed to start"
+  wait_build || fail "Standard build failed (see ~/build.log)"
+  save_prop standard
+  run verify 0 || fail "Standard verify failed"
+fi
 
 # Stage 2: Debloat (DEBLOAT=1) user release build (always SKIP_SYNC=1)
 echo ">>> [2/5] Building Debloat variant (DEBLOAT=1, user, SKIP_SYNC=1)..."
 rm -f "$HOME/build.exit"
-run build 1 1 || fail "Debloat build failed to start"
+run build 1 0 debloat 1 || fail "Debloat build failed to start"
 wait_build || fail "Debloat build failed (see ~/build.log)"
 save_prop debloat
 run verify 1 || fail "Debloat verify failed"
