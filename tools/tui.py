@@ -920,6 +920,53 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
     b_env = st.build_env()
     p_env = st.pipeline_env()
     r_env = {**p_env, "RESUME": "1"}
+
+    def _run_commit(msg: str) -> None:
+        m = msg.strip()
+        if not m:
+            return
+        def _done():
+            st.mark_done("push")
+            st.branch = git_branch()
+        streamer.start(
+            "Commit & Push",
+            ["bash", "-c", f"git add -A && git commit -m {shlex.quote(m)} && git push"],
+            on_success=_done,
+        )
+
+    def _run_ota(raw: str) -> None:
+        parts = raw.strip().split()
+        if not parts:
+            return
+        tag = parts[0]
+        dry = "--dry-run" in parts
+        repo_arg = next((x for x in parts[1:] if x != "--dry-run"), "ishwar-chandra/amogus_doha_custom_rom")
+        argv = ["tools/gcp-build.sh", "ota", tag, repo_arg]
+        if dry:
+            argv.append("--dry-run")
+        streamer.start(f"Update OTA ({tag})", argv, extra_env=b_env)
+
+    def _run_promote(raw: str) -> None:
+        parts = raw.strip().split()
+        if not parts:
+            return
+        tag = parts[0]
+        argv = ["tools/gcp-build.sh", "promote", tag]
+        if "--dry-run" in parts:
+            argv.append("--dry-run")
+        streamer.start(f"Promote OTA ({tag})", argv)
+
+    def _run_bugreport(raw: str) -> None:
+        parts = shlex.split(raw.strip()) if raw.strip() else []
+        if not parts:
+            return
+        path = os.path.expanduser(parts[0])
+        argv = ["tools/bugreport-scan.py"]
+        if len(parts) > 1:
+            argv.extend(["--area", parts[1]])
+        argv.append(path)
+        streamer.start("Scan Bugreport", argv)
+
     full = [
         {"type": "HEADER", "cat": "VM", "label": "PREP & VM"},
         {
@@ -927,12 +974,13 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cat": "GIT",
             "step": "push",
             "label": "1. Commit & Push",
-            "desc": "Displays git status -s, prompts for a commit message, stages all changes (git add -A), commits, and pushes.",
+            "desc": "Stages all changes (git add -A), commits with your message, and pushes directly from inside the TUI.",
             "tip": "Run first whenever you updated scripts or patches so the GCP VM pulls your latest commits.",
             "cmd": "git add -A && git commit -m '<message>' && git push",
             "danger": False,
-            "inline": False,
-            "fn": lambda: quick_commit(st),
+            "inline": True,
+            "input": {"label": "Commit message", "default": "", "on_submit": _run_commit},
+            "fn": lambda: None,
         },
         {
             "type": "ACTION",
@@ -1016,7 +1064,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cat": "BACKUP",
             "label": "Backup Status",
             "desc": "Shows active backup/restore tmux sessions, latest log lines, restic snapshots, and VM NVMe disk usage.",
-            "tip": "Streams directly in the right 80% pane.",
+            "tip": "Streams directly in the right pane.",
             "cmd": fmt_cmd(["tools/drive-backup.sh", "status"]),
             "danger": False,
             "inline": True,
@@ -1027,7 +1075,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cat": "BACKUP",
             "label": "Auth Drive",
             "desc": "Configures rclone gdrive: remote in ~/.config/rclone/rclone.conf with your Google OAuth credentials.",
-            "tip": "Only needed once per workstation (or if your OAuth token expired).",
+            "tip": "Opens interactive OAuth prompt (only needed once per workstation).",
             "cmd": fmt_cmd(["tools/drive-backup.sh", "auth"]),
             "danger": False,
             "inline": False,
@@ -1041,11 +1089,9 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "tip": "Use only if you lost an old passphrase and want a clean slate.",
             "cmd": fmt_cmd(["tools/drive-backup.sh", "reset"]),
             "danger": True,
-            "inline": False,
-            "fn": lambda: run_cmd(
-                ["tools/drive-backup.sh", "reset"],
-                confirm="Purge the entire Drive restic repo and generate a new passphrase?",
-            ),
+            "inline": True,
+            "confirm": "Purge the entire Drive restic repo and generate a new passphrase?",
+            "fn": lambda: streamer.start("Reset Drive Repo", ["tools/drive-backup.sh", "reset"]),
         },
         {"type": "SPACER"},
         {"type": "HEADER", "cat": "PIPELINE", "label": "SHIP (VM)"},
@@ -1055,14 +1101,15 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "step": "pipeline",
             "label": "6. Full Pipeline",
             "desc": "100% unattended VM-side tmux pipeline: builds Standard + Debloat (user release), verifies both, publishes GitHub Release + both OTA feeds, runs incremental Google Drive restic backup, and self-deletes the VM (unless NO_DELETE=1).",
-            "tip": "Safe to close/shut down your PC right after it starts! Toggle [d] NO_DELETE or [t] TAG first.",
+            "tip": "Launches inline right inside TUI! Toggle [d] NO_DELETE or [t] TAG first.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "pipeline"], p_env),
             "danger": True,
-            "inline": False,
-            "fn": lambda: run_cmd(
+            "inline": True,
+            "confirm": f"Launch Full Pipeline for '{st.tag}' ({'keep VM' if st.no_delete else 'auto-delete VM'})?",
+            "fn": lambda: streamer.start(
+                "Full Pipeline (VM)",
                 ["tools/gcp-build.sh", "pipeline"],
                 extra_env=p_env,
-                confirm=f"Launch unattended VM tmux 'pipeline' for tag '{st.tag}' (both variants + release + OTA + Drive backup + {'keep VM' if st.no_delete else 'auto-delete VM'})?",
                 on_success=lambda: st.mark_done("pipeline"),
             ),
         },
@@ -1072,14 +1119,15 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "step": "resume",
             "label": "7. Resume Pipeline",
             "desc": "Resumes the VM pipeline from Stage 2 (Debloat) with RESUME=1: skips rebuilding Standard when ~/build.prop.standard + Standard zip already exist on the VM, then runs Debloat → Release → OTA → Drive backup → auto-delete.",
-            "tip": "Use after Stage 1 (Standard) succeeded and Stage 2 (Debloat) failed. Run 1. Commit & Push first if you fixed scripts.",
+            "tip": "Launches inline right inside TUI! Run 1. Commit & Push first if you fixed scripts.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "pipeline"], r_env),
             "danger": True,
-            "inline": False,
-            "fn": lambda: run_cmd(
+            "inline": True,
+            "confirm": f"Resume Pipeline (RESUME=1, skip Standard) for '{st.tag}' ({'keep VM' if st.no_delete else 'auto-delete VM'})?",
+            "fn": lambda: streamer.start(
+                "Resume Pipeline (VM)",
                 ["tools/gcp-build.sh", "pipeline"],
                 extra_env=r_env,
-                confirm=f"Resume VM tmux 'pipeline' (RESUME=1: skip Standard, run Debloat → Release → OTA → Drive backup + {'keep VM' if st.no_delete else 'auto-delete VM'}) for tag '{st.tag}'?",
                 on_success=lambda: st.mark_done("resume"),
             ),
         },
@@ -1087,7 +1135,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "type": "ACTION",
             "cat": "PIPELINE",
             "label": "Pipeline Logs",
-            "desc": "Streams ~/doha-pipeline.log live from the VM directly inside the right 80% pane so you can monitor all 5 pipeline stages.",
+            "desc": "Streams ~/doha-pipeline.log live from the VM directly inside the right pane so you can monitor all 5 pipeline stages.",
             "tip": "Streams inline. Safe to close anytime; the VM tmux 'pipeline' keeps running.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "pipeline-logs"]),
             "danger": False,
@@ -1097,16 +1145,25 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         {
             "type": "ACTION",
             "cat": "PIPELINE",
+            "label": "Validate Pipeline",
+            "desc": "End-to-end verification scorecard: checks VM/tmux status, GitHub Release assets & sizes (Standard + Debloat + boot/dtbo/vbmeta), cross-validates both OTA JSON feeds against release bytes, and verifies the latest Google Drive restic snapshot.",
+            "tip": "Works even after the VM auto-deletes! Streams full PASS/WARN/FAIL report inline.",
+            "cmd": fmt_cmd(["tools/gcp-build.sh", "validate"], {"TAG": st.tag}),
+            "danger": False,
+            "inline": True,
+            "fn": lambda: streamer.start("Validate Pipeline", ["tools/gcp-build.sh", "validate"], extra_env={"TAG": st.tag}),
+        },
+        {
+            "type": "ACTION",
+            "cat": "PIPELINE",
             "label": "Stop Pipeline",
             "desc": "Stops tmux 'pipeline', 'doha', and 'backup' sessions cleanly on the VM.",
             "tip": "Use only if you want to abort an active unattended pipeline.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "pipeline-stop"]),
             "danger": True,
-            "inline": False,
-            "fn": lambda: run_cmd(
-                ["tools/gcp-build.sh", "pipeline-stop"],
-                confirm="Stop tmux 'pipeline', 'doha', and 'backup' on the VM?",
-            ),
+            "inline": True,
+            "confirm": "Stop tmux 'pipeline', 'doha', and 'backup' on the VM?",
+            "fn": lambda: streamer.start("Stop Pipeline", ["tools/gcp-build.sh", "pipeline-stop"]),
         },
         {"type": "SPACER"},
         {"type": "HEADER", "cat": "BUILD", "label": "BUILD & LOGS"},
@@ -1129,7 +1186,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "type": "ACTION",
             "cat": "BUILD",
             "label": "Logs (Clean)",
-            "desc": "Streams formatted, noise-filtered build logs via tools/logfmt.py directly in the right 80% pane (suppresses compiler/AIDL/AAPT2/Kbuild noise).",
+            "desc": "Streams formatted, noise-filtered build logs via tools/logfmt.py directly in the right pane (suppresses compiler/AIDL/AAPT2/Kbuild noise).",
             "tip": "Click [ Full Raw ] or press w anytime to switch to raw unfiltered ~/build.log.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "logs"]),
             "danger": False,
@@ -1177,11 +1234,9 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "tip": "Use before restarting a sync or changing build flags.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "stop"]),
             "danger": True,
-            "inline": False,
-            "fn": lambda: run_cmd(
-                ["tools/gcp-build.sh", "stop"],
-                confirm="Stop tmux 'doha' and any running repo/git sync on the VM?",
-            ),
+            "inline": True,
+            "confirm": "Stop tmux 'doha' and any running repo/git sync on the VM?",
+            "fn": lambda: streamer.start("Stop Build", ["tools/gcp-build.sh", "stop"]),
         },
         {"type": "SPACER"},
         {"type": "HEADER", "cat": "DEVICE", "label": "TOOLS & DEVICE"},
@@ -1201,44 +1256,43 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cat": "PIPELINE",
             "label": "Publish Release",
             "desc": "Uploads all built zips/images in /mnt/build/zips to GitHub Release under the active TAG.",
-            "tip": "Press [t] first to set TAG (default crdroid-YYYYMMDD).",
+            "tip": "Press [t] first to set TAG (default crdroid-YYYYMMDD). Streams inline.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "release"], {"TAG": st.tag}),
             "danger": True,
-            "inline": False,
-            "fn": lambda: run_cmd(
-                ["tools/gcp-build.sh", "release"],
-                extra_env={"TAG": st.tag},
-                confirm=f"Publish /mnt/build/zips to GitHub Release tag '{st.tag}'?",
-            ),
+            "inline": True,
+            "confirm": f"Publish /mnt/build/zips to GitHub Release tag '{st.tag}'?",
+            "fn": lambda: streamer.start("Publish Release", ["tools/gcp-build.sh", "release"], extra_env={"TAG": st.tag}),
         },
         {
             "type": "ACTION",
             "cat": "PIPELINE",
             "label": "Update OTA Feed",
             "desc": "Writes ota/<channel>/doha.json and ota/<channel>/doha_changelog.txt in your repo (supports --dry-run preview).",
-            "tip": "Run after Publish Release so the download URL resolves.",
+            "tip": "Remove --dry-run to write & push. Streams inline.",
             "cmd": f"tools/gcp-build.sh ota {shlex.quote(st.tag)} <owner/repo> [--dry-run]",
             "danger": False,
-            "inline": False,
-            "fn": lambda: prompt_ota(st),
+            "inline": True,
+            "input": {"label": "OTA tag [--dry-run]", "default": f"{st.tag} --dry-run", "on_submit": _run_ota},
+            "fn": lambda: None,
         },
         {
             "type": "ACTION",
             "cat": "PIPELINE",
             "label": "Promote Test→Std",
             "desc": "Copies the tested ota/test/doha.json entry into ota/standard/doha.json without rebuilding.",
-            "tip": "Offers a --dry-run preview first before pushing to GitHub.",
+            "tip": "Remove --dry-run to push to GitHub. Streams inline.",
             "cmd": f"tools/gcp-build.sh promote {shlex.quote(st.tag)} [--dry-run]",
             "danger": False,
-            "inline": False,
-            "fn": lambda: prompt_promote(st),
+            "inline": True,
+            "input": {"label": "Promote tag [--dry-run]", "default": f"{st.tag} --dry-run", "on_submit": _run_promote},
+            "fn": lambda: None,
         },
         {
             "type": "ACTION",
             "cat": "VM",
             "label": "SSH into VM",
             "desc": "Opens an interactive SSH terminal on the GCP build VM.",
-            "tip": "Useful for configuring ~/.gitcookies or inspecting /mnt/build/src directly.",
+            "tip": "Opens VM shell (switches to terminal until you exit SSH).",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "ssh"]),
             "danger": False,
             "inline": False,
@@ -1249,7 +1303,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cat": "VM",
             "label": "Attach tmux",
             "desc": "Attaches directly to the live 'doha' tmux session on the VM.",
-            "tip": "Press Ctrl-B then D to detach safely without stopping the build.",
+            "tip": "Opens VM tmux (press Ctrl-B then D to detach back to TUI).",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "att"]),
             "danger": False,
             "inline": False,
@@ -1260,14 +1314,12 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cat": "VM",
             "label": "Delete VM",
             "desc": "Permanently deletes the GCP instance and its ephemeral local NVMe disks to stop cloud billing immediately.",
-            "tip": "Always ensure Fetch Zips and Drive Backup finished first! Confirms [y/N].",
+            "tip": "Always ensure Fetch Zips and Drive Backup finished first! Confirms inside TUI.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "delete"]),
             "danger": True,
-            "inline": False,
-            "fn": lambda: run_cmd(
-                ["tools/gcp-build.sh", "delete"],
-                confirm="Delete the GCP VM now? (Ensure fetch & backup finished!)",
-            ),
+            "inline": True,
+            "confirm": "Delete the GCP VM now? (Ensure fetch & backup finished!)",
+            "fn": lambda: streamer.start("Delete GCP VM", ["tools/gcp-build.sh", "delete"]),
         },
         {
             "type": "ACTION",
@@ -1285,11 +1337,12 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cat": "DEVICE",
             "label": "Scan Bugreport",
             "desc": "Runs tools/bugreport-scan.py against a captured Android bugreport to surface panics, SELinux denials, and errors.",
-            "tip": "Prompts for file path and optional area filter.",
+            "tip": "Enter '<path>' or '<path> <area>' (diagnostics/selinux/thermal/panics). Streams inline.",
             "cmd": "tools/bugreport-scan.py [--area <area>] <bugreport.zip>",
             "danger": False,
-            "inline": False,
-            "fn": prompt_bugreport,
+            "inline": True,
+            "input": {"label": "Bugreport path [area]", "default": "", "on_submit": _run_bugreport},
+            "fn": lambda: None,
         },
     ]
     if not st.query:
@@ -1536,6 +1589,8 @@ def tui_main(stdscr) -> None:
     dragging = False
     drag_start: tuple[int, int] | None = None
     drag_end: tuple[int, int] | None = None
+    pending_confirm: dict | None = None
+    pending_input: dict | None = None
     log_meta: dict = {"buttons": {}, "log_y": 0, "log_x": 0, "log_h": 0, "text_w": 0, "visible": []}
 
     def toggle_build_log_mode() -> None:
@@ -1642,7 +1697,7 @@ def tui_main(stdscr) -> None:
 
             # ── 1. COMMAND CODE HEADER BAR ────────────────────────────────
             top_y = 0 if (st.layout_id == "zen" or h < 22) else 1
-            hdr_h, hdr_btns = draw_welcome_box(stdscr, top_y, mx, uw, st, 28)
+            hdr_h, hdr_btns = draw_welcome_box(stdscr, top_y, mx, uw, st, 29)
             body_y = top_y + hdr_h
 
             # ── 2. DYNAMIC LAYOUT WORKSPACE (20/80, 30/70, Stacked, Zen) ──
@@ -1858,7 +1913,12 @@ def tui_main(stdscr) -> None:
                             safe_put(stdscr, right_y + i, sb_x, "│", 1, curses.color_pair(C_LINE))
 
             # ── 3. COMMAND CODE ROUNDED COMPOSER BOX + QUIET STATUSLINE ─
-            box_border = curses.color_pair(C_CORAL if st.filtering else C_LINE)
+            if pending_confirm is not None:
+                box_border = curses.color_pair(C_RED)
+            elif pending_input is not None or st.filtering:
+                box_border = curses.color_pair(C_CORAL)
+            else:
+                box_border = curses.color_pair(C_LINE)
             safe_put(stdscr, comp_top_y, mx, "╭" + "─" * max(0, uw - 2) + "╮", uw, box_border)
             safe_put(stdscr, prompt_y, mx, "│", 1, box_border)
             safe_put(stdscr, prompt_y, mx + uw - 1, "│", 1, box_border)
@@ -1866,7 +1926,25 @@ def tui_main(stdscr) -> None:
 
             in_x = mx + 2
             in_w = max(8, uw - 4)
-            if st.filtering or st.query:
+            if pending_confirm is not None:
+                c_right = "[y] run inline  ·  [n/esc] cancel"
+                safe_put(stdscr, prompt_y, in_x, "▲ ", 2, curses.color_pair(C_RED) | curses.A_BOLD)
+                safe_put(stdscr, prompt_y, in_x + 2, pending_confirm["prompt"], max(6, in_w - disp_width(c_right) - 4), curses.color_pair(C_TEXT) | curses.A_BOLD)
+                if in_w > disp_width(c_right) + 12:
+                    safe_put(stdscr, prompt_y, in_x + in_w - disp_width(c_right), c_right, disp_width(c_right), curses.color_pair(C_RED) | curses.A_BOLD)
+            elif pending_input is not None:
+                i_right = "⏎ submit · esc cancel"
+                pfx = f"❯ {pending_input['label']}: "
+                pw = disp_width(pfx)
+                safe_put(stdscr, prompt_y, in_x, pfx, min(in_w, pw), curses.color_pair(C_CORAL) | curses.A_BOLD)
+                val_disp = pending_input["value"] + "▌"
+                avail = max(4, in_w - pw - disp_width(i_right) - 2)
+                if disp_width(val_disp) > avail:
+                    val_disp = val_disp[-(avail):]
+                safe_put(stdscr, prompt_y, in_x + pw, val_disp, avail, curses.color_pair(C_TEXT) | curses.A_BOLD)
+                if in_w > pw + disp_width(i_right) + 8:
+                    safe_put(stdscr, prompt_y, in_x + in_w - disp_width(i_right), i_right, disp_width(i_right), curses.color_pair(C_MUTED))
+            elif st.filtering or st.query:
                 safe_put(stdscr, prompt_y, in_x, "❯ /", 3, curses.color_pair(C_CORAL) | curses.A_BOLD)
                 q_disp = st.query + ("▌" if st.filtering else "")
                 match_txt = f"{len(selectable)} matches · esc clear · ⏎ run"
@@ -1911,6 +1989,35 @@ def tui_main(stdscr) -> None:
             if key == curses.KEY_RESIZE:
                 continue
 
+            if pending_confirm is not None:
+                if key in (ord("y"), ord("Y")):
+                    fn_run = pending_confirm["fn"]
+                    pending_confirm = None
+                    fn_run()
+                    focus = "right"
+                elif key in (ord("n"), ord("N"), 27):
+                    pending_confirm = None
+                continue
+
+            if pending_input is not None:
+                if key == 27:
+                    pending_input = None
+                elif key in (curses.KEY_ENTER, 10, 13):
+                    val = pending_input["value"]
+                    cb = pending_input["on_submit"]
+                    want_focus = pending_input.get("focus_right", True)
+                    pending_input = None
+                    cb(val)
+                    if want_focus:
+                        focus = "right"
+                elif key in (curses.KEY_BACKSPACE, 127, 8):
+                    pending_input["value"] = pending_input["value"][:-1]
+                elif key == 21:  # Ctrl+U clear
+                    pending_input["value"] = ""
+                elif 32 <= key <= 126:
+                    pending_input["value"] += chr(key)
+                continue
+
             if st.filtering:
                 if key == 27:
                     st.filtering = False
@@ -1919,7 +2026,12 @@ def tui_main(stdscr) -> None:
                 elif key in (curses.KEY_ENTER, 10, 13):
                     st.filtering = False
                     if cur_item is not None:
-                        if cur_item.get("inline"):
+                        if cur_item.get("input"):
+                            inp = cur_item["input"]
+                            pending_input = {"label": inp["label"], "value": inp.get("default", ""), "on_submit": inp["on_submit"], "focus_right": True}
+                        elif cur_item.get("confirm"):
+                            pending_confirm = {"prompt": cur_item["confirm"], "fn": cur_item["fn"]}
+                        elif cur_item.get("inline"):
                             cur_item["fn"]()
                             focus = "right"
                         else:
@@ -2159,11 +2271,17 @@ def tui_main(stdscr) -> None:
             elif key in (ord("d"), ord("D")):
                 st.no_delete = not st.no_delete
             elif key in (ord("n"), ord("N")):
-                val = edit_setting(stdscr, "SYNC_JOBS (e.g. 2 or 4)", st.sync_jobs, mouse_on)
-                if val.isdigit() and int(val) > 0:
-                    st.sync_jobs = val
+                def _set_jobs(v: str) -> None:
+                    v = v.strip()
+                    if v.isdigit() and int(v) > 0:
+                        st.sync_jobs = v
+                pending_input = {"label": "SYNC_JOBS", "value": st.sync_jobs, "on_submit": _set_jobs, "focus_right": False}
             elif key == ord("t"):
-                st.tag = edit_setting(stdscr, "Release TAG", st.tag, mouse_on)
+                def _set_tag(v: str) -> None:
+                    v = v.strip()
+                    if v:
+                        st.tag = v
+                pending_input = {"label": "Release TAG", "value": st.tag, "on_submit": _set_tag, "focus_right": False}
             elif key in (ord("g"), ord("G"), ord("T")):
                 st.theme_idx = (st.theme_idx + 1) % len(THEMES)
                 init_theme(st.theme_idx)
@@ -2176,7 +2294,12 @@ def tui_main(stdscr) -> None:
             elif key == ord("0"):
                 st.reset_steps()
             elif key in (curses.KEY_ENTER, 10, 13) and cur_item is not None:
-                if cur_item.get("inline"):
+                if cur_item.get("input"):
+                    inp = cur_item["input"]
+                    pending_input = {"label": inp["label"], "value": inp.get("default", ""), "on_submit": inp["on_submit"], "focus_right": True}
+                elif cur_item.get("confirm"):
+                    pending_confirm = {"prompt": cur_item["confirm"], "fn": cur_item["fn"]}
+                elif cur_item.get("inline"):
                     cur_item["fn"]()
                     focus = "right"
                 else:
