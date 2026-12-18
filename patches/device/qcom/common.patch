@@ -340,3 +340,17 @@ index 5643a473..2d61c0c2 100644
      libwifi-hal-qcom \
      sigma_dut \
      wpa_supplicant \
+diff --git a/vendor/init/init.aospa.perf.common.sh b/vendor/init/init.aospa.perf.common.sh
+--- a/vendor/init/init.aospa.perf.common.sh
++++ b/vendor/init/init.aospa.perf.common.sh
+@@ -9,7 +9,9 @@ function write_irq_affinity() {
+     # $1 = irq name
+     # $2 = cpu id
+     irq_dir="$(dirname /proc/irq/*/$1)"
+-    [ -d "$irq_dir" ] && echo $2 > "${irq_dir}/smp_affinity_list"
++    if [ -d "$irq_dir" ]; then
++        echo $2 > "${irq_dir}/smp_affinity_list"
++    fi
+ }
+ 
+ # IRQ Tuning

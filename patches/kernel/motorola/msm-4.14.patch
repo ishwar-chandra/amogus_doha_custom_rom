@@ -68,6 +68,31 @@ index 372e762..8e4d5a0 100644
  	if (retval) {
  		IPAERR("failed to send immediate command (err %d)\n", retval);
  		retval = -EFAULT;
+@@ -4088,18 +4103,22 @@
+ 	if (ipa3_q6_clean_q6_tables()) {
+ 		IPAERR("Failed to clean Q6 tables\n");
+ 		/*
+ 		 * Indicates IPA hardware is stalled, unexpected
+ 		 * hardware state.
+ 		 */
+-		BUG();
++		WARN_ON_ONCE(1);
++		IPA_ACTIVE_CLIENTS_DEC_SIMPLE();
++		return;
+ 	}
+ 	if (ipa3_q6_set_ex_path_to_apps()) {
+ 		IPAERR("Failed to redirect exceptions to APPS\n");
+ 		/*
+ 		 * Indicates IPA hardware is stalled, unexpected
+ 		 * hardware state.
+ 		 */
+-		BUG();
++		WARN_ON_ONCE(1);
++		IPA_ACTIVE_CLIENTS_DEC_SIMPLE();
++		return;
+ 	}
+ 	/* Remove delay from Q6 PRODs to avoid pending descriptors
+ 	 * on pipe reset procedure
 diff --git a/drivers/platform/msm/ipa/ipa_v3/ipa_nat.c b/drivers/platform/msm/ipa/ipa_v3/ipa_nat.c
 index 0976f34..670fb89 100644
 --- a/drivers/platform/msm/ipa/ipa_v3/ipa_nat.c

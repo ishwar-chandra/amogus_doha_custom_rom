@@ -11,6 +11,29 @@ GitHub release notes.
 Fixes from the 2026-12-18 bugreport (`bugreport-doha-CP2A.260605.016-2026-12-18-00-34-52.zip`,
 captured on the 2026-12-09 build after a `kernel_panic` reboot during USB tethering).
 
+- **Kernel IPA SSR `BUG()` guard (`ipa.c`).** Replaced both `BUG()` calls in
+  `ipa3_q6_pre_shutdown_cleanup()` (`drivers/platform/msm/ipa/ipa_v3/ipa.c` in
+  `patches/kernel/motorola/msm-4.14.patch`) with `WARN_ON_ONCE(1)`,
+  `IPA_ACTIVE_CLIENTS_DEC_SIMPLE()`, and an early `return` so a stalled Q6/IPA
+  never hard-panics the kernel. Also stopped orphaned `vendor.ipacm-diag`
+  alongside `vendor.ipacm`.
+- **`dumpstate` kernel-4.14 `pidfd_open` `ENOSYS` fallback.** Added
+  `patches/frameworks/native.patch` (`cmds/dumpstate/DumpstateUtil.cpp`) so
+  `waitpid_with_timeout()` falls back to `waitpid(..., WNOHANG)` polling when
+  `pidfd_open(2)` returns `ENOSYS`, eliminating bugreport `could not kill command
+  ... even with SIGKILL` failures.
+- **Post-boot `schedutil` & `init.aospa.perf.common.sh` fixes.** Moved
+  `schedutil` rate-limit writes in `init.amogus.rc` from `sys.boot_completed=1`
+  to `vendor.post_boot.parsed=1` so `init.qcom.post_boot.sh` no longer resets
+  `up_rate_limit_us` back to `0`. Fixed `write_irq_affinity()` in
+  `device/qcom/common/vendor/init/init.aospa.perf.common.sh` so missing legacy
+  `MDSS` IRQs on `doha` don't cause the script to exit `1`.
+- **Manifest & build-kit updates.** Tracked `crdroidandroid/android_system_security`
+  and `crdroidandroid/android_external_rust_crates_openssl` in `default.xml` and
+  `snippets/crdroid.xml`; added clang prebuilts sync auto-heal in `build.sh`;
+  added `--test`/`--release`/`stop` and `SYNC_JOBS=4` default in
+  `tools/gcp-build.sh`; added Drive passphrase backup/auto-recovery, `reset`,
+  and `--latest 1` in `tools/drive-backup.sh`.
 - **Legacy IPA hardware tether offload disabled (`vendor.ipacm`).** Active
   HIDL 1.0 tether offload (`tetheroffload.control@1.0`) under Android 17
   triggered modem IPA asserts (`ipa_hal.c:2393`, `IRQ_STTS: 0x01812080`)

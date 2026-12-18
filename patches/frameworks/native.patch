@@ -1,0 +1,43 @@
+diff --git a/cmds/dumpstate/DumpstateUtil.cpp b/cmds/dumpstate/DumpstateUtil.cpp
+--- a/cmds/dumpstate/DumpstateUtil.cpp
++++ b/cmds/dumpstate/DumpstateUtil.cpp
+@@ -112,6 +112,39 @@ static bool waitpid_with_timeout(
+             // all is well.
+             status->exited = true;
+             return true;
++        } else if (errno == ENOSYS) {
++            // Fallback for kernels < 5.3 (e.g. msm-4.14) without pidfd_open(2).
++            int elapsed_ms = 0;
++            int wstatus = 0;
++            while (true) {
++                pid_t ret;
++                do {
++                    ret = waitpid(pid, &wstatus, WNOHANG);
++                } while (ret < 0 && errno == EINTR);
++                if (ret == pid) {
++                    if (WIFEXITED(wstatus)) {
++                        status->exited = true;
++                        status->exit_code_or_signal = WEXITSTATUS(wstatus);
++                        return true;
++                    }
++                    if (WIFSIGNALED(wstatus)) {
++                        status->exited = false;
++                        status->exit_code_or_signal = WTERMSIG(wstatus);
++                        return ret_on_signal;
++                    }
++                } else if (ret < 0) {
++                    if (errno == ECHILD) {
++                        status->exited = true;
++                        return true;
++                    }
++                    return false;
++                }
++                if (timeout_ms >= 0 && elapsed_ms >= timeout_ms) {
++                    return false;
++                }
++                usleep(10 * 1000);
++                elapsed_ms += 10;
++            }
+         } else {
+             // Based on above, fd should not be equal to `ESRCH`, so any negative
+             // value here is an error.
