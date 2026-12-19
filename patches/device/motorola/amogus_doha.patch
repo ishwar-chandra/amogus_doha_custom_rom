@@ -328,7 +328,7 @@ new file mode 100644
 index 0000000..8a22d4b
 --- /dev/null
 +++ b/dolby/Android.bp
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,22 @@
 +// DaxUI with the in-app power button and live icon repaint fixed.
 +//
 +// Patches applied to classes.dex over vendor/motorola-dolby DaxUI.apk:
