@@ -748,236 +748,7 @@ REMOTE
 # create/delete never log in (and create is the first call on a fresh VM, so
 # there is no metadata to read yet); everything that talks to the VM does.
 case "${1:-}" in
-  setup|build|state|stop|verify|release|ota|att|logs|ssh|fetch|finish|auto-finish|delete|pipeline|pipeline-logs|validate)
-  NAME=${NAME:-crdroid-build}
-  TAG=${TAG:-crdroid-$(date +%Y%m%d)}
-  OTA_REPO=${OTA_REPO:-ishwar-chandra/amogus_doha_custom_rom}
-  OTA_BRANCH=${OTA_BRANCH:-$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo restructuring)}
-  BACKUP_REMOTE=${BACKUP_REMOTE:-gdrive:doha-backup/crdroid-17.0}
-  RCLONE_CONF=${RCLONE_CONF:-$HOME/.config/rclone/rclone.conf}
-  TOK=$(read_token 2>/dev/null || true)
-
-  echo "============================================================"
-  echo "  PIPELINE VERIFICATION & VALIDATION"
-  echo "  Tag: $TAG  |  Repo: $OTA_REPO ($OTA_BRANCH)  |  VM: $NAME"
-  echo "============================================================"
-
-  pass=0; warn=0; fail=0; running=0
-  ok()   { pass=$((pass + 1)); printf '  [PASS] %s\n' "$1"; }
-  wrn()  { warn=$((warn + 1)); printf '  [WARN] %s\n' "$1"; }
-  bad()  { fail=$((fail + 1)); printf '  [FAIL] %s\n' "$1"; }
-
-  echo ""
-  echo "1. GCP VM & Pipeline State"
-  vm_st=$(instance_status 2>/dev/null || echo MISSING)
-  if [ "$vm_st" = RUNNING ]; then
-    resolve_vuser 2>/dev/null || true
-    VM="${VUSER:+$VUSER@}$NAME"
-    ok "VM '$NAME' is RUNNING ($ZONE)"
-    vm_out=$(gcloud_ compute ssh "$VM" --command '
-      echo "TMUX=$(tmux ls -F "#{session_name}" 2>/dev/null | tr "\n" "," | sed "s/,$//")"
-      [ -f "$HOME/pipeline.exit" ] && echo "PEXIT=$(cat "$HOME/pipeline.exit" 2>/dev/null)" || echo "PEXIT=none"
-      [ -f "$HOME/build.exit" ] && echo "BEXIT=$(cat "$HOME/build.exit" 2>/dev/null)" || echo "BEXIT=none"
-      [ -f "$HOME/build.prop.standard" ] && echo "STD_PROP=yes" || echo "STD_PROP=no"
-      [ -f "$HOME/build.prop.debloat" ] && echo "DEB_PROP=yes" || echo "DEB_PROP=no"
-      if [ -d /mnt/build/zips ]; then
-        ls -lh /mnt/build/zips 2>/dev/null | tail -n +2 | sed "s/^/ZIP: /"
-      fi
-      if [ -f "$HOME/doha-pipeline.log" ]; then
-        tail -n 3 "$HOME/doha-pipeline.log" | sed "s/^/LOG: /"
-      fi
-    ' 2>/dev/null || true)
-    tmux_s=$(printf '%s\n' "$vm_out" | sed -n 's/^TMUX=//p' | head -n 1)
-    pexit=$(printf '%s\n' "$vm_out" | sed -n 's/^PEXIT=//p' | head -n 1)
-    bexit=$(printf '%s\n' "$vm_out" | sed -n 's/^BEXIT=//p' | head -n 1)
-    std_p=$(printf '%s\n' "$vm_out" | sed -n 's/^STD_PROP=//p' | head -n 1)
-    deb_p=$(printf '%s\n' "$vm_out" | sed -n 's/^DEB_PROP=//p' | head -n 1)
-    if printf '%s' ",$tmux_s," | grep -Eq ',(pipeline|doha|backup),'; then
-      running=1
-      wrn "Active tmux session(s) still running: $tmux_s"
-    else
-      ok "No active pipeline/build tmux sessions (idle/finished)"
-    fi
-    case "$pexit" in
-      0) ok "pipeline.exit = 0 (succeeded)" ;;
-      none) [ "$running" = 1 ] && wrn "pipeline.exit not written yet (in progress)" || wrn "No ~/pipeline.exit found" ;;
-      *) bad "pipeline.exit = $pexit (pipeline failed)" ;;
-    esac
-    [ "$std_p" = yes ] && ok "Standard build.prop present on VM" || wrn "Standard build.prop missing on VM"
-    [ "$deb_p" = yes ] && ok "Debloat build.prop present on VM" || wrn "Debloat build.prop missing on VM"
-    printf '%s\n' "$vm_out" | grep '^ZIP: ' | sed 's/^ZIP: /         /' || true
-    printf '%s\n' "$vm_out" | grep '^LOG: ' | sed 's/^LOG: /         /' || true
-  else
-    ok "VM '$NAME' status: $vm_st (expected after Stage 5 auto-delete)"
-  fi
-
-  echo ""
-  echo "2. GitHub Release & OTA Cross-Validation"
-  py_res=$(TAG="$TAG" OTA_REPO="$OTA_REPO" OTA_BRANCH="$OTA_BRANCH" GH_TOK="$TOK" python3 - << 'PYEOF'
-import os, json, re, base64, urllib.request, urllib.error
-
-tag = os.environ["TAG"]
-repo = os.environ["OTA_REPO"]
-branch = os.environ["OTA_BRANCH"]
-tok = os.environ.get("GH_TOK", "").strip()
-
-headers = {"Accept": "application/vnd.github+json", "User-Agent": "doha-validator"}
-if tok:
-    headers["Authorization"] = f"Bearer {tok}"
-
-def gh_get(url):
-    req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as e:
-        return e.code, None
-    except Exception as e:
-        return -1, str(e)
-
-p = w = f = 0
-def emit(kind, msg):
-    global p, w, f
-    if kind == "PASS": p += 1
-    elif kind == "WARN": w += 1
-    else: f += 1
-    print(f"  [{kind}] {msg}")
-
-code, rel = gh_get(f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
-assets = {}
-if code == 200 and isinstance(rel, dict):
-    draft = rel.get("draft", False)
-    if draft:
-        emit("FAIL", f"GitHub Release '{tag}' is still a DRAFT")
-    else:
-        emit("PASS", f"GitHub Release '{tag}' published ({len(rel.get('assets', []))} assets)")
-    for a in rel.get("assets", []):
-        assets[a["name"]] = (int(a.get("size", 0)), a.get("browser_download_url", ""))
-    std_zips = sorted(n for n in assets if n.endswith(".zip") and "debloat" not in n.lower() and "adbkey" not in n.lower())
-    deb_zips = sorted(n for n in assets if n.endswith(".zip") and "debloat" in n.lower() and "adbkey" not in n.lower())
-    latest_std = std_zips[-1] if std_zips else ""
-    latest_deb = deb_zips[-1] if deb_zips else ""
-    if latest_std:
-        sz = assets[latest_std][0]
-        if sz >= 500 * 1024 * 1024:
-            emit("PASS", f"Standard zip: {latest_std} ({sz / (1024*1024):.1f} MiB)")
-        else:
-            emit("FAIL", f"Standard zip too small: {latest_std} ({sz / (1024*1024):.1f} MiB)")
-    else:
-        emit("FAIL", f"Standard zip missing from release '{tag}'")
-    if latest_deb:
-        sz = assets[latest_deb][0]
-        if sz >= 400 * 1024 * 1024:
-            emit("PASS", f"Debloat zip:  {latest_deb} ({sz / (1024*1024):.1f} MiB)")
-        else:
-            emit("FAIL", f"Debloat zip too small: {latest_deb} ({sz / (1024*1024):.1f} MiB)")
-    else:
-        emit("FAIL", f"Debloat zip missing from release '{tag}'")
-    for img in ("boot", "dtbo", "vbmeta"):
-        candidates = []
-        if latest_std:
-            candidates.append(f"{latest_std[:-4]}-{img}.img")
-        if latest_deb:
-            candidates.append(f"{latest_deb[:-4]}-{img}.img")
-        candidates.append(f"{img}.img")
-        matched = [c for c in candidates if c in assets and assets[c][0] > 0]
-        if not matched:
-            matched = sorted(n for n in assets if n.endswith(f"-{img}.img") and assets[n][0] > 0)
-        if matched:
-            best = matched[0]
-            emit("PASS", f"Image asset:  {best} ({assets[best][0] / (1024*1024):.2f} MiB)")
-        else:
-            emit("FAIL", f"Image asset missing or empty: {img}.img")
-elif code == 404:
-    emit("FAIL", f"GitHub Release '{tag}' not found in {repo}")
-else:
-    emit("FAIL", f"GitHub Release API check failed (HTTP {code})")
-
-print("")
-print("3. OTA Feeds (GitHub " + branch + ")")
-for ch in ("standard", "debloat"):
-    c2, obj = gh_get(f"https://api.github.com/repos/{repo}/contents/ota/{ch}/doha.json?ref={branch}")
-    if c2 != 200 or not isinstance(obj, dict) or "content" not in obj:
-        emit("FAIL", f"ota/{ch}/doha.json missing on {branch} (HTTP {c2})")
-        continue
-    try:
-        raw = base64.b64decode(obj["content"]).decode("utf-8")
-        data = json.loads(raw)
-        entry = data["response"][0] if isinstance(data.get("response"), list) and data["response"] else data
-    except Exception as exc:
-        emit("FAIL", f"ota/{ch}/doha.json invalid JSON: {exc}")
-        continue
-    fn = str(entry.get("filename", ""))
-    dl = str(entry.get("download", ""))
-    sha = str(entry.get("sha256") or entry.get("md5") or "")
-    sz = int(entry.get("size", 0) or 0)
-    ts = int(entry.get("timestamp", 0) or 0)
-    if not (fn and dl and sha and sz > 0 and ts > 0):
-        emit("FAIL", f"ota/{ch}/doha.json missing required fields (filename/download/hash/size/timestamp)")
-        continue
-    if tag not in dl:
-        emit("FAIL", f"ota/{ch}/doha.json download URL does not reference tag '{tag}'")
-    elif fn in assets and assets[fn][0] == sz:
-        emit("PASS", f"ota/{ch}/doha.json matches release asset '{fn}' ({sz} bytes, hash OK)")
-    elif fn in assets:
-        emit("FAIL", f"ota/{ch}/doha.json size mismatch: OTA={sz} vs Release={assets[fn][0]}")
-    else:
-        emit("FAIL", f"ota/{ch}/doha.json references '{fn}' not found in release '{tag}'")
-
-    c3, cl_obj = gh_get(f"https://api.github.com/repos/{repo}/contents/ota/{ch}/doha_changelog.txt?ref={branch}")
-    if c3 == 200 and isinstance(cl_obj, dict) and cl_obj.get("size", 0) > 0:
-        emit("PASS", f"ota/{ch}/doha_changelog.txt present ({cl_obj['size']} bytes)")
-    else:
-        emit("WARN", f"ota/{ch}/doha_changelog.txt missing or empty")
-
-print(f"__COUNTS__ {p} {w} {f}")
-PYEOF
-  )
-  printf '%s\n' "$py_res" | grep -v '^__COUNTS__'
-  counts=$(printf '%s\n' "$py_res" | sed -n 's/^__COUNTS__ //p' | tail -n 1)
-  if [ -n "$counts" ]; then
-    set -- $counts
-    pass=$((pass + ${1:-0}))
-    warn=$((warn + ${2:-0}))
-    fail=$((fail + ${3:-0}))
-  fi
-
-  echo ""
-  echo "4. Google Drive Restic Backup"
-  if command -v rclone >/dev/null 2>&1 && [ -f "$RCLONE_CONF" ]; then
-    if rclone --config "$RCLONE_CONF" lsf "$BACKUP_REMOTE/restic-pass.txt" >/dev/null 2>&1; then
-      ok "Drive passphrase backup present ($BACKUP_REMOTE/restic-pass.txt)"
-    else
-      wrn "restic-pass.txt not found at $BACKUP_REMOTE"
-    fi
-    snap_line=$(rclone --config "$RCLONE_CONF" lsl "$BACKUP_REMOTE/restic/snapshots" 2>/dev/null | sort -k2,3 | tail -n 1 || true)
-    if [ -n "$snap_line" ]; then
-      ok "Latest Drive restic snapshot: $(printf '%s' "$snap_line" | awk '{print $2, $3, substr($4,1,8)}')"
-    else
-      bad "No restic snapshots found under $BACKUP_REMOTE/restic/snapshots"
-    fi
-  else
-    wrn "Local rclone/config not found — skipped Drive snapshot check"
-  fi
-
-  echo ""
-  echo "============================================================"
-  echo "  SUMMARY: PASS=$pass  WARN=$warn  FAIL=$fail"
-  if [ "$running" = 1 ]; then
-    echo "  STATUS:  ✳ PIPELINE STILL IN PROGRESS (check Pipeline Logs)"
-    echo "============================================================"
-    exit 0
-  elif [ "$fail" -eq 0 ]; then
-    echo "  STATUS:  ✓ VERIFIED & VALIDATED — READY TO FLASH"
-    echo "============================================================"
-    exit 0
-  else
-    echo "  STATUS:  ✕ VALIDATION FAILED ($fail issue(s) need attention)"
-    echo "============================================================"
-    exit 1
-  fi ;;
-
-pipeline-stop)
+  setup|build|state|stop|verify|release|ota|att|logs|ssh|fetch|finish|auto-finish|delete|pipeline|pipeline-logs|pipeline-stop)
     resolve_instance; resolve_vuser ;;
   create|build-both|validate)
     # create/build-both may run on a fresh project, so default name and zone.
@@ -1604,6 +1375,236 @@ build-both)
   DEBLOAT=1 "$0" build
   DEBLOAT=1 "$0" finish
   echo "both variants built from one VM, released under $TAG" ;;
+
+validate)
+  NAME=${NAME:-crdroid-build}
+  TAG=${TAG:-crdroid-$(date +%Y%m%d)}
+  OTA_REPO=${OTA_REPO:-ishwar-chandra/amogus_doha_custom_rom}
+  OTA_BRANCH=${OTA_BRANCH:-$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo restructuring)}
+  BACKUP_REMOTE=${BACKUP_REMOTE:-gdrive:doha-backup/crdroid-17.0}
+  RCLONE_CONF=${RCLONE_CONF:-$HOME/.config/rclone/rclone.conf}
+  TOK=$(read_token 2>/dev/null || true)
+
+  echo "============================================================"
+  echo "  PIPELINE VERIFICATION & VALIDATION"
+  echo "  Tag: $TAG  |  Repo: $OTA_REPO ($OTA_BRANCH)  |  VM: $NAME"
+  echo "============================================================"
+
+  pass=0; warn=0; fail=0; running=0
+  ok()   { pass=$((pass + 1)); printf '  [PASS] %s\n' "$1"; }
+  wrn()  { warn=$((warn + 1)); printf '  [WARN] %s\n' "$1"; }
+  bad()  { fail=$((fail + 1)); printf '  [FAIL] %s\n' "$1"; }
+
+  echo ""
+  echo "1. GCP VM & Pipeline State"
+  vm_st=$(instance_status 2>/dev/null || echo MISSING)
+  if [ "$vm_st" = RUNNING ]; then
+    resolve_vuser 2>/dev/null || true
+    VM="${VUSER:+$VUSER@}$NAME"
+    ok "VM '$NAME' is RUNNING ($ZONE)"
+    vm_out=$(gcloud_ compute ssh "$VM" --command '
+      echo "TMUX=$(tmux ls -F "#{session_name}" 2>/dev/null | tr "\n" "," | sed "s/,$//")"
+      [ -f "$HOME/pipeline.exit" ] && echo "PEXIT=$(cat "$HOME/pipeline.exit" 2>/dev/null)" || echo "PEXIT=none"
+      [ -f "$HOME/build.exit" ] && echo "BEXIT=$(cat "$HOME/build.exit" 2>/dev/null)" || echo "BEXIT=none"
+      [ -f "$HOME/build.prop.standard" ] && echo "STD_PROP=yes" || echo "STD_PROP=no"
+      [ -f "$HOME/build.prop.debloat" ] && echo "DEB_PROP=yes" || echo "DEB_PROP=no"
+      if [ -d /mnt/build/zips ]; then
+        ls -lh /mnt/build/zips 2>/dev/null | tail -n +2 | sed "s/^/ZIP: /"
+      fi
+      if [ -f "$HOME/doha-pipeline.log" ]; then
+        tail -n 3 "$HOME/doha-pipeline.log" | sed "s/^/LOG: /"
+      fi
+    ' 2>/dev/null || true)
+    tmux_s=$(printf '%s\n' "$vm_out" | sed -n 's/^TMUX=//p' | head -n 1)
+    pexit=$(printf '%s\n' "$vm_out" | sed -n 's/^PEXIT=//p' | head -n 1)
+    bexit=$(printf '%s\n' "$vm_out" | sed -n 's/^BEXIT=//p' | head -n 1)
+    std_p=$(printf '%s\n' "$vm_out" | sed -n 's/^STD_PROP=//p' | head -n 1)
+    deb_p=$(printf '%s\n' "$vm_out" | sed -n 's/^DEB_PROP=//p' | head -n 1)
+    if printf '%s' ",$tmux_s," | grep -Eq ',(pipeline|doha|backup),'; then
+      running=1
+      wrn "Active tmux session(s) still running: $tmux_s"
+    else
+      ok "No active pipeline/build tmux sessions (idle/finished)"
+    fi
+    case "$pexit" in
+      0) ok "pipeline.exit = 0 (succeeded)" ;;
+      none) [ "$running" = 1 ] && wrn "pipeline.exit not written yet (in progress)" || wrn "No ~/pipeline.exit found" ;;
+      *) bad "pipeline.exit = $pexit (pipeline failed)" ;;
+    esac
+    [ "$std_p" = yes ] && ok "Standard build.prop present on VM" || wrn "Standard build.prop missing on VM"
+    [ "$deb_p" = yes ] && ok "Debloat build.prop present on VM" || wrn "Debloat build.prop missing on VM"
+    printf '%s\n' "$vm_out" | grep '^ZIP: ' | sed 's/^ZIP: /         /' || true
+    printf '%s\n' "$vm_out" | grep '^LOG: ' | sed 's/^LOG: /         /' || true
+  else
+    ok "VM '$NAME' status: $vm_st (expected after Stage 5 auto-delete)"
+  fi
+
+  echo ""
+  echo "2. GitHub Release & OTA Cross-Validation"
+  py_res=$(TAG="$TAG" OTA_REPO="$OTA_REPO" OTA_BRANCH="$OTA_BRANCH" GH_TOK="$TOK" python3 - << 'PYEOF'
+import os, json, re, base64, urllib.request, urllib.error
+
+tag = os.environ["TAG"]
+repo = os.environ["OTA_REPO"]
+branch = os.environ["OTA_BRANCH"]
+tok = os.environ.get("GH_TOK", "").strip()
+
+headers = {"Accept": "application/vnd.github+json", "User-Agent": "doha-validator"}
+if tok:
+    headers["Authorization"] = f"Bearer {tok}"
+
+def gh_get(url):
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except Exception as e:
+        return -1, str(e)
+
+p = w = f = 0
+def emit(kind, msg):
+    global p, w, f
+    if kind == "PASS": p += 1
+    elif kind == "WARN": w += 1
+    else: f += 1
+    print(f"  [{kind}] {msg}")
+
+code, rel = gh_get(f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
+assets = {}
+if code == 200 and isinstance(rel, dict):
+    draft = rel.get("draft", False)
+    if draft:
+        emit("FAIL", f"GitHub Release '{tag}' is still a DRAFT")
+    else:
+        emit("PASS", f"GitHub Release '{tag}' published ({len(rel.get('assets', []))} assets)")
+    for a in rel.get("assets", []):
+        assets[a["name"]] = (int(a.get("size", 0)), a.get("browser_download_url", ""))
+    std_zips = sorted(n for n in assets if n.endswith(".zip") and "debloat" not in n.lower() and "adbkey" not in n.lower())
+    deb_zips = sorted(n for n in assets if n.endswith(".zip") and "debloat" in n.lower() and "adbkey" not in n.lower())
+    latest_std = std_zips[-1] if std_zips else ""
+    latest_deb = deb_zips[-1] if deb_zips else ""
+    if latest_std:
+        sz = assets[latest_std][0]
+        if sz >= 500 * 1024 * 1024:
+            emit("PASS", f"Standard zip: {latest_std} ({sz / (1024*1024):.1f} MiB)")
+        else:
+            emit("FAIL", f"Standard zip too small: {latest_std} ({sz / (1024*1024):.1f} MiB)")
+    else:
+        emit("FAIL", f"Standard zip missing from release '{tag}'")
+    if latest_deb:
+        sz = assets[latest_deb][0]
+        if sz >= 400 * 1024 * 1024:
+            emit("PASS", f"Debloat zip:  {latest_deb} ({sz / (1024*1024):.1f} MiB)")
+        else:
+            emit("FAIL", f"Debloat zip too small: {latest_deb} ({sz / (1024*1024):.1f} MiB)")
+    else:
+        emit("FAIL", f"Debloat zip missing from release '{tag}'")
+    for img in ("boot", "dtbo", "vbmeta"):
+        candidates = []
+        if latest_std:
+            candidates.append(f"{latest_std[:-4]}-{img}.img")
+        if latest_deb:
+            candidates.append(f"{latest_deb[:-4]}-{img}.img")
+        candidates.append(f"{img}.img")
+        matched = [c for c in candidates if c in assets and assets[c][0] > 0]
+        if not matched:
+            matched = sorted(n for n in assets if n.endswith(f"-{img}.img") and assets[n][0] > 0)
+        if matched:
+            best = matched[0]
+            emit("PASS", f"Image asset:  {best} ({assets[best][0] / (1024*1024):.2f} MiB)")
+        else:
+            emit("FAIL", f"Image asset missing or empty: {img}.img")
+elif code == 404:
+    emit("FAIL", f"GitHub Release '{tag}' not found in {repo}")
+else:
+    emit("FAIL", f"GitHub Release API check failed (HTTP {code})")
+
+print("")
+print("3. OTA Feeds (GitHub " + branch + ")")
+for ch in ("standard", "debloat"):
+    c2, obj = gh_get(f"https://api.github.com/repos/{repo}/contents/ota/{ch}/doha.json?ref={branch}")
+    if c2 != 200 or not isinstance(obj, dict) or "content" not in obj:
+        emit("FAIL", f"ota/{ch}/doha.json missing on {branch} (HTTP {c2})")
+        continue
+    try:
+        raw = base64.b64decode(obj["content"]).decode("utf-8")
+        data = json.loads(raw)
+        entry = data["response"][0] if isinstance(data.get("response"), list) and data["response"] else data
+    except Exception as exc:
+        emit("FAIL", f"ota/{ch}/doha.json invalid JSON: {exc}")
+        continue
+    fn = str(entry.get("filename", ""))
+    dl = str(entry.get("download", ""))
+    sha = str(entry.get("sha256") or entry.get("md5") or "")
+    sz = int(entry.get("size", 0) or 0)
+    ts = int(entry.get("timestamp", 0) or 0)
+    if not (fn and dl and sha and sz > 0 and ts > 0):
+        emit("FAIL", f"ota/{ch}/doha.json missing required fields (filename/download/hash/size/timestamp)")
+        continue
+    if tag not in dl:
+        emit("FAIL", f"ota/{ch}/doha.json download URL does not reference tag '{tag}'")
+    elif fn in assets and assets[fn][0] == sz:
+        emit("PASS", f"ota/{ch}/doha.json matches release asset '{fn}' ({sz} bytes, hash OK)")
+    elif fn in assets:
+        emit("FAIL", f"ota/{ch}/doha.json size mismatch: OTA={sz} vs Release={assets[fn][0]}")
+    else:
+        emit("FAIL", f"ota/{ch}/doha.json references '{fn}' not found in release '{tag}'")
+
+    c3, cl_obj = gh_get(f"https://api.github.com/repos/{repo}/contents/ota/{ch}/doha_changelog.txt?ref={branch}")
+    if c3 == 200 and isinstance(cl_obj, dict) and cl_obj.get("size", 0) > 0:
+        emit("PASS", f"ota/{ch}/doha_changelog.txt present ({cl_obj['size']} bytes)")
+    else:
+        emit("WARN", f"ota/{ch}/doha_changelog.txt missing or empty")
+
+print(f"__COUNTS__ {p} {w} {f}")
+PYEOF
+  )
+  printf '%s\n' "$py_res" | grep -v '^__COUNTS__'
+  counts=$(printf '%s\n' "$py_res" | sed -n 's/^__COUNTS__ //p' | tail -n 1)
+  if [ -n "$counts" ]; then
+    set -- $counts
+    pass=$((pass + ${1:-0}))
+    warn=$((warn + ${2:-0}))
+    fail=$((fail + ${3:-0}))
+  fi
+
+  echo ""
+  echo "4. Google Drive Restic Backup"
+  if command -v rclone >/dev/null 2>&1 && [ -f "$RCLONE_CONF" ]; then
+    if rclone --config "$RCLONE_CONF" lsf "$BACKUP_REMOTE/restic-pass.txt" >/dev/null 2>&1; then
+      ok "Drive passphrase backup present ($BACKUP_REMOTE/restic-pass.txt)"
+    else
+      wrn "restic-pass.txt not found at $BACKUP_REMOTE"
+    fi
+    snap_line=$(rclone --config "$RCLONE_CONF" lsl "$BACKUP_REMOTE/restic/snapshots" 2>/dev/null | sort -k2,3 | tail -n 1 || true)
+    if [ -n "$snap_line" ]; then
+      ok "Latest Drive restic snapshot: $(printf '%s' "$snap_line" | awk '{print $2, $3, substr($4,1,8)}')"
+    else
+      bad "No restic snapshots found under $BACKUP_REMOTE/restic/snapshots"
+    fi
+  else
+    wrn "Local rclone/config not found — skipped Drive snapshot check"
+  fi
+
+  echo ""
+  echo "============================================================"
+  echo "  SUMMARY: PASS=$pass  WARN=$warn  FAIL=$fail"
+  if [ "$running" = 1 ]; then
+    echo "  STATUS:  ✳ PIPELINE STILL IN PROGRESS (check Pipeline Logs)"
+    echo "============================================================"
+    exit 0
+  elif [ "$fail" -eq 0 ]; then
+    echo "  STATUS:  ✓ VERIFIED & VALIDATED — READY TO FLASH"
+    echo "============================================================"
+    exit 0
+  else
+    echo "  STATUS:  ✕ VALIDATION FAILED ($fail issue(s) need attention)"
+    echo "============================================================"
+    exit 1
+  fi ;;
+
 
 *)      sed -n '2,26p' "$0"; exit 1 ;;
 esac
