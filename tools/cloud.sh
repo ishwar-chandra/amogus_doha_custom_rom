@@ -973,7 +973,7 @@ release_notes() {
   local fs_note gapps_note
   if [ "$BRANCH" = "erofs" ]; then
     local ng_name
-    ng_name=$(sed -n 's/.*"\(NikGapps-[^"]*\.zip\)".*/\1/p' "$MANIFEST/tools/studio.py" 2>/dev/null | head -1)
+    ng_name=$(sed -n 's/.*from \(NikGapps-[^ ]*\.zip\).*/\1/p' "$SRC/vendor/nikgapps/nikgapps.mk" 2>/dev/null | head -1)
     fs_note="All 3 variants use **EROFS** for \`/system\` and \`/vendor\`: Standard (baked NikGapps), Debloat (baked NikGapps), and Vanilla (no GApps)."
     gapps_note="**Standard** and **Debloat** already include official crDroid NikGapps (\`${ng_name:-NikGapps-crdroid-official-arm64}\`) baked into EROFS \`/system\`—do **not** sideload GApps on top. **Vanilla** ships no Google apps."
   else
