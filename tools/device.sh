@@ -212,7 +212,7 @@ HERE=$(cd "$TOOLS_DIR" && pwd)
 DIR=${DIR:-$HERE/../gcp-out}
 RESOLVED=$(cd "$DIR" 2>/dev/null && pwd) || {
   err "no such directory: $DIR"
-  note "pull a build first: tools/gcp-build.sh fetch"
+  note "pull a build first: tools/cloud.sh fetch"
   exit 1
 }
 DIR=$RESOLVED
@@ -273,7 +273,7 @@ menu() {
     esac
     printf '      %s%s · %s · %s%s\n' "$DIM" "$badge" "${S_SIZE[$i]}" "${S_TIME[$i]}" "$R" >&2
   done
-  [ ${#S_NAME[@]} -eq 0 ] && printf '  %s(none — pull a build first: tools/gcp-build.sh fetch)%s\n' "$DIM" "$R" >&2
+  [ ${#S_NAME[@]} -eq 0 ] && printf '  %s(none — pull a build first: tools/cloud.sh fetch)%s\n' "$DIM" "$R" >&2
   return 0
 }
 
