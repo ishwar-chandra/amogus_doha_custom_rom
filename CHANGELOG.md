@@ -6,7 +6,34 @@ in-tree device `amogus_doha`), maintained by **Ishwar Chandra**
 the date in the heading is what `tools/gcp-build.sh release` matches to fill the
 GitHub release notes.
 
-## 2026-12-18 (unreleased)
+## 2026-12-19
+
+Fixes from the 2026-12-18 build bugreport (`bugreport-doha-CP2A.260605.016-2026-12-19-03-26-34.zip`).
+
+- **Hotspot, USB Tethering, VPN & Settings ANRs (`init.amogus.rc`).** Removed
+  the `stop vendor.ipacm` and `stop vendor.ipacm-diag` triggers (which deadlocked
+  `OffloadHalHidlImpl` and `"android.tethering"`, breaking Hotspot/USB tethering
+  and causing 3x Settings ANRs) and removed `net.ipv4.conf.all.rp_filter=1`
+  (which broke Android multi-table policy routing for VPNs and tethering). Kernel
+  IPA SSR guards in `ipa.c` and `ipa_nat.c` remain active.
+- **UI responsiveness & memory pressure (`init.amogus.rc`, `amogus_defconfig`).**
+  Reverted `vm.min_free_kbytes` from `32768` back to `16384`, removed the
+  `schedutil` rate-limit overrides, and dropped `CONFIG_SLAB_FREELIST_RANDOM`,
+  `CONFIG_SLAB_FREELIST_HARDENED`, and `CONFIG_HARDENED_USERCOPY` to eliminate
+  `kswapd0` thrashing and LMKD kills while keeping zero-overhead hardening and
+  `page-cluster=0`.
+- **Dolby Atmos HAL crash loop (`sepolicy/vendor/dolby.te`).** Added missing
+  reverse `binder_call(hal_dms_default, platform_app)` and
+  `binder_call(hal_dms_default, platform_app_36)` rules to stop `dms@2.0-service`
+  `SIGABRT` crashes.
+- **SELinux & `vendor_init` cleanup (`doha_fixes.te`, `init.amogus.rc`).**
+  Silenced `vendor_ims`, `vendor_sensors_qti`, and `vendor_hal_rcsservice`
+  `vendor_diag_device` audit spam via `dontaudit`, and removed 4 Treble-denied
+  `vendor_init` sysctl writes already handled by AOSP `init.rc`.
+- **Build tooling (`tools/gcp-build.sh`).** Fixed misplaced `validate)` case arm
+  so `setup`/`build`/`pipeline` dispatch properly.
+
+## 2026-12-18
 
 Fixes from the 2026-12-18 bugreport (`bugreport-doha-CP2A.260605.016-2026-12-18-00-34-52.zip`,
 captured on the 2026-12-09 build after a `kernel_panic` reboot during USB tethering).
