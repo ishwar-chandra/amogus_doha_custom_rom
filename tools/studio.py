@@ -1,4 +1,33 @@
 #!/usr/bin/env python3
+"""amogus_doha Studio — unified interactive TUI & Python CLI utilities.
+
+Usage:
+  python3 tools/studio.py                         Launch interactive TUI
+  python3 tools/studio.py --check-patches         Audit patches/**/*.patch hunk headers
+  python3 tools/studio.py --logfmt [args...]      Format Android build logs
+  python3 tools/studio.py --bugreport [args...]   Scan Android bugreports
+  python3 tools/studio.py --extract-nikgapps ...  Extract & generate vendor/nikgapps
+"""
+import sys as _sys
+
+_EMBEDDED_UTILS = {
+    '--check-patches': '#!/usr/bin/env python3\n"""Audit unified-diff hunk header line counts across patches/**/*.patch.\n\nCatches off-by-one @@ -old,N +new,M @@ headers before commit so `git apply`\nnever silently truncates trailing lines.\n"""\nimport re\nimport sys\nfrom pathlib import Path\n\nHUNK_RE = re.compile(r"^@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@")\n\n\ndef audit_patch(path: Path) -> list[str]:\n    errors: list[str] = []\n    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()\n    i = 0\n    n = len(lines)\n    while i < n:\n        m = HUNK_RE.match(lines[i])\n        if not m:\n            i += 1\n            continue\n        hdr_line = i + 1\n        exp_old = int(m.group(2)) if m.group(2) is not None else 1\n        exp_new = int(m.group(4)) if m.group(4) is not None else 1\n        got_old = 0\n        got_new = 0\n        i += 1\n        while i < n:\n            ln = lines[i]\n            if (\n                ln.startswith("diff --git ")\n                or ln.startswith("@@ ")\n                or ln.startswith("--- ")\n                or ln.startswith("+++ ")\n                or ln.startswith("index ")\n                or ln.startswith("new file mode ")\n                or ln.startswith("deleted file mode ")\n                or ln.startswith("old mode ")\n                or ln.startswith("new mode ")\n                or ln.startswith("rename from ")\n                or ln.startswith("rename to ")\n                or ln.startswith("GIT binary patch")\n                or ln.startswith("Binary files ")\n                or ln == "-- "\n            ):\n                break\n            if ln.startswith("\\\\ No newline at end of file"):\n                i += 1\n                continue\n            if ln.startswith("-"):\n                got_old += 1\n            elif ln.startswith("+"):\n                got_new += 1\n            elif ln.startswith(" ") or ln == "":\n                got_old += 1\n                got_new += 1\n            else:\n                break\n            i += 1\n        if got_old != exp_old or got_new != exp_new:\n            errors.append(\n                f"{path}:{hdr_line}: hunk header expects (-{exp_old},+{exp_new}) "\n                f"but body has (-{got_old},+{got_new})"\n            )\n    return errors\n\n\ndef main() -> int:\n    root = Path(__file__).resolve().parent.parent / "patches"\n    if not root.is_dir():\n        print("check-patches: patches/ directory not found", file=sys.stderr)\n        return 1\n    patches = sorted(root.rglob("*.patch"))\n    all_errors: list[str] = []\n    for p in patches:\n        all_errors.extend(audit_patch(p))\n    if all_errors:\n        print(f"FAIL: {len(all_errors)} malformed hunk header(s) found:", file=sys.stderr)\n        for e in all_errors:\n            print(f"  {e}", file=sys.stderr)\n        return 1\n    print(f"OK: {len(patches)} patches audited, 0 hunk header errors.")\n    return 0\n\n\nif __name__ == "__main__":\n    sys.exit(main())\n',
+    '--logfmt': '#!/usr/bin/env python3\n"""Format the incremental tail of the remote build log for `tools/gcp-build.sh logs`.\n\nThe caller fetches bytes in chunks. This helper keeps the incomplete last line\nin --pending, so a line split by a network chunk is still printed once. It\nwraps long lines to the terminal width, strips upstream AOSP compiler/linter/\nkbuild chatter, collapses repeated lines, and shows ninja percentages as a\nprogress bar. Real errors, phases, patches, and completion always pass through.\n"""\nfrom __future__ import annotations\n\nimport argparse\nimport json\nimport os\nimport re\nimport shutil\nimport sys\nsys.dont_write_bytecode = True\nimport textwrap\n\nRESET = "\\033[0m"\nBOLD = "\\033[1m"\nDIM = "\\033[2m"\nRED = "\\033[1;31m"\nYELLOW = "\\033[1;33m"\nGREEN = "\\033[1;32m"\nCYAN = "\\x1b[1;36m"\nBLUE = "\\033[1;34m"\n\nANSI_RE = re.compile(r"\\x1b\\[[0-9;?]*[A-Za-z]")\nPROGRESS_RE = re.compile(\n    r"^\\s*\\[\\s*(\\d{1,3})%\\s*(?:(\\d+)\\s*/\\s*(\\d+))?\\s*\\]\\s*(.*)$"\n)\nEXIT_RE = re.compile(r"build\\.sh exited\\s+(\\d+)")\nSUCCESS_RE = re.compile(\n    r"(?i)(build completed successfully|Build Succeeded|"\n    r"#### build completed|install ok:|Successfully installed|"\n    r"repo sync has finished successfully|PIPELINE SUCCEEDED)"\n)\nERROR_RE = re.compile(\n    r"(?i)(^\\s*(error|fatal)\\s*:|\\berror:\\s|^\\s*FAILED\\b|ninja:\\s*error:"\n    r"|ninja:\\s*build stopped|kati failed|failed to build"\n    r"|\\*\\*\\*.*error|undefined reference|No rule to make target"\n    r"|\\bexception\\b|Permission denied|avc:\\s*denied|SELinux.*denied)"\n)\nWARN_RE = re.compile(\n    r"(?i)(^\\s*warning\\s*:|\\bwarning\\b|No such file or directory"\n    r"|deprecated|Trying dependencies-only)"\n)\nPHASE_RE = re.compile(\n    r"(?i)^\\s*(repo (init|sync)|applying patches|applied |patched |unchanged |"\n    r"breakfast|mka |starting |building (dtbs|kernel|policy|ast)|"\n    r"installing kernel modules|running |generating |target |soong|kati|bootstrap|"\n    r">>> \\[)"\n)\n\n# Stateful block markers (e.g. clang -v include search list)\nINC_START_RE = re.compile(r\'^#include (?:"\\.\\.\\."|<\\.\\.\\.>) search starts here:\\s*$\')\nINC_END_RE = re.compile(r"^End of search list\\.\\s*$")\n\n# Evaluated BEFORE ERROR_RE / WARN_RE so known upstream AOSP/crDroid chatter\n# (shallow-clone changelog git warnings, compiler/AIDL/metalava/R8/aapt2/\n# kbuild/clang -v spam) never floods the Clean log.\nNOISE_RE = re.compile(\n    r"(?:"\n    # Ninja / Soong / env banner boilerplate\n    r"^\\s*(?:ninja:\\s*(?:no work to do|entering directory|SISO|ignore|$)|"\n    r"TARGET_BUILD_VARIANT|TARGET_ARCH|TARGET_CPU|HOST_OS|HOST_CROSS_OS|"\n    r"BUILD_ID|OUT_DIR|PRODUCT_SOONG_NAMESPACES|SOONG_|PLATFORM_VERSION|"\n    r"SISO_EXPERIMENTS|============================================)|"\n    r"trace_sys_linux|memory stall|Adding CUSTOM_LOCALES|"\n    r"out/soong/release-config/.*was modified|"\n    # Shallow-clone changelog git noise (not a build failure)\n    r"Could not read [0-9a-f]{40}|Failed to traverse parents of commit|"\n    r"^Changelog generation is already running\\.|"\n    # Compiler / clang / rustc / kotlinc warnings, notes, source snippets & carets\n    r":\\d+:\\d+:\\s*(?:warning|note):|"\n    r":\\d+:\\s*warning:.*\\(ErrorWhenNew\\)|"\n    r"^\\s*\\d*\\s*\\||"\n    r"^\\s*=\\s*(?:note|help):|"\n    r"^\\s*\\^+[~^]*\\s*$|"\n    r"^\\s*\\d+\\s+warnings?\\s+(?:generated|emitted)\\.?$|"\n    r"^\\s*warning:\\s+\\d+\\s+warnings?\\s+emitted|"\n    r"^In file included from |"\n    r"warning:\\s+unknown and unstable feature specified for.*-Ctarget-feature|"\n    r"Warning:\\s+An API level of \\d+ is not supported by this compiler|"\n    r"See https://youtrack\\.jetbrains\\.com/issue/KT-|"\n    r"-Xannotation-default-target=param-property|"\n    r"use the \'@param:\' annotation target|"\n    # AIDL / R8 / D8 / AAPT2 upstream spam\n    r"^WARNING:\\s+\\S+\\.aidl:\\d+|"\n    r"^Warning in \\.?/?out/soong/\\.intermediates/.*\\.jar:|"\n    r"^Type \\S+ is defined by both the program:|"\n    r"^(?:Warning:\\s+)?Missing class \\S+ \\(referenced from:|"\n    r"^warn:\\s+removing resource .* without required default value|"\n    # Clang -v verbose dump (e.g. ipacm)\n    r"^Android \\([^)]+\\) clang version |"\n    r"^(?:Target|Thread model|InstalledDir):\\s+|"\n    r"^\\s*\\(in-process\\)\\s*$|"\n    r\'^\\s*"?prebuilts/clang/.*clang(?:\\+\\+)?-real"?\\s+-cc1\\b|\'\n    r"^clang -cc1 version |"\n    r"^ignoring nonexistent directory |"\n    # SEPolicy secilc parse chatter\n    r"^Parsing out/soong/\\.intermediates/.*\\.cil|"\n    r"^(?:Destroying Parse Tree|Resolving AST|Qualifying Names|Compile post process)$|"\n    # Kbuild / Kconfig / depmod / kernel per-file chatter\n    r"^\\s*(?:stdout|stderr):\\s*$|"\n    r"^make(?:\\[\\d+\\])?: (?:Entering|Leaving) directory |"\n    r"^scripts/kconfig/conf\\s+|^#\\s*$|^# configuration written to \\.config|"\n    r"^\\s+(?:GEN|CHK|UPD|CC|AS|AR|LD|DTC|GZIP|HOSTCC|CALL|MODPOST|KSYM|SORTEX|SYSMAP|OBJCOPY|CAT|DEPMOD|INSTALL)\\s+|"\n    r"^\\s+Using /mnt/build/src/kernel/|"\n    r":\\d+:\\s*warning:\\s*(?:ignoring type redefinition of|override: reassigning to symbol)|"\n    r"gcc-version\\.sh: line \\d+: aarch64-linux-gnu-gcc: command not found|"\n    r"^depmod: WARNING: could not open modules\\.(?:order|builtin)|"\n    r"^WARNING: drivers/input/fingerprint/fpc_fps_mmi/fpc1020_mmi: \'FPS_(?:un)?register_notifier\' exported twice|"\n    # Misc harmless AOSP / erofs / avbtool / logtags chatter\n    r"^Duplicate key \'(?:BoardPlatform|ProductModel)\' with identical values found\\.|"\n    r"^Multiple same specifications for vendor\\.qti\\.ims\\.|"\n    r"EventLogTags\\.logtags:\\d+: warning: tag .* duplicated|"\n    r"^mkfs\\.erofs |^(?:Processing / \\.\\.\\.|Build completed\\.|------+|Filesystem (?:UUID|total ))|"\n    r"^Warning: \'avbtool add_hashtree_footer\' executed without an explicit|"\n    r"^--hash_algorithm option\\. Defaulting to sha1|"\n    r"^Please use \'--hash_algorithm sha256\'\\."\n    r")"\n)\n\n\ndef paint(on: bool, code: str) -> str:\n    return code if on else ""\n\n\ndef terminal_width() -> int:\n    return max(60, min(160, shutil.get_terminal_size((110, 24)).columns))\n\n\ndef gutter(on: bool) -> str:\n    return f"{paint(on, DIM)}│{paint(on, RESET)} "\n\n\ndef classify(text: str, in_inc: bool = False):\n    clean = ANSI_RE.sub("", text).replace("\\r", "").rstrip()\n    if not clean.strip():\n        return "blank", clean, in_inc\n\n    if INC_START_RE.match(clean):\n        return "noise", clean, True\n    if in_inc:\n        if INC_END_RE.match(clean):\n            return "noise", clean, False\n        return "noise", clean, True\n    if INC_END_RE.match(clean):\n        return "noise", clean, False\n\n    exit_match = EXIT_RE.search(clean)\n    if exit_match:\n        return ("success", clean, False) if exit_match.group(1) == "0" else ("error", clean, False)\n    if SUCCESS_RE.search(clean):\n        return "success", clean, False\n    progress = PROGRESS_RE.match(clean)\n    if progress:\n        if progress.group(4).lstrip().startswith("including "):\n            return "noise", clean, False\n        return "progress", progress, False\n    if NOISE_RE.search(clean):\n        return "noise", clean, False\n    if ERROR_RE.search(clean):\n        return "error", clean, False\n    if WARN_RE.search(clean):\n        return "warning", clean, False\n    if PHASE_RE.search(clean):\n        return "phase", clean, False\n    return "info", clean, False\n\n\ndef write_block(out, on, width, icon, icon_color, text_color, value):\n    """Wrap a line to the terminal width with a hanging indent."""\n    available = max(20, width - 4)          # "│ " + icon/2 spaces\n    parts = textwrap.wrap(\n        value.expandtabs(4),\n        width=available,\n        break_long_words=True,\n        break_on_hyphens=False,\n    ) or [""]\n    for index, part in enumerate(parts):\n        if index == 0:\n            lead = (f"{paint(on, DIM)}│{paint(on, RESET)} "\n                    f"{paint(on, icon_color)}{icon}{paint(on, RESET)} ")\n        else:\n            lead = f"{paint(on, DIM)}│{paint(on, RESET)}   "\n        out.write(f"{lead}{paint(on, text_color)}{part}{paint(on, RESET)}\\n")\n\n\ndef emit(out, on, width, kind, value, last_pct, wrote):\n    if kind in ("blank", "noise"):\n        return last_pct, False\n\n    if kind == "progress":\n        match = value\n        pct = int(match.group(1))\n        done = int(match.group(2) or 0)\n        total = int(match.group(3) or 0)\n        target = match.group(4).strip()\n        if last_pct is not None and pct == last_pct and pct < 100:\n            return last_pct, False\n        bar_width = min(20, max(8, width - 58))\n        filled = min(bar_width, max(0, round(pct * bar_width / 100)))\n        bar = "▰" * filled + "▱" * (bar_width - filled)\n        counts = f"{done}/{total}" if total else ""\n        counts = counts[:15]\n        room = max(12, width - 50)\n        if len(target) > room:\n            target = target[: room - 1] + "…"\n        out.write(\n            f"{gutter(on)}{paint(on, BLUE)}{bar}{paint(on, RESET)} "\n            f"{paint(on, BOLD)}{pct:3d}%{paint(on, RESET)} "\n            f"{paint(on, DIM)}{counts}{paint(on, RESET)} {target}\\n"\n        )\n        return pct, True\n\n    if kind == "phase":\n        if wrote:\n            out.write("\\n")\n        write_block(out, on, width, "▸", CYAN, CYAN, value)\n        return last_pct, True\n    if kind == "success":\n        if wrote:\n            out.write("\\n")\n        write_block(out, on, width, "✔", GREEN, GREEN, value)\n        return last_pct, True\n    if kind == "error":\n        write_block(out, on, width, "✖", RED, RED, value)\n        return last_pct, True\n    if kind == "warning":\n        write_block(out, on, width, "▲", YELLOW, YELLOW, value)\n        return last_pct, True\n    write_block(out, on, width, "·", DIM, "", value)\n    return last_pct, True\n\n\ndef dedupe_key(kind, value):\n    if kind not in ("warning", "info", "phase"):\n        return None\n    key = re.sub(r"^\\d{2}:\\d{2}:\\d{2}\\s+", "", value)\n    key = re.sub(r"\\s+", " ", key.strip())\n    return key or None\n\n\ndef load_state(path: str) -> tuple[int | None, bool]:\n    if not path:\n        return None, False\n    try:\n        raw = open(path, "r", encoding="utf-8").read().strip()\n        if not raw:\n            return None, False\n        if raw.startswith("{"):\n            obj = json.loads(raw)\n            pct = obj.get("pct")\n            return (int(pct) if pct is not None else None), bool(obj.get("in_inc", False))\n        return int(raw), False\n    except (FileNotFoundError, ValueError, json.JSONDecodeError):\n        return None, False\n\n\ndef save_state(path: str, last_pct: int | None, in_inc: bool) -> None:\n    if not path:\n        return\n    with open(path, "w", encoding="utf-8") as f:\n        json.dump({"pct": last_pct, "in_inc": in_inc}, f)\n\n\ndef main() -> int:\n    parser = argparse.ArgumentParser()\n    parser.add_argument("chunk", nargs="?")\n    parser.add_argument("--pending", default="")\n    parser.add_argument("--state", default="")\n    parser.add_argument("--seen", default="")\n    parser.add_argument("--skip-first", action="store_true")\n    parser.add_argument("--flush", action="store_true")\n    parser.add_argument("--color", choices=("auto", "always", "never"), default="auto")\n    args = parser.parse_args()\n\n    if args.color == "always":\n        on = True\n    elif args.color == "never":\n        on = False\n    else:\n        on = bool(sys.stdout.isatty()) and not os.environ.get("NO_COLOR")\n    if os.environ.get("FORCE_COLOR", "").lower() in ("1", "true", "yes", "always"):\n        on = True\n\n    pending = ""\n    if args.pending:\n        try:\n            with open(args.pending, "r", encoding="utf-8", errors="replace") as f:\n                pending = f.read()\n        except FileNotFoundError:\n            pass\n\n    chunk = ""\n    if args.chunk:\n        with open(args.chunk, "r", encoding="utf-8", errors="replace") as f:\n            chunk = f.read()\n    elif not args.flush:\n        chunk = sys.stdin.read()\n\n    data = pending + chunk\n    if data and data.endswith("\\n"):\n        body, tail = data, ""\n    else:\n        cut = data.rfind("\\n")\n        body, tail = (data[: cut + 1], data[cut + 1:]) if cut >= 0 else ("", data)\n\n    lines = body.splitlines()\n    if args.skip_first and lines:\n        lines = lines[1:]\n\n    seen = set()\n    if args.seen:\n        try:\n            with open(args.seen, "r", encoding="utf-8", errors="replace") as f:\n                seen = {line.rstrip("\\n") for line in f if line.strip()}\n        except FileNotFoundError:\n            pass\n\n    last_pct, in_inc = load_state(args.state)\n\n    width = terminal_width()\n    wrote = False\n    for line in lines:\n        kind, value, in_inc = classify(line, in_inc)\n        key = dedupe_key(kind, value)\n        if key is not None:\n            if key in seen:\n                continue\n            seen.add(key)\n        last_pct, printed = emit(\n            sys.stdout, on, width, kind, value, last_pct, not wrote\n        )\n        wrote = wrote or printed\n\n    if args.flush and tail:\n        kind, value, in_inc = classify(tail, in_inc)\n        key = dedupe_key(kind, value)\n        if key is None or key not in seen:\n            if key is not None:\n                seen.add(key)\n            last_pct, printed = emit(\n                sys.stdout, on, width, kind, value, last_pct, not wrote\n            )\n            wrote = wrote or printed\n        tail = ""\n\n    if args.pending:\n        with open(args.pending, "w", encoding="utf-8") as f:\n            f.write(tail)\n    save_state(args.state, last_pct, in_inc)\n    if args.seen:\n        with open(args.seen, "w", encoding="utf-8") as f:\n            for key in list(seen)[-400:]:\n                f.write(key + "\\n")\n\n    sys.stdout.flush()\n    return 0\n\n\nif __name__ == "__main__":\n    raise SystemExit(main())\n',
+    '--bugreport': '#!/usr/bin/env python3\n"""Sweep an Android bugreport for real defects, in one pass.\n\n    ./tools/bugreport-scan.py bugreport-doha-....zip            # or the .txt inside it\n    ./tools/bugreport-scan.py bugreport.txt --area telephony    # one section only\n\nWhy this exists: a bugreport is 40+ MB of dumpsys, and the interesting lines are\nburied between tags that dumpstate itself produces. This groups them: crash\nsignatures, error clusters per tag, and per-area patterns (permissions, HAL\ndeaths, telephony, connectivity, storage, thermal, DRM, performance and power).\nIt also separates real defects from dump artifacts, e.g. `Invalid resource ID\n0x00000003` lines that only ever appear during the dump command and mean nothing.\n"""\nimport argparse\nimport collections\nimport re\nimport sys\nsys.dont_write_bytecode = True\nimport zipfile\n\n# Tags whose output is the dump itself, or a subsystem that always logs at E.\nNOISE_TAGS = re.compile(\n    r"dumpstate|lshal|^binder$|ProcStatsManager|TraceableOnGlobalLayout|"\n    r"SELinux$|^audit|WindowManagerShell|StatsCompanionService|^statsd$|"\n    r"^perfetto|core-|^CORE|DebugLogger|^knrq$|^keystore2$|^init$"\n)\nLINE = re.compile(r"^(\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d+)\\s+(\\d+)\\s+(\\d+)\\s+(\\d+)\\s+([EW])\\s+([^:]+):\\s?(.*)$")\nCRASH = re.compile(r"FATAL EXCEPTION|Fatal signal \\d+|ANR in |WATCHDOG KILLING|"\n                   r"\\*\\*\\* FATAL EXCEPTION IN SYSTEM PROCESS")\n# The native fatal header names the crashing thread itself; never wait for the\n# next arbitrary "Process:" line (which may belong to a later dumpsys section).\nNATIVE_FATAL = re.compile(r"Fatal signal (\\d+).*?\\bin tid (\\d+) \\(([^)]*)\\)")\nNATIVE_PID = re.compile(r"\\bpid (\\d+) \\(([^)]*)\\)")\n# A Java crash header is followed by "Process: <pkg>, PID: ..." in AndroidRuntime.\nPROCESS = re.compile(r"\\bProcess:\\s*([A-Za-z0-9_.]+(?::[A-Za-z0-9_.]+)*)")\nPROCESS_WINDOW = 5\n# dumpstate section headers, logcat buffer markers and command failures end a\n# crash block; ProcessRecord dumps from dumpsys must not leak into it.\nSECTION_BOUNDARY = re.compile(r"^(?:-{3,}|={3,}|\\*{3,}|DUMP OF SERVICE\\b)")\n\nAREAS = {\n    "resource-missing": re.compile(r"NotFoundException|No package ID|Invalid resource ID"),\n    "permission": re.compile(r"privapp|permission denied|not whitelisted|Missing permission", re.I),\n    "service-missing": re.compile(r"ServiceNotFoundException|Unable to start service|"\n                                  r"Failed to get .*service|dead object|Binder died", re.I),\n    "telephony": re.compile(r"\\b(ImsRegistration|ImsPhoneCallTracker|VoLTE|modem|"\n                            r"no sim|SIM.*(error|absent)|data call)\\b", re.I),\n    "connectivity": re.compile(r"wifirtt|WifiService|supplicant|hostapd|bluetooth.*fail", re.I),\n    "audio-video": re.compile(r"audio_hw|AudioFlinger|perf_lock|QC2V4l2|OMX-VDEC|EnergySaver", re.I),\n    "storage": re.compile(r"ENOSPC|No space left|ext4.*error|f2fs.*error|SQLiteException", re.I),\n    "thermal-power": re.compile(r"thermal.*(throttl|trip)|overheat|shutdown.*temp", re.I),\n}\n\n# New evidence areas are grouped so one noisy group (wake locks, for example)\n# cannot hide the measured summary lines behind the per-section sample limit.\nNEW_AREA_GROUPS = {\n    "drm": [\n        ("WVCdm",\n         re.compile(r"WVCdm", re.I)),\n        ("security level",\n         re.compile(r"IsSecurityLevelSupported|security_level", re.I)),\n        ("OEMCrypto L1/L3 fallback",\n         re.compile(r"liboemcrypto|oemcrypto_adapter|Falling back to L3|"\n                    r"Trying L1|L3 Initialized", re.I)),\n        ("DRM linker / AVC",\n         re.compile(r"(?:linker|CANNOT LINK EXECUTABLE|avc:\\s*denied).*"\n                    r"(?:drm|widevine|oemcrypto|wvhidl|mediadrm)", re.I)),\n    ],\n    "performance": [\n        ("zram counters",\n         re.compile(r"zram|zswap|mm_stat|disksize|comp_algorithm|/zram0/stat", re.I)),\n        ("block counters",\n         re.compile(r"/sys/block/|BLOCK STAT", re.I)),\n        ("pswpin / pswpout",\n         re.compile(r"\\bpswpin\\b|\\bpswpout\\b|\\bpgpgin\\b|\\bpgpgout\\b", re.I)),\n        ("am_kill",\n         re.compile(r"\\bam_kill\\b")),\n        ("frame jank percentiles",\n         re.compile(r"Janky frames|Total frames rendered|percentile:", re.I)),\n        ("thermal status",\n         re.compile(r"Thermal [Ss]tatus:?\\s*[0-9]", re.I)),\n    ],\n    "power": [\n        ("statistics since last charge",\n         re.compile(r"^\\s*Statistics since last charge:?|"\n                    r"^\\s*Estimated battery capacity:|"\n                    r"^\\s*Time on battery:|^\\s*Total run time:|"\n                    r"^\\s*Total partial wakelock time:", re.I)),\n        ("discharge summary",\n         re.compile(r"^\\s*Discharge:|^\\s*(?:Screen (?:on|off|doze)|"\n                    r"Device (?:light|deep) doze) discharge:", re.I)),\n        ("connectivity power summary",\n         re.compile(r"CONNECTIVITY POWER SUMMARY|"\n                    r"Cellular (?:kernel active|Sleep|Idle|Rx|Tx) time", re.I)),\n        ("network battery drain",\n         re.compile(r"^\\s*(?:Cellular|Wifi|Bluetooth) Battery drain:", re.I)),\n        ("estimated per-UID consumers",\n         re.compile(r"Estimated power use|Computed drain|"\n                    r"^\\s*UID u\\d+a?\\d+:\\s+[0-9]", re.I)),\n        ("partial wake locks",\n         re.compile(r"All (?:partial|kernel) wake locks|PARTIAL_WAKE_LOCK|"\n                    r"Wake lock |Wake Lock Log|ACQ .*\\(partial\\)", re.I)),\n        ("pending wakeup sources",\n         re.compile(r"Pending Wakeup Sources", re.I)),\n        ("suspend entry/exit",\n         re.compile(r"PM: suspend (?:entry|exit)|Resume caused by", re.I)),\n        ("ICNSS / firmware context",\n         re.compile(r"icnss|Invalid HDD context|"\n                    r"Target initial wake up received try again|"\n                    r"Firmware attempting wakeup, try again|"\n                    r"critical event\\(s\\) in flight|FW[- ]down|\\bSSR\\b", re.I)),\n        ("suspend no-irq / failed callbacks",\n         re.compile(r"pm_suspend_noirq|dpm_run_callback|failed to suspend|"\n                    r"Some devices failed to suspend", re.I)),\n    ],\n    "diagnostics": [\n        ("thermal throttling (status >= 2)",\n         re.compile(r"Thermal Status:\\s*[2-6]|mName=skin,\\s*mStatus=[2-6]", re.I)),\n        ("vendor_init rejected properties",\n         re.compile(r"Do not have permissions to set \'", re.I)),\n        ("dumpstate pidfd / SIGKILL failures",\n         re.compile(r"could not kill command .* even with SIGKILL", re.I)),\n    ],\n}\n\nAREA_GROUPS = {name: [(name, rx)] for name, rx in AREAS.items()}\nAREA_GROUPS.update(NEW_AREA_GROUPS)\n\n\n# Cheap literal gate: only lines that contain one of these stems run the new\n# evidence regexes. Old areas keep their original logcat-only behavior.\nNEW_GATES = (\n    "wvcdm", "liboemcrypto", "oemcrypto_adapter", "falling back to l3",\n    "trying l1", "l3 initialized", "security_level",\n    "issecuritylevelsupported", "linker", "cannot link", "avc:",\n    "zram", "zswap", "/sys/block/", "mm_stat", "disksize",\n    "comp_algorithm", "block stat",\n    "pswpin", "pswpout", "pgpgin", "pgpgout", "am_kill",\n    "janky frames", "total frames rendered", "percentile:",\n    "thermal status",\n    "statistics since last charge", "time on battery", "discharge:",\n    "total run time", "estimated battery capacity", "total partial wakelock",\n    "connectivity power summary", "battery drain", "cellular",\n    "estimated power use", "computed drain", "uid u",\n    "all partial wake locks", "all kernel wake locks", "partial_wake_lock",\n    "wake lock", "acq ", "pending wakeup sources", "pm: suspend",\n    "resume caused by", "icnss", "invalid hdd context",\n    "target initial wake up", "firmware attempting wakeup",\n    "critical event", "fw-down", "fw down", " ssr", "ssr ",\n    "pm_suspend_noirq", "dpm_run_callback", "failed to suspend",\n    "mname=skin", "do not have permissions to set", "could not kill command",\n)\n\n\ndef open_text(path):\n    if path.endswith(".zip"):\n        z = zipfile.ZipFile(path)\n        name = next(n for n in z.namelist() if n.endswith(".txt") and "bugreport" in n)\n        import io\n        return io.TextIOWrapper(z.open(name), errors="replace")\n    return open(path, errors="replace")\n\n\ndef main():\n    ap = argparse.ArgumentParser()\n    ap.add_argument("path")\n    ap.add_argument("--area", choices=sorted(AREA_GROUPS), help="only show this area")\n    ap.add_argument("--max", type=int, default=6, help="samples per evidence group")\n    a = ap.parse_args()\n\n    crashes = collections.Counter()\n    tags = collections.Counter()\n    tags_sample = {}\n    area_hits = {area: collections.defaultdict(list) for area in AREA_GROUPS}\n    area_counts = {area: collections.Counter() for area in AREA_GROUPS}\n    area_seen = {area: set() for area in AREA_GROUPS}\n    seen_groups = set()\n    seen_crashes = set()\n    pending = None          # (crash key, logcat lines left to find Process:)\n\n    for raw in open_text(a.path):\n        line = raw.rstrip("\\n")\n        m = LINE.match(line)\n\n        hit = CRASH.search(line)\n        if hit:\n            native = NATIVE_FATAL.search(line)\n            if line in seen_crashes:\n                continue\n            seen_crashes.add(line)\n            if native:\n                sig, tid, thread = native.groups()\n                key = f"Fatal signal {sig} in tid {tid} ({thread})"\n                crashes[key] += 1\n                pending = None\n            elif hit.group(0).startswith("Fatal signal"):\n                key = hit.group(0).strip()\n                pidm = NATIVE_PID.search(line)\n                if pidm:\n                    key += f" (pid {pidm.group(1)} {pidm.group(2)})"\n                crashes[key] += 1\n                pending = None\n            else:\n                key = hit.group(0).strip()\n                crashes[key] += 1\n                pending = (key, PROCESS_WINDOW)\n            continue\n\n        if pending:\n            key, remaining = pending\n            if SECTION_BOUNDARY.match(line):\n                pending = None\n            elif m and "Process:" in line:\n                pm = PROCESS.search(line)\n                if pm:\n                    pkg = pm.group(1)\n                    if pkg != "ProcessRecord" and not pkg.startswith("ProcessRecord"):\n                        newkey = f"{key} [{pkg}]"\n                        n = crashes.pop(key, 1)\n                        crashes[newkey] += n\n                        pending = None\n                        # The association line itself is not evidence for an area.\n                        continue\n                remaining -= 1\n                if remaining <= 0:\n                    pending = None\n                else:\n                    pending = (key, remaining)\n            elif m:\n                remaining -= 1\n                if remaining <= 0:\n                    pending = None\n                else:\n                    pending = (key, remaining)\n\n        ts = tag = msg = None\n        if m:\n            ts, _pid, _tid, _uid, lvl, tag, msg = m.groups()\n            tag = tag.strip()\n\n        low = line.lower()\n        new_gate = any(g in low for g in NEW_GATES)\n        if m or new_gate:\n            shown = f"{ts} {tag}: {msg[:180]}" if m else line.strip()[:180]\n            for area, groups in AREA_GROUPS.items():\n                is_new = area in NEW_AREA_GROUPS\n                if is_new and not new_gate:\n                    continue\n                if not is_new and not m:\n                    continue\n                for label, rx in groups:\n                    if not rx.search(line):\n                        continue\n                    dedup = (area, label, line)\n                    if dedup in seen_groups:\n                        continue\n                    seen_groups.add(dedup)\n                    area_counts[area][label] += 1\n                    area_seen[area].add(line)\n                    if len(area_hits[area][label]) < a.max:\n                        area_hits[area][label].append(shown)\n\n        if not m:\n            continue\n        if lvl == "E" and not NOISE_TAGS.search(tag):\n            tags[tag] += 1\n            tags_sample.setdefault(tag, msg[:150])\n\n    print("== crash / watchdog signatures ==")\n    for k, n in crashes.most_common():\n        print(f"  {n}x {k}")\n    if not crashes:\n        print("  none")\n\n    if not a.area:\n        print("\\n== error tags (real, noise filtered) ==")\n        for tag, n in tags.most_common(20):\n            print(f"  {n:5} {tag:34} {tags_sample[tag]}")\n\n    for area in ([a.area] if a.area else AREA_GROUPS):\n        groups = AREA_GROUPS[area]\n        total = len(area_seen[area])\n        if not total:\n            if a.area:\n                print(f"\\n== {area} (0 lines) ==")\n            continue\n        print(f"\\n== {area} ({total} unique lines) ==")\n        if len(groups) == 1:\n            for s in area_hits[area][groups[0][0]][: a.max]:\n                print("   ", s)\n            continue\n        for label, _rx in groups:\n            n = area_counts[area][label]\n            if not n:\n                continue\n            print(f"  [{label}] {n} lines")\n            for s in area_hits[area][label][: a.max]:\n                print("   ", s)\n\n    print("\\n== how to read this ==")\n    print("  invalid-resource lines that all share one timestamp are dump artifacts,")\n    print("  not runtime defects; a NotFoundException next to a 0x7f... id is real.")\n\n\nif __name__ == "__main__":\n    sys.exit(main())\n',
+    '--extract-nikgapps': '#!/usr/bin/env python3\n"""Download, verify, and convert official crDroid NikGapps (Android 17) into\na Soong + Make vendor tree (vendor/nikgapps/) for baking into EROFS builds.\n\nUsage:\n    tools/extract-nikgapps.py <output_vendor_dir> [--cache-dir <dir>] [--zip <path>]\n"""\nfrom __future__ import annotations\n\nimport argparse\nimport hashlib\nimport html\nimport io\nimport os\nimport re\nimport shutil\nimport subprocess\nimport sys\nimport zipfile\nfrom pathlib import Path\n\nNIKGAPPS_FILENAME = "NikGapps-crdroid-official-arm64-17-20261126.zip"\nNIKGAPPS_SF_URL = (\n    f"https://sourceforge.net/projects/crdroid/files/gapps/{NIKGAPPS_FILENAME}/download"\n)\nNIKGAPPS_SHA256 = "51e0bc594f8c1b59ca6f721fb92471d7726d9eda33e60e5e501eb17558c90b67"\nUSER_AGENT = (\n    "Mozilla/5.0 (compatible; Google-Agent; "\n    "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"\n)\n\n# Map AOSP partition names to Make TARGET_COPY_OUT_* macros and Soong props.\nPARTITION_COPY_OUT = {\n    "system": "$(TARGET_COPY_OUT_SYSTEM)",\n    "product": "$(TARGET_COPY_OUT_PRODUCT)",\n    "system_ext": "$(TARGET_COPY_OUT_SYSTEM_EXT)",\n    "vendor": "$(TARGET_COPY_OUT_VENDOR)",\n}\n\nPARTITION_SOONG_PROP = {\n    "product": "product_specific: true,",\n    "system_ext": "system_ext_specific: true,",\n    "vendor": "soc_specific: true,",\n    "system": "",\n}\n\n\ndef sha256_file(path: Path) -> str:\n    h = hashlib.sha256()\n    with path.open("rb") as f:\n        for chunk in iter(lambda: f.read(1024 * 1024), b""):\n            h.update(chunk)\n    return h.hexdigest()\n\n\ndef download_nikgapps(dest: Path) -> None:\n    dest.parent.mkdir(parents=True, exist_ok=True)\n    if dest.is_file():\n        got = sha256_file(dest)\n        if got == NIKGAPPS_SHA256:\n            print(f"extract-nikgapps: using cached {dest} (sha256 OK)")\n            return\n        print(f"extract-nikgapps: cached {dest} sha256 mismatch ({got}), re-downloading")\n        dest.unlink()\n\n    tmp = dest.with_suffix(".zip.part")\n    # First try direct curl -fL; if SourceForge serves an HTML interstitial,\n    # extract the signed ts= mirror URL and fetch the zip from that.\n    print(f"extract-nikgapps: fetching {NIKGAPPS_FILENAME} from SourceForge...")\n    subprocess.run(\n        ["curl", "-fL", "-sS", "-A", USER_AGENT, "-o", str(tmp), NIKGAPPS_SF_URL],\n        check=True,\n    )\n    if tmp.stat().st_size < 1_000_000:\n        page = tmp.read_text(errors="ignore")\n        m = re.search(\n            r\'(https://downloads\\.sourceforge\\.net/project/crdroid/gapps/\'\n            + re.escape(NIKGAPPS_FILENAME)\n            + r\'\\?ts=[^"\\\'\\s<>]+)\',\n            page,\n        )\n        if not m:\n            raise RuntimeError(\n                "SourceForge returned HTML without a direct download mirror URL"\n            )\n        dl_url = html.unescape(m.group(1))\n        subprocess.run(\n            ["curl", "-fL", "-sS", "-A", USER_AGENT, "-o", str(tmp), dl_url],\n            check=True,\n        )\n\n    got = sha256_file(tmp)\n    if got != NIKGAPPS_SHA256:\n        tmp.unlink(missing_ok=True)\n        raise RuntimeError(\n            f"SHA-256 mismatch for {NIKGAPPS_FILENAME}: expected {NIKGAPPS_SHA256}, got {got}"\n        )\n    tmp.replace(dest)\n    print(f"extract-nikgapps: downloaded & verified {dest} ({dest.stat().st_size // 1048576} MB)")\n\n\ndef sanitize_mod_name(raw: str) -> str:\n    return re.sub(r"[^A-Za-z0-9_]", "_", raw)\n\n\ndef resolve_target_path(entry: str, default_partition: str) -> tuple[str, str]:\n    """Decode NikGapps \'___\' path encoding into (partition, rel_path_inside_partition)."""\n    rel = entry[3:].replace("___", "/")\n    first, _, rest = rel.partition("/")\n\n    if first in ("system", "product", "system_ext", "vendor"):\n        return first, rest\n    if first == "overlay":\n        return "product", rel\n\n    # Privapp-permissions XMLs must live in the partition matching their suffix\n    # so Android 17\'s strict SystemConfig privapp-permission check passes.\n    base = os.path.basename(rel)\n    if rel.startswith("etc/permissions/NikGapps-privapp-permissions-google"):\n        if base == "NikGapps-privapp-permissions-google.xml":\n            return "system", rel\n        if base == "NikGapps-privapp-permissions-google-p.xml":\n            return "product", rel\n        if base == "NikGapps-privapp-permissions-google-se.xml":\n            return "system_ext", rel\n\n    return default_partition, rel\n\n\ndef extract_and_generate(zip_path: Path, out_dir: Path) -> None:\n    stamp = out_dir / ".nikgapps_sha256"\n    expected_stamp = f"{NIKGAPPS_SHA256}:{sha256_file(Path(__file__))[:12]}"\n    if (\n        stamp.is_file()\n        and stamp.read_text().strip() == expected_stamp\n        and (out_dir / "Android.bp").is_file()\n        and (out_dir / "nikgapps.mk").is_file()\n    ):\n        print(f"extract-nikgapps: {out_dir} already up to date ({NIKGAPPS_SHA256[:12]})")\n        return\n\n    if out_dir.exists():\n        shutil.rmtree(out_dir)\n    prop_dir = out_dir / "proprietary"\n    prop_dir.mkdir(parents=True, exist_ok=True)\n\n    bp_blocks: list[str] = [\n        "// Auto-generated by tools/extract-nikgapps.py from",\n        f"// {NIKGAPPS_FILENAME} (sha256: {NIKGAPPS_SHA256})",\n        "// Do not edit manually.",\n        "",\n        "soong_namespace {}",\n        "",\n    ]\n    packages: list[str] = []\n    copy_files: list[str] = []\n    # Track shared libs by (partition, stem) so 32-bit + 64-bit merge cleanly.\n    shared_libs: dict[tuple[str, str], dict[str, str]] = {}\n    used_mod_names: set[str] = set()\n\n    def unique_name(base: str) -> str:\n        name = sanitize_mod_name(base)\n        if name not in used_mod_names:\n            used_mod_names.add(name)\n            return name\n        i = 2\n        while f"{name}_{i}" in used_mod_names:\n            i += 1\n        final = f"{name}_{i}"\n        used_mod_names.add(final)\n        return final\n\n    with zipfile.ZipFile(zip_path) as zf:\n        appsets = sorted(\n            n for n in zf.namelist() if n.startswith("AppSet/") and n.endswith(".zip")\n        )\n        for appset in appsets:\n            with zipfile.ZipFile(io.BytesIO(zf.read(appset))) as iz:\n                default_part = "product"\n                overrides: list[str] = []\n                for name in iz.namelist():\n                    if name.endswith("installer.sh"):\n                        txt = iz.read(name).decode("utf-8", errors="ignore")\n                        pm = re.search(r\'default_partition="([^"]+)"\', txt)\n                        if pm:\n                            default_part = pm.group(1)\n                        rm = re.search(r\'remove_aosp_apps_from_rom="([^"]*)"\', txt, re.S)\n                        if rm:\n                            overrides = [\n                                x.strip()\n                                for x in rm.group(1).splitlines()\n                                if x.strip()\n                            ]\n\n                # Attach overrides only to the primary APK of this AppSet.\n                overrides_attached = False\n                for entry in sorted(iz.namelist()):\n                    if not entry.startswith("___") or entry.endswith("/"):\n                        continue\n                    part, rel = resolve_target_path(entry, default_part)\n                    dest_rel = Path("proprietary") / part / rel\n                    dest_abs = out_dir / dest_rel\n                    dest_abs.parent.mkdir(parents=True, exist_ok=True)\n                    dest_abs.write_bytes(iz.read(entry))\n\n                    part_prop = PARTITION_SOONG_PROP[part]\n\n                    if rel.endswith(".apk") and (\n                        rel.startswith("priv-app/") or rel.startswith("app/")\n                    ):\n                        is_priv = rel.startswith("priv-app/")\n                        apk_file = os.path.basename(rel)\n                        stem = os.path.splitext(apk_file)[0]\n                        mod_name = unique_name(f"NikGapps_{stem}")\n                        lines = [\n                            "android_app_import {",\n                            f\'    name: "{mod_name}",\',\n                            f\'    apk: "{dest_rel.as_posix()}",\',\n                            f\'    filename: "{apk_file}",\',\n                            "    presigned: true,",\n                            "    preprocessed: true,",\n                            "    skip_preprocessed_apk_checks: true,",\n                            "    dex_preopt: {",\n                            "        enabled: false,",\n                            "    },",\n                        ]\n                        if is_priv:\n                            lines.append("    privileged: true,")\n                        if part_prop:\n                            lines.append(f"    {part_prop}")\n                        if overrides and not overrides_attached:\n                            overrides_attached = True\n                            ov_str = ", ".join(f\'"{o}"\' for o in overrides)\n                            lines.append(f"    overrides: [{ov_str}],")\n                        lines.append("}")\n                        lines.append("")\n                        bp_blocks.extend(lines)\n                        packages.append(mod_name)\n\n                    elif rel.endswith(".apk") and rel.startswith("overlay/"):\n                        apk_file = os.path.basename(rel)\n                        stem = os.path.splitext(apk_file)[0]\n                        mod_name = unique_name(f"NikGapps_overlay_{stem}")\n                        lines = [\n                            "prebuilt_overlay {",\n                            f\'    name: "{mod_name}",\',\n                            f\'    src: "{dest_rel.as_posix()}",\',\n                            f\'    filename: "{apk_file}",\',\n                        ]\n                        if part_prop:\n                            lines.append(f"    {part_prop}")\n                        lines.append("}")\n                        lines.append("")\n                        bp_blocks.extend(lines)\n                        packages.append(mod_name)\n\n                    elif rel.endswith(".jar") and rel.startswith("framework/"):\n                        jar_file = os.path.basename(rel)\n                        stem = os.path.splitext(jar_file)[0]\n                        # Use stem directly (safe inside soong_namespace {}) so dex_import\n                        # installs <partition>/framework/<stem>.jar matching etc/permissions/*.xml.\n                        mod_name = stem if stem not in used_names else unique_name(f"NikGapps_fw_{stem}")\n                        used_names.add(mod_name)\n                        lines = [\n                            "dex_import {",\n                            f\'    name: "{mod_name}",\',\n                            f\'    jars: ["{dest_rel.as_posix()}"],\',\n                        ]\n                        if part_prop:\n                            lines.append(f"    {part_prop}")\n                        lines.extend([\n                            "    dex_preopt: {",\n                            "        enabled: false,",\n                            "    },",\n                            "}",\n                            "",\n                        ])\n                        bp_blocks.extend(lines)\n                        packages.append(mod_name)\n\n                    elif rel.endswith(".so"):\n                        so_file = os.path.basename(rel)\n                        stem = os.path.splitext(so_file)[0]\n                        is_64 = (\n                            rel.startswith("lib64/")\n                            or rel.startswith("lib/arm64/")\n                        )\n                        arch_key = "lib64" if is_64 else "lib32"\n                        shared_libs.setdefault((part, stem), {})[arch_key] = (\n                            dest_rel.as_posix()\n                        )\n\n                    else:\n                        copy_out = PARTITION_COPY_OUT[part]\n                        copy_files.append(\n                            f"vendor/nikgapps/{dest_rel.as_posix()}:{copy_out}/{rel}"\n                        )\n\n    # Emit cc_prebuilt_library_shared modules for .so files.\n    for (part, stem), arch_map in sorted(shared_libs.items()):\n        mod_name = unique_name(f"NikGapps_lib_{stem}")\n        part_prop = PARTITION_SOONG_PROP[part]\n        has_32 = "lib32" in arch_map\n        has_64 = "lib64" in arch_map\n        multilib_mode = "both" if (has_32 and has_64) else ("64" if has_64 else "32")\n        lines = [\n            "cc_prebuilt_library_shared {",\n            f\'    name: "{mod_name}",\',\n            f\'    stem: "{stem}",\',\n            f\'    compile_multilib: "{multilib_mode}",\',\n            "    check_elf_files: false,",\n            "    strip: {",\n            "        none: true,",\n            "    },",\n            "    multilib: {",\n        ]\n        if has_32:\n            lines.extend(\n                [\n                    "        lib32: {",\n                    f\'            srcs: ["{arch_map["lib32"]}"],\',\n                    "        },",\n                ]\n            )\n        if has_64:\n            lines.extend(\n                [\n                    "        lib64: {",\n                    f\'            srcs: ["{arch_map["lib64"]}"],\',\n                    "        },",\n                ]\n            )\n        lines.append("    },")\n        if part_prop:\n            lines.append(f"    {part_prop}")\n        lines.append("}")\n        lines.append("")\n        bp_blocks.extend(lines)\n        packages.append(mod_name)\n\n    (out_dir / "Android.bp").write_text("\\n".join(bp_blocks) + "\\n")\n\n    mk_lines = [\n        f"# Auto-generated by tools/extract-nikgapps.py from {NIKGAPPS_FILENAME}",\n        "",\n        "PRODUCT_GMS_CLIENTID_BASE := android-google",\n        "",\n        "PRODUCT_PACKAGES += \\\\",\n    ]\n    for i, pkg in enumerate(packages):\n        suffix = " \\\\" if i < len(packages) - 1 else ""\n        mk_lines.append(f"    {pkg}{suffix}")\n    mk_lines.append("")\n    mk_lines.append("PRODUCT_COPY_FILES += \\\\")\n    for i, cf in enumerate(sorted(copy_files)):\n        suffix = " \\\\" if i < len(copy_files) - 1 else ""\n        mk_lines.append(f"    {cf}{suffix}")\n    mk_lines.append("")\n    (out_dir / "nikgapps.mk").write_text("\\n".join(mk_lines))\n\n    stamp.write_text(expected_stamp + "\\n")\n    print(\n        f"extract-nikgapps: generated {out_dir} "\n        f"({len(packages)} Soong modules, {len(copy_files)} PRODUCT_COPY_FILES)"\n    )\n\n\ndef main() -> int:\n    ap = argparse.ArgumentParser()\n    ap.add_argument("out_dir", type=Path, help="Output directory (e.g. <src>/vendor/nikgapps)")\n    ap.add_argument(\n        "--cache-dir",\n        type=Path,\n        default=Path(os.environ.get("NIKGAPPS_CACHE_DIR", "/tmp/nikgapps-cache")),\n    )\n    ap.add_argument("--zip", type=Path, default=None, help="Use an existing local NikGapps zip")\n    args = ap.parse_args()\n\n    if args.zip:\n        zip_path = args.zip\n        got = sha256_file(zip_path)\n        if got != NIKGAPPS_SHA256:\n            raise RuntimeError(f"Local zip SHA-256 mismatch: {got} != {NIKGAPPS_SHA256}")\n    else:\n        zip_path = args.cache_dir / NIKGAPPS_FILENAME\n        download_nikgapps(zip_path)\n\n    extract_and_generate(zip_path, args.out_dir)\n    return 0\n\n\nif __name__ == "__main__":\n    sys.exit(main())\n',
+}
+
+if len(_sys.argv) > 1 and _sys.argv[1] in _EMBEDDED_UTILS:
+    _flag = _sys.argv[1]
+    _code = _EMBEDDED_UTILS[_flag]
+    _sys.argv = [f"studio.py {_flag}"] + _sys.argv[2:]
+    _ns = {"__name__": "__main__", "__file__": __file__}
+    exec(compile(_code, f"tools/studio.py({_flag})", "exec"), _ns)
+    _sys.exit(0)
+elif len(_sys.argv) > 1 and _sys.argv[1] in ("-h", "--help"):
+    print(__doc__.strip())
+    _sys.exit(0)
+
 """Minimalist Interactive Terminal UI for the amogus_doha custom ROM build kit.
 
 Clean, Claude Code-inspired 20/80 split-pane layout with zero external
@@ -1023,7 +1052,7 @@ def prompt_ota(st: State) -> None:
         dry = input("\033[38;5;209m❯\033[0m Dry run first? \033[38;5;250m[Y/n]\033[0m: ").strip().lower()
     except (KeyboardInterrupt, EOFError):
         return
-    argv = ["tools/gcp-build.sh", "ota", tag, repo]
+    argv = ["tools/cloud.sh", "ota", tag, repo]
     if dry in ("", "y", "yes"):
         argv.append("--dry-run")
     run_cmd(argv, extra_env=st.build_env())
@@ -1035,7 +1064,7 @@ def prompt_promote(st: State) -> None:
         dry = input("\033[38;5;209m❯\033[0m Dry run first? \033[38;5;250m[Y/n]\033[0m: ").strip().lower()
     except (KeyboardInterrupt, EOFError):
         return
-    argv = ["tools/gcp-build.sh", "promote", tag]
+    argv = ["tools/cloud.sh", "promote", tag]
     if dry in ("", "y", "yes"):
         argv.append("--dry-run")
     run_cmd(argv)
@@ -1065,7 +1094,7 @@ def prompt_bugreport() -> None:
         area = input("\033[38;5;209m❯\033[0m Area filter \033[38;5;250m(blank=all, or diagnostics/selinux/thermal/panics)\033[0m: ").strip()
     except (KeyboardInterrupt, EOFError):
         return
-    argv = ["tools/bugreport-scan.py"]
+    argv = ["tools/studio.py --bugreport"]
     if area:
         argv.extend(["--area", area])
     argv.append(expanded)
@@ -1107,7 +1136,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             st.branch = git_branch()
         streamer.start(
             "Commit & Push",
-            ["bash", "-c", f"python3 tools/check-patches.py && git add -A && git commit -m {shlex.quote(m)} && git push"],
+            ["bash", "-c", f"python3 tools/studio.py --check-patches && git add -A && git commit -m {shlex.quote(m)} && git push"],
             on_success=_done,
         )
 
@@ -1118,7 +1147,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         tag = parts[0]
         dry = "--dry-run" in parts
         repo_arg = next((x for x in parts[1:] if x != "--dry-run"), "ishwar-chandra/amogus_doha_custom_rom")
-        argv = ["tools/gcp-build.sh", "ota", tag, repo_arg]
+        argv = ["tools/cloud.sh", "ota", tag, repo_arg]
         if dry:
             argv.append("--dry-run")
         streamer.start(f"Update OTA ({tag})", argv, extra_env=b_env)
@@ -1128,7 +1157,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         if not parts:
             return
         tag = parts[0]
-        argv = ["tools/gcp-build.sh", "promote", tag]
+        argv = ["tools/cloud.sh", "promote", tag]
         if "--dry-run" in parts:
             argv.append("--dry-run")
         streamer.start(f"Promote OTA ({tag})", argv)
@@ -1138,7 +1167,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         if not parts:
             return
         path = os.path.expanduser(parts[0])
-        argv = ["tools/bugreport-scan.py"]
+        argv = ["tools/studio.py --bugreport"]
         if len(parts) > 1:
             argv.extend(["--area", parts[1]])
         argv.append(path)
@@ -1166,7 +1195,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
 
         streamer.start(
             "GH Token Check",
-            ["tools/gcp-build.sh", "gh-check"],
+            ["tools/cloud.sh", "gh-check"],
             on_success=lambda: st.mark_done("gh"),
             on_failure=_ask_new_token,
         )
@@ -1193,7 +1222,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "2. GH Token Check",
             "desc": "Checks ~/.config/crdroid-gh-token permissions against GitHub. If missing or expired, automatically prompts for a new PAT, saves it (0600), and re-verifies.",
             "tip": "Run before shipping to verify or replace your GitHub PAT. Streams inline.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "gh-check"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "gh-check"]),
             "danger": False,
             "inline": True,
             "fn": _run_gh_check,
@@ -1205,12 +1234,12 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "3. Create VM",
             "desc": "Provisions a new GCP compute instance (default n2-custom-12-49152) with two 375 GB local NVMe SSDs and cloud-platform scope.",
             "tip": "Run once at the start of a build session, then run 4. Setup VM. Streams inline.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "create"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "create"]),
             "danger": False,
             "inline": True,
             "fn": lambda: streamer.start(
                 "Create GCP VM",
-                ["tools/gcp-build.sh", "create"],
+                ["tools/cloud.sh", "create"],
                 on_success=lambda: st.mark_done("create"),
             ),
         },
@@ -1221,12 +1250,12 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "4. Setup VM",
             "desc": "Installs Android build packages, formats/mounts NVMe SSDs + swap, clones your repo branch, and saves VM metadata.",
             "tip": "Run right after 3. Create VM. Safe to re-run if interrupted. Streams inline.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "setup"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "setup"]),
             "danger": False,
             "inline": True,
             "fn": lambda: streamer.start(
                 "Setup GCP VM",
-                ["tools/gcp-build.sh", "setup"],
+                ["tools/cloud.sh", "setup"],
                 on_success=lambda: st.mark_done("setup"),
             ),
         },
@@ -1239,12 +1268,12 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "5. Restore Drive",
             "desc": "Auto-recovers ~/.restic-pass from Drive if missing and restores .repo + ccache onto a fresh VM in tmux 'restore'.",
             "tip": "Run right after 4. Setup VM on a new VM to skip the 9-hour cold sync.",
-            "cmd": fmt_cmd(["tools/drive-backup.sh", "restore"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "restore"]),
             "danger": False,
             "inline": True,
             "fn": lambda: streamer.start(
                 "Restore from Drive",
-                ["tools/drive-backup.sh", "restore"],
+                ["tools/cloud.sh", "restore"],
                 on_success=lambda: st.mark_done("restore"),
             ),
         },
@@ -1254,10 +1283,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Backup to Drive",
             "desc": "Creates a deduplicated restic snapshot of .repo + ccache in tmux 'backup' on the VM and uploads ~/.restic-pass to Drive.",
             "tip": "Incremental after first backup (uploads only changed chunks). Safe to close PC.",
-            "cmd": fmt_cmd(["tools/drive-backup.sh", "backup"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "backup"]),
             "danger": False,
             "inline": True,
-            "fn": lambda: streamer.start("Backup to Drive", ["tools/drive-backup.sh", "backup"]),
+            "fn": lambda: streamer.start("Backup to Drive", ["tools/cloud.sh", "backup"]),
         },
         {
             "type": "ACTION",
@@ -1265,10 +1294,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Backup Status",
             "desc": "Shows active backup/restore tmux sessions, latest log lines, restic snapshots, and VM NVMe disk usage.",
             "tip": "Streams directly in the right pane.",
-            "cmd": fmt_cmd(["tools/drive-backup.sh", "status"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "backup-status"]),
             "danger": False,
             "inline": True,
-            "fn": lambda: streamer.start("Drive Backup Status", ["tools/drive-backup.sh", "status"]),
+            "fn": lambda: streamer.start("Drive Backup Status", ["tools/cloud.sh", "backup-status"]),
         },
         {
             "type": "ACTION",
@@ -1276,10 +1305,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Auth Drive",
             "desc": "Configures rclone gdrive: remote in ~/.config/rclone/rclone.conf with your Google OAuth credentials.",
             "tip": "Opens interactive OAuth prompt (only needed once per workstation).",
-            "cmd": fmt_cmd(["tools/drive-backup.sh", "auth"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "backup-auth"]),
             "danger": False,
             "inline": False,
-            "fn": lambda: run_cmd(["tools/drive-backup.sh", "auth"]),
+            "fn": lambda: run_cmd(["tools/cloud.sh", "backup-auth"]),
         },
         {
             "type": "ACTION",
@@ -1287,11 +1316,11 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Reset Repo",
             "desc": "Purges the existing restic repo on Google Drive, generates a fresh ~/.restic-pass (mode 600), and uploads restic-pass.txt.",
             "tip": "Use only if you lost an old passphrase and want a clean slate.",
-            "cmd": fmt_cmd(["tools/drive-backup.sh", "reset"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "backup-reset"]),
             "danger": True,
             "inline": True,
             "confirm": "Purge the entire Drive restic repo and generate a new passphrase?",
-            "fn": lambda: streamer.start("Reset Drive Repo", ["tools/drive-backup.sh", "reset"]),
+            "fn": lambda: streamer.start("Reset Drive Repo", ["tools/cloud.sh", "backup-reset"]),
         },
         {"type": "SPACER"},
         {"type": "HEADER", "cat": "PIPELINE", "label": "SHIP (VM)"},
@@ -1302,17 +1331,17 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "6. Full Pipeline",
             "desc": "100% unattended VM-side tmux pipeline: builds Standard + Debloat (user release), verifies both, publishes GitHub Release + both OTA feeds, runs incremental Google Drive restic backup, and self-deletes the VM (unless NO_DELETE=1).",
             "tip": "Launches inline right inside TUI! Toggle [d] NO_DELETE or [t] TAG first.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "pipeline"], p_env),
+            "cmd": fmt_cmd(["tools/cloud.sh", "pipeline"], p_env),
             "danger": True,
             "inline": True,
             "confirm": f"Launch Full Pipeline for '{st.tag}' ({'keep VM' if st.no_delete else 'auto-delete VM'})?",
             "fn": lambda: streamer.start(
                 "Full Pipeline (VM)",
-                ["tools/gcp-build.sh", "pipeline"],
+                ["tools/cloud.sh", "pipeline"],
                 extra_env=p_env,
                 on_success=lambda: (
                     st.mark_done("pipeline"),
-                    streamer.start("Pipeline Logs", ["tools/gcp-build.sh", "pipeline-logs"]),
+                    streamer.start("Pipeline Logs", ["tools/cloud.sh", "pipeline-logs"]),
                 ),
             ),
         },
@@ -1323,17 +1352,17 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "7. Resume Pipeline",
             "desc": "Resumes the VM pipeline from the last completed checkpoint with RESUME=1: skips any variant whose zip + ~/build.prop.<channel> already exist on the VM (jumping straight to Release/OTA if all builds finished).",
             "tip": "Launches inline right inside TUI! Run 1. Commit & Push first if you fixed scripts.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "pipeline"], r_env),
+            "cmd": fmt_cmd(["tools/cloud.sh", "pipeline"], r_env),
             "danger": True,
             "inline": True,
             "confirm": f"Resume Pipeline (RESUME=1, from last checkpoint) for '{st.tag}' ({'keep VM' if st.no_delete else 'auto-delete VM'})?",
             "fn": lambda: streamer.start(
                 "Resume Pipeline (VM)",
-                ["tools/gcp-build.sh", "pipeline"],
+                ["tools/cloud.sh", "pipeline"],
                 extra_env=r_env,
                 on_success=lambda: (
                     st.mark_done("resume"),
-                    streamer.start("Pipeline Logs", ["tools/gcp-build.sh", "pipeline-logs"]),
+                    streamer.start("Pipeline Logs", ["tools/cloud.sh", "pipeline-logs"]),
                 ),
             ),
         },
@@ -1343,10 +1372,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Pipeline Logs",
             "desc": "Streams ~/doha-pipeline.log live from the VM directly inside the right pane so you can monitor all 5 pipeline stages.",
             "tip": "Streams inline. Safe to close anytime; the VM tmux 'pipeline' keeps running.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "pipeline-logs"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "pipeline-logs"]),
             "danger": False,
             "inline": True,
-            "fn": lambda: streamer.start("VM Pipeline Logs", ["tools/gcp-build.sh", "pipeline-logs"], raw_mode=False),
+            "fn": lambda: streamer.start("VM Pipeline Logs", ["tools/cloud.sh", "pipeline-logs"], raw_mode=False),
         },
         {
             "type": "ACTION",
@@ -1354,10 +1383,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Validate Pipeline",
             "desc": "End-to-end verification scorecard: checks VM/tmux status, GitHub Release assets & sizes (Standard + Debloat + boot/dtbo/vbmeta), cross-validates both OTA JSON feeds against release bytes, and verifies the latest Google Drive restic snapshot.",
             "tip": "Works even after the VM auto-deletes! Streams full PASS/WARN/FAIL report inline.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "validate"], {"TAG": st.tag}),
+            "cmd": fmt_cmd(["tools/cloud.sh", "validate"], {"TAG": st.tag}),
             "danger": False,
             "inline": True,
-            "fn": lambda: streamer.start("Validate Pipeline", ["tools/gcp-build.sh", "validate"], extra_env={"TAG": st.tag}),
+            "fn": lambda: streamer.start("Validate Pipeline", ["tools/cloud.sh", "validate"], extra_env={"TAG": st.tag}),
         },
         {
             "type": "ACTION",
@@ -1365,11 +1394,11 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Stop Pipeline",
             "desc": "Stops tmux 'pipeline', 'doha', and 'backup' sessions cleanly on the VM.",
             "tip": "Use only if you want to abort an active unattended pipeline.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "pipeline-stop"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "pipeline-stop"]),
             "danger": True,
             "inline": True,
             "confirm": "Stop tmux 'pipeline', 'doha', and 'backup' on the VM?",
-            "fn": lambda: streamer.start("Stop Pipeline", ["tools/gcp-build.sh", "pipeline-stop"]),
+            "fn": lambda: streamer.start("Stop Pipeline", ["tools/cloud.sh", "pipeline-stop"]),
         },
         {"type": "SPACER"},
         {"type": "HEADER", "cat": "BUILD", "label": "BUILD & LOGS"},
@@ -1379,12 +1408,12 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Start Build",
             "desc": "Pulls latest pushed commits on the VM, syncs sources, applies all 32 patches, and launches crDroid build in tmux 'doha'.",
             "tip": "Streams launch output directly in the right pane without switching screens.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", st.profile["flag"], "build"], b_env),
+            "cmd": fmt_cmd(["tools/cloud.sh", st.profile["flag"], "build"], b_env),
             "danger": False,
             "inline": True,
             "fn": lambda: streamer.start(
                 f"Start Build ({st.profile['name']})",
-                ["tools/gcp-build.sh", st.profile["flag"], "build"],
+                ["tools/cloud.sh", st.profile["flag"], "build"],
                 extra_env=b_env,
             ),
         },
@@ -1394,10 +1423,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Logs (Clean)",
             "desc": "Streams formatted, noise-filtered build logs via tools/logfmt.py directly in the right pane (suppresses compiler/AIDL/AAPT2/Kbuild noise).",
             "tip": "Click [ Full Raw ] or press w anytime to switch to raw unfiltered ~/build.log.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "logs"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "logs"]),
             "danger": False,
             "inline": True,
-            "fn": lambda: streamer.start("Build Logs (Clean)", ["tools/gcp-build.sh", "logs"], raw_mode=False, is_build_log=True),
+            "fn": lambda: streamer.start("Build Logs (Clean)", ["tools/cloud.sh", "logs"], raw_mode=False, is_build_log=True),
         },
         {
             "type": "ACTION",
@@ -1405,10 +1434,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Logs (Full Raw)",
             "desc": "Streams the entire raw ~/build.log from byte 0 completely as-is with zero filtering or reformatting.",
             "tip": "Best for inspecting full compiler errors or exact ninja lines. Click [ Clean ] to switch back.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "logs", "--full"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "logs", "--full"]),
             "danger": False,
             "inline": True,
-            "fn": lambda: streamer.start("Build Logs (Full Raw)", ["tools/gcp-build.sh", "logs", "--full"], raw_mode=True, is_build_log=True),
+            "fn": lambda: streamer.start("Build Logs (Full Raw)", ["tools/cloud.sh", "logs", "--full"], raw_mode=True, is_build_log=True),
         },
         {
             "type": "ACTION",
@@ -1416,10 +1445,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Build State",
             "desc": "Shows whether build.exit exists (0 = success), active tmux sessions, and the last 3 lines of ~/build.log.",
             "tip": "Quick one-shot status check in the right pane.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "state"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "state"]),
             "danger": False,
             "inline": True,
-            "fn": lambda: streamer.start("Build State", ["tools/gcp-build.sh", "state"]),
+            "fn": lambda: streamer.start("Build State", ["tools/cloud.sh", "state"]),
         },
         {
             "type": "ACTION",
@@ -1427,10 +1456,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Verify Zips",
             "desc": "Checks /mnt/build/zips on the VM for a releasable zip plus matching boot.img, dtbo.img, and vbmeta.img.",
             "tip": "Streams verification output directly in the right pane.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "verify"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "verify"]),
             "danger": False,
             "inline": True,
-            "fn": lambda: streamer.start("Verify Artifacts", ["tools/gcp-build.sh", "verify"]),
+            "fn": lambda: streamer.start("Verify Artifacts", ["tools/cloud.sh", "verify"]),
         },
         {
             "type": "ACTION",
@@ -1438,11 +1467,11 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Stop Build",
             "desc": "Kills tmux 'doha' plus any lingering repo/git-remote-https sync processes cleanly on the VM.",
             "tip": "Use before restarting a sync or changing build flags.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "stop"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "stop"]),
             "danger": True,
             "inline": True,
             "confirm": "Stop tmux 'doha' and any running repo/git sync on the VM?",
-            "fn": lambda: streamer.start("Stop Build", ["tools/gcp-build.sh", "stop"]),
+            "fn": lambda: streamer.start("Stop Build", ["tools/cloud.sh", "stop"]),
         },
         {"type": "SPACER"},
         {"type": "HEADER", "cat": "DEVICE", "label": "TOOLS & DEVICE"},
@@ -1452,10 +1481,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Fetch Zips",
             "desc": "Copies all zips and images from the VM into ./gcp-out/ and verifies exact byte sizes (auto-retrying truncated transfers).",
             "tip": "Run before VM deletion if you want local flashable copies on this PC.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "fetch"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "fetch"]),
             "danger": False,
             "inline": True,
-            "fn": lambda: streamer.start("Fetch Zips Locally", ["tools/gcp-build.sh", "fetch"]),
+            "fn": lambda: streamer.start("Fetch Zips Locally", ["tools/cloud.sh", "fetch"]),
         },
         {
             "type": "ACTION",
@@ -1463,11 +1492,11 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Publish Release",
             "desc": "Uploads all built zips/images in /mnt/build/zips to GitHub Release under the active TAG.",
             "tip": "Press [t] first to set TAG (default crdroid-YYYYMMDD). Streams inline.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "release"], {"TAG": st.tag}),
+            "cmd": fmt_cmd(["tools/cloud.sh", "release"], {"TAG": st.tag}),
             "danger": True,
             "inline": True,
             "confirm": f"Publish /mnt/build/zips to GitHub Release tag '{st.tag}'?",
-            "fn": lambda: streamer.start("Publish Release", ["tools/gcp-build.sh", "release"], extra_env={"TAG": st.tag}),
+            "fn": lambda: streamer.start("Publish Release", ["tools/cloud.sh", "release"], extra_env={"TAG": st.tag}),
         },
         {
             "type": "ACTION",
@@ -1475,7 +1504,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Update OTA Feed",
             "desc": "Writes ota/<channel>/doha.json and ota/<channel>/doha_changelog.txt in your repo (supports --dry-run preview).",
             "tip": "Remove --dry-run to write & push. Streams inline.",
-            "cmd": f"tools/gcp-build.sh ota {shlex.quote(st.tag)} <owner/repo> [--dry-run]",
+            "cmd": f"tools/cloud.sh ota {shlex.quote(st.tag)} <owner/repo> [--dry-run]",
             "danger": False,
             "inline": True,
             "input": {"label": "OTA tag [--dry-run]", "default": f"{st.tag} --dry-run", "on_submit": _run_ota},
@@ -1487,7 +1516,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Promote Test→Std",
             "desc": "Copies the tested ota/test/doha.json entry into ota/standard/doha.json without rebuilding.",
             "tip": "Remove --dry-run to push to GitHub. Streams inline.",
-            "cmd": f"tools/gcp-build.sh promote {shlex.quote(st.tag)} [--dry-run]",
+            "cmd": f"tools/cloud.sh promote {shlex.quote(st.tag)} [--dry-run]",
             "danger": False,
             "inline": True,
             "input": {"label": "Promote tag [--dry-run]", "default": f"{st.tag} --dry-run", "on_submit": _run_promote},
@@ -1499,10 +1528,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "SSH into VM",
             "desc": "Opens an interactive SSH terminal on the GCP build VM.",
             "tip": "Opens VM shell (switches to terminal until you exit SSH).",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "ssh"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "ssh"]),
             "danger": False,
             "inline": False,
-            "fn": lambda: run_cmd(["tools/gcp-build.sh", "ssh"], pause=False),
+            "fn": lambda: run_cmd(["tools/cloud.sh", "ssh"], pause=False),
         },
         {
             "type": "ACTION",
@@ -1510,10 +1539,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Attach tmux",
             "desc": "Attaches directly to the live 'doha' tmux session on the VM.",
             "tip": "Opens VM tmux (press Ctrl-B then D to detach back to TUI).",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "att"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "att"]),
             "danger": False,
             "inline": False,
-            "fn": lambda: run_cmd(["tools/gcp-build.sh", "att"], pause=False),
+            "fn": lambda: run_cmd(["tools/cloud.sh", "att"], pause=False),
         },
         {
             "type": "ACTION",
@@ -1521,11 +1550,11 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Delete VM",
             "desc": "Permanently deletes the GCP instance and its ephemeral local NVMe disks to stop cloud billing immediately.",
             "tip": "Always ensure Fetch Zips and Drive Backup finished first! Confirms inside TUI.",
-            "cmd": fmt_cmd(["tools/gcp-build.sh", "delete"]),
+            "cmd": fmt_cmd(["tools/cloud.sh", "delete"]),
             "danger": True,
             "inline": True,
             "confirm": "Delete the GCP VM now? (Ensure fetch & backup finished!)",
-            "fn": lambda: streamer.start("Delete GCP VM", ["tools/gcp-build.sh", "delete"]),
+            "fn": lambda: streamer.start("Delete GCP VM", ["tools/cloud.sh", "delete"]),
         },
         {
             "type": "ACTION",
@@ -1533,10 +1562,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Device Check (ADB)",
             "desc": "Runs tools/device-check.sh over ADB to verify Wi-Fi, tethering, Dolby, SELinux, and EROFS mounts after flashing.",
             "tip": "Connect Moto G8 Plus via USB with ADB enabled. Streams inline.",
-            "cmd": "tools/device-check.sh",
+            "cmd": "tools/device.sh check",
             "danger": False,
             "inline": True,
-            "fn": lambda: streamer.start("Device Check (ADB)", ["tools/device-check.sh"]),
+            "fn": lambda: streamer.start("Device Check (ADB)", ["tools/device.sh", "check"]),
         },
         {
             "type": "ACTION",
@@ -1544,10 +1573,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Flash ROM",
             "desc": "Runs tools/flash.sh interactively to flash boot/dtbo/vbmeta and sideload the fetched ROM zip.",
             "tip": "Suspends TUI for interactive fastboot/adb prompts.",
-            "cmd": "tools/flash.sh",
+            "cmd": "tools/device.sh flash",
             "danger": True,
             "inline": False,
-            "fn": lambda: run_cmd(["tools/flash.sh"]),
+            "fn": lambda: run_cmd(["tools/device.sh", "flash"]),
         },
         {
             "type": "ACTION",
@@ -1555,18 +1584,18 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "ADB Perf Audit",
             "desc": "Checks live thermal ceiling (45°C), schedutil rate limits, lmkd PSI, app freezer, zram, and hardened sysctls over ADB.",
             "tip": "Connect Moto G8 Plus via USB with ADB enabled. Streams inline.",
-            "cmd": fmt_cmd(["tools/perf-audit.sh"]),
+            "cmd": fmt_cmd(["tools/device.sh", "perf"]),
             "danger": False,
             "inline": True,
-            "fn": lambda: streamer.start("ADB Perf & Hardening Audit", ["tools/perf-audit.sh"]),
+            "fn": lambda: streamer.start("ADB Perf & Hardening Audit", ["tools/device.sh", "perf"]),
         },
         {
             "type": "ACTION",
             "cat": "DEVICE",
             "label": "Scan Bugreport",
-            "desc": "Runs tools/bugreport-scan.py against a captured Android bugreport to surface panics, SELinux denials, and errors.",
+            "desc": "Runs tools/studio.py --bugreport against a captured Android bugreport to surface panics, SELinux denials, and errors.",
             "tip": "Enter '<path>' or '<path> <area>' (diagnostics/selinux/thermal/panics). Streams inline.",
-            "cmd": "tools/bugreport-scan.py [--area <area>] <bugreport.zip>",
+            "cmd": "tools/studio.py --bugreport [--area <area>] <bugreport.zip>",
             "danger": False,
             "inline": True,
             "input": {"label": "Bugreport path [area]", "default": "", "on_submit": _run_bugreport},
@@ -1866,9 +1895,9 @@ def tui_main(stdscr) -> None:
 
     def toggle_build_log_mode() -> None:
         if streamer.raw_mode:
-            streamer.start("Build Logs (Clean)", ["tools/gcp-build.sh", "logs"], raw_mode=False, is_build_log=True)
+            streamer.start("Build Logs (Clean)", ["tools/cloud.sh", "logs"], raw_mode=False, is_build_log=True)
         else:
-            streamer.start("Build Logs (Full Raw)", ["tools/gcp-build.sh", "logs", "--full"], raw_mode=True, is_build_log=True)
+            streamer.start("Build Logs (Full Raw)", ["tools/cloud.sh", "logs", "--full"], raw_mode=True, is_build_log=True)
 
     last_stream_ver = -1
     need_redraw = True

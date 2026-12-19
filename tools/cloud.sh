@@ -312,6 +312,328 @@ channel_for_vm() {
 
 # The VM gets the token, uses it, and deletes it again -- one place, so
 # `finish` and `release` cannot drift apart.
+
+# DRY persistent SSH log streamer (replaces 3 duplicated log loops)
+stream_remote_log() {
+  local rfile=$1 off=$2 fmt=${3:-0}
+  local first=1
+  while :; do
+    if [ "$fmt" = 1 ]; then
+      local skip=""
+      [ "$first" = 1 ] && [ "$off" -gt 0 ] && skip=--skip-first
+      gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
+        --command "tail -c +$((off + 1)) -F $rfile" 2>/dev/null \
+        | python3 "$LOGFMT" --logfmt --pending "$pending" --state "$state" --seen "$seen" --color "$log_color" $skip - || true
+      first=0
+      off=$(gcloud_ compute ssh "$VM" --command "wc -c < $rfile 2>/dev/null || echo 0" 2>/dev/null | tr -d '[:space:]')
+      case ${off:-} in ''|*[!0-9]*) off=0 ;; esac
+    else
+      if [ "$first" = 1 ]; then
+        gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
+          --command "tail -c +$((off + 1)) -F $rfile" 2>/dev/null || true
+        first=0
+      else
+        gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
+          --command "tail -n 50 -F $rfile" 2>/dev/null || true
+      fi
+    fi
+    sleep 3
+  done
+}
+
+cmd_drive_backup() (
+# Keep the expensive part of the GCP build tree (the repo metadata and the
+# ccache) in personal Google Drive, so a fresh VM does not start from a
+# 9-hour cold build. Separate from tools/gcp-build.sh: nothing in the
+# build/release chain depends on Drive.
+#
+#   tools/drive-backup.sh auth              # write the remote from your OAuth client
+#   tools/drive-backup.sh backup            # .repo + ccache -> Drive (restic)
+#   BACKUP_WAIT=1 tools/drive-backup.sh backup   # wait for an active build first
+#   FULL_TREE=1  tools/drive-backup.sh backup    # also snapshot the worktrees
+#   tools/drive-backup.sh restore           # latest Drive snapshot -> a fresh VM
+#   tools/drive-backup.sh status            # snapshots on Drive / is a job running
+#   tools/drive-backup.sh reset             # purge old restic repo, generate & upload new pass
+#
+# The work runs inside tmux on the VM, so a dropped laptop connection cannot
+# interrupt it. restic on top of rclone chunks and deduplicates, so a later
+# backup uploads only what changed and Drive holds one history, not one blob
+# per run.
+#
+# Why the worktree is not in the snapshot by default: src/ is millions of small
+# files that `repo sync` re-creates from the network in 10-25 minutes, while
+# src/.repo (33G) is the part that costs a full re-download. ccache (12G) is
+# what makes the build incremental. Together ~45G raw. FULL_TREE=1 adds the
+# worktrees, which only saves the sync when the network is the bottleneck.
+#
+#   RCLONE_CONF      local rclone.conf          (default: ~/.config/rclone/rclone.conf)
+#   BACKUP_REMOTE    rclone directory           (default: gdrive:doha-backup/crdroid-17.0)
+#   RESTIC_REPOSITORY                    (default: rclone:$BACKUP_REMOTE/restic)
+#   RESTIC_PASSWORD / RESTIC_PASSWORD_FILE
+#                    the repository passphrase; the file (default ~/.restic-pass)
+#                    is pushed to the VM, so both backup and restore work on a
+#                    VM that has never seen it. Without it snapshots are
+#                    unrecoverable -- keep a copy off the VM.
+#   RCLONE_CLIENT_ID / RCLONE_CLIENT_SECRET / RCLONE_TOKEN
+#                    `auth` only: your own Google OAuth client and the JSON from
+#                    `rclone authorize "drive" "$RCLONE_CLIENT_ID" "$RCLONE_CLIENT_SECRET"`
+#                    (rclone's built-in client is deprecated)
+#   BACKUP_WAIT=1    wait for tmux doha/publish to finish cleanly before uploading
+#   FULL_TREE=1      snapshot all of src/, not only src/.repo
+#   NAME/PROJECT/ZONE  VM to use (default: crdroid-build / customrom-514215 / asia-south1-a)
+#
+# Restoring needs the VM created and set up first:
+#   tools/gcp-build.sh create && tools/gcp-build.sh setup
+#   tools/drive-backup.sh restore
+set -euo pipefail
+
+PROJECT=${PROJECT:-customrom-514215}
+ZONE=${ZONE:-asia-south1-a}
+NAME=${NAME:-crdroid-build}
+SESSION=doha
+RCLONE_CONF=${RCLONE_CONF:-$HOME/.config/rclone/rclone.conf}
+BACKUP_REMOTE=${BACKUP_REMOTE:-gdrive:doha-backup/crdroid-17.0}
+RESTIC_REPO=${RESTIC_REPOSITORY:-rclone:$BACKUP_REMOTE/restic}
+RESTIC_PASS_FILE=${RESTIC_PASSWORD_FILE:-$HOME/.restic-pass}
+PASS_REMOTE=${PASS_REMOTE:-$BACKUP_REMOTE/restic-pass.txt}
+UPLOAD_PASS=${UPLOAD_PASS:-1}
+BACKUP_WAIT=${BACKUP_WAIT:-0}
+FULL_TREE=${FULL_TREE:-0}
+
+
+need_vm() {
+  local s; s=$(instance_status)
+  [ "$s" = RUNNING ] || { echo "$1: $NAME is $s" >&2; exit 1; }
+  [ -s "$RCLONE_CONF" ] || { echo "$1: missing rclone config: $RCLONE_CONF" >&2; exit 1; }
+  case $BACKUP_WAIT in 0|1) ;; *) echo "BACKUP_WAIT must be 0 or 1" >&2; exit 1 ;; esac
+  case $FULL_TREE in 0|1) ;; *) echo "FULL_TREE must be 0 or 1" >&2; exit 1 ;; esac
+}
+
+# Install rclone/restic and the rclone config on the VM. The config holds an
+# OAuth token, so it is mode 600.
+push_prereqs() {
+  gcloud_ compute scp --quiet "$RCLONE_CONF" "$NAME:.rclone.conf.tmp" >/dev/null
+  gcloud_ compute ssh "$NAME" --command "
+    set -e
+    mkdir -p ~/.config/rclone && mv ~/.rclone.conf.tmp ~/.config/rclone/rclone.conf
+    chmod 600 ~/.config/rclone/rclone.conf
+    if ! command -v rclone >/dev/null || ! command -v restic >/dev/null; then
+      sudo apt-get -o DPkg::Lock::Timeout=900 update -qq
+      sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq rclone restic
+    fi
+    rclone lsd '${BACKUP_REMOTE%%:*}:' >/dev/null
+  " || { echo "prereqs failed: is the Drive remote authorised? try: rclone config reconnect ${BACKUP_REMOTE%%:*}" >&2; exit 1; }
+}
+
+# restic cannot read the repository without the passphrase, and a fresh VM has
+# never seen it. Push RESTIC_PASSWORD or the file it names, always to the fixed
+# VM path the tmux jobs expect.
+# Try to recover the passphrase from Drive if the local file is missing.
+fetch_pass_from_drive() {
+  command -v rclone >/dev/null || return 1
+  [ -s "$RCLONE_CONF" ] || return 1
+  local tmp; tmp=$(mktemp)
+  if rclone --config "$RCLONE_CONF" copyto "$PASS_REMOTE" "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+    umask 077
+    mkdir -p "$(dirname "$RESTIC_PASS_FILE")"
+    mv "$tmp" "$RESTIC_PASS_FILE"
+    chmod 600 "$RESTIC_PASS_FILE"
+    echo "pass: recovered $RESTIC_PASS_FILE from $PASS_REMOTE"
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+upload_pass_to_drive() {
+  [ "$UPLOAD_PASS" = 1 ] || return 0
+  command -v rclone >/dev/null || return 0
+  [ -s "$RCLONE_CONF" ] || return 0
+  if [ -n "${RESTIC_PASSWORD:-}" ]; then
+    printf '%s\n' "$RESTIC_PASSWORD" | rclone --config "$RCLONE_CONF" rcat "$PASS_REMOTE" \
+      && echo "pass: uploaded passphrase copy to $PASS_REMOTE"
+  elif [ -s "$RESTIC_PASS_FILE" ]; then
+    rclone --config "$RCLONE_CONF" copyto "$RESTIC_PASS_FILE" "$PASS_REMOTE" \
+      && echo "pass: uploaded passphrase copy to $PASS_REMOTE"
+  fi
+}
+
+push_restic_pass() {
+  if [ -z "${RESTIC_PASSWORD:-}" ] && [ ! -s "$RESTIC_PASS_FILE" ]; then
+    fetch_pass_from_drive || true
+  fi
+  if [ -n "${RESTIC_PASSWORD:-}" ]; then
+    printf '%s\n' "$RESTIC_PASSWORD" \
+      | gcloud_ compute ssh "$NAME" --command 'umask 077; cat > ~/.restic-pass' \
+      || { echo "pass: could not write ~/.restic-pass" >&2; exit 1; }
+  elif [ -s "$RESTIC_PASS_FILE" ]; then
+    gcloud_ compute scp --quiet "$RESTIC_PASS_FILE" "$NAME:.restic-pass.tmp" >/dev/null
+    gcloud_ compute ssh "$NAME" --command 'mv ~/.restic-pass.tmp ~/.restic-pass; chmod 600 ~/.restic-pass'
+  else
+    echo "missing restic passphrase: set RESTIC_PASSWORD or RESTIC_PASSWORD_FILE (default $RESTIC_PASS_FILE)" >&2
+    exit 1
+  fi
+}
+
+case "${1:-}" in
+auth)
+  # Google has deprecated rclone's built-in client ID, so the remote must be
+  # created from your own OAuth client. Non-interactive: the token comes from
+  # `rclone authorize "drive" "$RCLONE_CLIENT_ID" "$RCLONE_CLIENT_SECRET"`,
+  # which prints a JSON object to paste into RCLONE_TOKEN.
+  # Anything not in the environment is asked for here, without echo, so the
+  # values are pasted into a prompt instead of sitting in shell history.
+  if [ -z "${RCLONE_CLIENT_ID:-}" ]; then
+    read -r -p 'Google OAuth client ID: ' RCLONE_CLIENT_ID
+  fi
+  if [ -z "${RCLONE_CLIENT_SECRET:-}" ]; then
+    read -rs -p 'Google OAuth client secret (hidden): ' RCLONE_CLIENT_SECRET; echo
+  fi
+  if [ -z "${RCLONE_TOKEN:-}" ]; then
+    read -rs -p 'Token JSON from rclone authorize (hidden): ' RCLONE_TOKEN; echo
+  fi
+  [ -n "$RCLONE_CLIENT_ID" ] || { echo "auth: client ID is empty" >&2; exit 1; }
+  [ -n "$RCLONE_CLIENT_SECRET" ] || { echo "auth: client secret is empty" >&2; exit 1; }
+  [ -n "$RCLONE_TOKEN" ] || { echo "auth: token is empty" >&2; exit 1; }
+  command -v rclone >/dev/null || { echo "auth: rclone is not installed" >&2; exit 1; }
+  remote=${BACKUP_REMOTE%%:*}
+  case $remote in ''|*[!A-Za-z0-9_-]*) echo "auth: bad remote in BACKUP_REMOTE: $BACKUP_REMOTE" >&2; exit 1 ;; esac
+  mkdir -p "$(dirname "$RCLONE_CONF")"
+  if [ -s "$RCLONE_CONF" ]; then
+    cp -p "$RCLONE_CONF" "$RCLONE_CONF.bak.$(date +%Y%m%d%H%M%S)" &&
+      echo "auth: kept the previous config as $RCLONE_CONF.bak.*"
+  fi
+  rclone --config "$RCLONE_CONF" config create "$remote" drive \
+    client_id "$RCLONE_CLIENT_ID" client_secret "$RCLONE_CLIENT_SECRET" \
+    scope drive token "$RCLONE_TOKEN" || { echo "auth: rclone config create failed" >&2; exit 1; }
+  rclone --config "$RCLONE_CONF" lsd "$remote:" >/dev/null \
+    || { echo "auth: the token cannot list $remote: (revoked or wrong account?)" >&2; exit 1; }
+  echo "auth: $remote configured in $RCLONE_CONF"
+  rclone --config "$RCLONE_CONF" mkdir "${RESTIC_REPO#rclone:}" &&
+    echo "auth: restic repository path ready: $RESTIC_REPO" ;;
+
+backup)
+  need_vm backup
+  push_restic_pass
+  upload_pass_to_drive
+  tmpd=$(mktemp -d); trap 'rm -rf "$tmpd"' EXIT
+  cat > "$tmpd/doha-backup.sh" <<'BACKUP_SH'
+set -uo pipefail
+exec >>"$HOME/backup.log" 2>&1
+BUILD=/mnt/build
+CACHE=$([ -b /dev/nvme0n2 ] && echo /mnt/cache || echo "$BUILD/cache")
+FULL_TREE=${FULL_TREE:-0}
+BACKUP_WAIT=${BACKUP_WAIT:-0}
+SESS=${SESS:-doha}
+rm -f "$HOME/backup.exit"
+fail() { echo "backup FAILED: $*"; echo 1 > "$HOME/backup.exit"; exit 1; }
+
+echo "=== backup start $(date -u) repo=$RESTIC_REPOSITORY tree=$FULL_TREE wait=$BACKUP_WAIT ==="
+if tmux has-session -t "$SESS" 2>/dev/null || tmux has-session -t publish 2>/dev/null; then
+  [ "$BACKUP_WAIT" = 1 ] ||
+    fail "a build/publish tmux session is active; finish first or use BACKUP_WAIT=1"
+  echo "waiting for active build/publish sessions to end..."
+  while tmux has-session -t "$SESS" 2>/dev/null || tmux has-session -t publish 2>/dev/null; do
+    sleep 60
+  done
+  if [ -f "$HOME/build.exit" ] && [ "$(cat "$HOME/build.exit")" != 0 ]; then
+    fail "build exited $(cat "$HOME/build.exit"); refusing to back up a broken tree"
+  fi
+  echo "sessions finished $(date -u), starting backup"
+fi
+
+case $RESTIC_REPOSITORY in
+  rclone:*) rclone mkdir "${RESTIC_REPOSITORY#rclone:}" || fail "rclone mkdir failed" ;;
+esac
+restic snapshots --no-lock >/dev/null 2>&1 || restic init || fail "restic init failed"
+if [ "$FULL_TREE" = 1 ]; then
+  paths=("$BUILD/src" "$CACHE/ccache")
+else
+  paths=("$BUILD/src/.repo" "$CACHE/ccache")
+fi
+restic backup --tag doha --one-file-system "${paths[@]}" || fail "restic backup failed"
+restic snapshots --tag doha --compact | tail -5
+echo 0 > "$HOME/backup.exit"
+echo "=== backup done $(date -u) ==="
+BACKUP_SH
+  push_prereqs
+  gcloud_ compute scp --quiet "$tmpd/doha-backup.sh" "$NAME:doha-backup.sh" >/dev/null
+  gcloud_ compute ssh "$NAME" --command "
+    chmod +x \$HOME/doha-backup.sh
+    tmux kill-session -t backup 2>/dev/null || true
+    tmux new-session -d -s backup \"RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass FULL_TREE='$FULL_TREE' BACKUP_WAIT='$BACKUP_WAIT' SESS='$SESSION' \$HOME/doha-backup.sh\"
+    sleep 2; tmux ls; tail -n 3 \$HOME/backup.log 2>/dev/null || true"
+  echo "backup: snapshotting .repo + ccache to $RESTIC_REPO in tmux 'backup' on $NAME"
+  echo "watch:  gcloud compute ssh $NAME --zone $ZONE --command 'tail -f ~/backup.log'"
+  echo "result: gcloud compute ssh $NAME --zone $ZONE --command 'cat ~/backup.exit'  (0 = ok)" ;;
+
+restore)
+  need_vm restore
+  push_restic_pass
+  tmpd=$(mktemp -d); trap 'rm -rf "$tmpd"' EXIT
+  cat > "$tmpd/doha-restore.sh" <<'RESTORE_SH'
+set -uo pipefail
+exec >>"$HOME/restore.log" 2>&1
+BUILD=/mnt/build
+CACHE=$([ -b /dev/nvme0n2 ] && echo /mnt/cache || echo "$BUILD/cache")
+rm -f "$HOME/restore.exit"
+fail() { echo "restore FAILED: $*"; echo 1 > "$HOME/restore.exit"; exit 1; }
+
+echo "=== restore start $(date -u) repo=$RESTIC_REPOSITORY ==="
+mkdir -p "$BUILD" "$CACHE"
+restic snapshots --tag doha --latest 1 >/dev/null 2>&1 || fail "no doha snapshot on $RESTIC_REPOSITORY"
+
+snap=$(restic snapshots --tag doha --latest 1 --json | sed -n 's/.*"short_id":"\([0-9a-f]*\)".*/\1/p' | tail -1)
+[ -n "$snap" ] || fail "could not read the latest snapshot id"
+echo "restoring snapshot $snap..."
+restic restore "$snap" --target / || fail "restic restore failed"
+
+df -h "$BUILD" "$CACHE"
+echo 0 > "$HOME/restore.exit"
+echo "=== restore done $(date -u) ==="
+RESTORE_SH
+  push_prereqs
+  gcloud_ compute ssh "$NAME" --command "RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass restic snapshots --tag doha --latest 1 >/dev/null" \
+    || { echo "restore: no doha snapshot on $RESTIC_REPO" >&2; exit 1; }
+  gcloud_ compute scp --quiet "$tmpd/doha-restore.sh" "$NAME:doha-restore.sh" >/dev/null
+  gcloud_ compute ssh "$NAME" --command "
+    chmod +x \$HOME/doha-restore.sh
+    tmux kill-session -t restore 2>/dev/null || true
+    tmux new-session -d -s restore \"RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass \$HOME/doha-restore.sh\"
+    sleep 2; tmux ls; tail -n 3 \$HOME/restore.log 2>/dev/null || true"
+  echo "restore: pulling $RESTIC_REPO in tmux 'restore' on $NAME"
+  echo "watch:  gcloud compute ssh $NAME --zone $ZONE --command 'tail -f ~/restore.log'"
+  echo "result: gcloud compute ssh $NAME --zone $ZONE --command 'cat ~/restore.exit'  (0 = ok)"
+  echo "next:   tools/gcp-build.sh build   (repo sync refills the worktrees, then increments)" ;;
+
+status)
+  need_vm status
+  gcloud_ compute ssh "$NAME" --command "
+    echo '--- tmux ---'; tmux ls 2>&1
+    echo '--- backup ---'; tail -n 3 ~/backup.log 2>/dev/null || echo 'no backup.log'
+    echo '--- restore ---'; tail -n 3 ~/restore.log 2>/dev/null || echo 'no restore.log'
+    echo '--- snapshots ---'
+    RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass \
+      restic snapshots --tag doha --compact 2>&1 | tail -5
+    df -h /mnt/build /mnt/cache | tail -2" ;;
+
+reset)
+  [ -s "$RCLONE_CONF" ] || { echo "reset: missing rclone config: $RCLONE_CONF" >&2; exit 1; }
+  command -v rclone >/dev/null || { echo "reset: rclone is not installed" >&2; exit 1; }
+  rclone --config "$RCLONE_CONF" purge "${RESTIC_REPO#rclone:}" 2>/dev/null || true
+  umask 077
+  mkdir -p "$(dirname "$RESTIC_PASS_FILE")"
+  openssl rand -base64 32 > "$RESTIC_PASS_FILE"
+  chmod 600 "$RESTIC_PASS_FILE"
+  echo "reset: wrote fresh passphrase to $RESTIC_PASS_FILE"
+  UPLOAD_PASS=1 upload_pass_to_drive ;;
+
+*)
+  awk 'NR>1 { if (/^set /) exit; sub(/^# ?/, ""); print }' "$0"
+  exit 1 ;;
+esac
+)
+
 publish_release() {
   printf '%s' "$(resolve_token)" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.gh_token'
   remote_exec release "$TAG" "$GH_REPO"
@@ -507,6 +829,16 @@ release_notes() {
   fi
   local meta_line="**Variants:** $variants · **branch:** $BRANCH · **manifest:** $(git -C "$MANIFEST" rev-parse --short HEAD 2>/dev/null || echo unknown)"
   [ -n "$sec_patch" ] && meta_line="$meta_line · **security patch:** $sec_patch"
+  local fs_note gapps_note
+  if [ "$BRANCH" = "erofs" ]; then
+    local ng_name
+    ng_name=$(sed -n 's/.*"\(NikGapps-[^"]*\.zip\)".*/\1/p' "$MANIFEST/tools/studio.py" 2>/dev/null | head -1)
+    fs_note="All 3 variants use **EROFS** for \`/system\` and \`/vendor\`: Standard (baked NikGapps), Debloat (baked NikGapps), and Vanilla (no GApps)."
+    gapps_note="**Standard** and **Debloat** already include official crDroid NikGapps (\`${ng_name:-NikGapps-crdroid-official-arm64}\`) baked into EROFS \`/system\`—do **not** sideload GApps on top. **Vanilla** ships no Google apps."
+  else
+    fs_note="Each zip has its own images (\`crDroid-doha-*-boot.img\` for Standard, \`crDroid-doha-*-debloat-boot.img\` for Debloat)."
+    gapps_note="No Google apps included. Sideload crDroid's official Android 17 NikGapps (or MindTheGapps 17.0.0 arm64) right after the ROM in the same recovery session."
+  fi
   cat <<EOF
 crDroid $ver (Android $android_rel) for the Motorola Moto G8 Plus — device \`doha\`, tree \`amogus_doha\`.
 Maintained by **Ishwar Chandra** ([@ishwar-chandra](https://github.com/ishwar-chandra)).
@@ -519,12 +851,7 @@ ${changes:-See the repository CHANGELOG.md for this build.}
 
 ## Flash it
 
-The phone is A/B and recovery lives inside \`boot\`. All 3 variants use **EROFS** for \`/system\` and \`/vendor\`:
-- **Standard** (\`crDroid-doha-*.zip\`) — full crDroid + official crDroid NikGapps baked in.
-- **Debloat** (\`crDroid-doha-*-debloat.zip\`) — debloated crDroid + official crDroid NikGapps baked in.
-- **Vanilla** (\`crDroid-doha-*-vanilla.zip\`) — full crDroid, no GApps.
-
-Each zip has its own matching \`boot.img\`, \`dtbo.img\`, and \`vbmeta.img\`.
+The phone is A/B and recovery lives inside \`boot\`. $fs_note
 
 1. Unlock the bootloader. From stock or another ROM, flash the images of this release:
    \`\`\`
@@ -539,9 +866,7 @@ Each zip has its own matching \`boot.img\`, \`dtbo.img\`, and \`vbmeta.img\`.
 
 ## Google apps
 
-**Standard** and **Debloat** builds already include the official crDroid Android 17 NikGapps
-(\`$(sed -n 's/.*"\(NikGapps-[^"]*\.zip\)".*/\1/p' "$MANIFEST/tools/extract-nikgapps.py" 2>/dev/null | head -1 || echo NikGapps-crdroid-official-arm64)\`) baked directly into the EROFS \`/system\` image—do
-**not** sideload GApps on top. **Vanilla** ships no Google apps (read-only EROFS; use microG if needed).
+$gapps_note
 
 ## Checksums
 
@@ -784,7 +1109,7 @@ REMOTE
 case "${1:-}" in
   setup|build|state|stop|verify|release|ota|att|logs|ssh|fetch|finish|auto-finish|delete|pipeline|pipeline-logs|pipeline-stop)
     resolve_instance; resolve_vuser ;;
-  create|build-both|validate)
+  create|build-both|validate|backup-auth|backup|restore|backup-status|backup-reset|-h|--help|help|'')
     # create/build-both may run on a fresh project, so default name and zone.
     NAME=${NAME:-crdroid-build}
     ZONE=${ZONE:-asia-south1-a} ;;
@@ -1034,92 +1359,7 @@ build)
   fi ;;
 
 auto-finish)
-  # Publish the variant that is building, then build + publish the other one,
-  # all on the VM: nothing after this call needs this machine, so a dropped
-  # connection cannot leave a finished build unpublished. The VM is kept.
-  status=$(instance_status)
-  [ "$status" = RUNNING ] || { echo "auto-finish: $NAME is $status" >&2; exit 1; }
-  first=${FIRST_VARIANT:-${DEBLOAT:-0}}
-  case $first in 0|1) ;; *) echo "FIRST_VARIANT must be 0 or 1" >&2; exit 1 ;; esac
-  tmpd=$(mktemp -d); trap 'rm -rf "$tmpd"' EXIT
-  # The remote half of every other mode, verbatim: it is the script's own heredoc.
-  sed -n "/<<'REMOTE'\$/,/^REMOTE\$/p" "$0" | sed '1d;$d' > "$tmpd/doha-remote.sh"
-  grep -q '^MODE=' "$tmpd/doha-remote.sh" || { echo "auto-finish: could not extract the remote script" >&2; exit 1; }
-  cat > "$tmpd/doha-chain.sh" <<'CHAIN'
-#!/bin/bash
-# Runs ON the VM (tools/gcp-build.sh auto-finish starts it in tmux 'publish'):
-# publish the variant that is currently building, build the other one, publish
-# that too. No workstation involvement and no VM deletion.
-set -uo pipefail
-export PATH="$HOME/bin:$PATH"
-R=$HOME/doha-remote.sh
-exec >>"$HOME/doha-chain.log" 2>&1
-FIRST=${FIRST:-0}
-SECOND=$([ "$FIRST" = 1 ] && echo 0 || echo 1)
-chan() { [ "$1" = 1 ] && echo debloat || echo standard; }
-
-run() { local mode=$1 deb=$2; shift 2
-        bash "$R" "$mode" "$REPO" "$BRANCH" "$VARIANT" "$SESS" "$SYNC" \
-             "$SWAP" "$JOBS_" "$DEPTH" "$deb" "$@"; }
-
-wait_build() {
-    while [ ! -f "$HOME/build.exit" ]; do sleep 60; done
-    code=$(cat "$HOME/build.exit")
-    echo "build.exit=$code $(date -u +%H:%M)"
-    [ "$code" = 0 ]
-}
-
-token() { cp -f "$HOME/.gh_token_master" "$HOME/.gh_token" && chmod 600 "$HOME/.gh_token"; }
-
-save_prop() {   # keep each variant's props: out/ only holds the last one
-    local ch=$1 c
-    for c in /mnt/build/src/out/target/product/amogus_doha/system/build.prop \
-             /mnt/build/src/out/target/product/amogus_doha/obj/ETC/system_build_prop_intermediates/build.prop; do
-        [ -s "$c" ] && cp -f "$c" "$HOME/build.prop.$ch" && return 0
-    done
-    echo "warning: no build.prop to save for $ch" >&2
-    return 1
-}
-
-echo "chain start $(date -u) branch=$BRANCH first-variant=$(chan "$FIRST")"
-
-# Build BOTH variants first and publish once at the end. Publishing the first
-# variant on its own leaves a window where the release (and the OTA feed) offers
-# only one variant, and people on the other channel grab the wrong zip.
-wait_build && save_prop "$(chan "$FIRST")" || { echo "first build failed, stopping"; exit 1; }
-run verify "$FIRST" || { echo "first variant verify FAILED"; exit 1; }
-
-rm -f "$HOME/build.exit"
-git -C /mnt/build/manifest fetch -q origin "$BRANCH" &&
-  git -C /mnt/build/manifest checkout -q -B "$BRANCH" FETCH_HEAD
-echo "manifest for second build: $(git -C /mnt/build/manifest log -1 --format='%h %s')"
-run build "$SECOND" 0 || { echo "second build failed to start"; exit 1; }
-wait_build && save_prop "$(chan "$SECOND")" || { echo "second build failed, nothing published"; exit 1; }
-run verify "$SECOND" || { echo "second variant verify FAILED, nothing published"; exit 1; }
-
-# One release carries every variant now sitting in zips/.
-token; run release "$SECOND" "$TAG" "$GHR" || { echo "release FAILED, nothing published"; exit 1; }
-echo "released $TAG with both variants $(date -u +%H:%M)"
-token; run ota "$SECOND" "$TAG" "$OTAR" "" "$GHR" standard "$OTAB" || { echo "standard ota FAILED"; exit 1; }
-token; run ota "$SECOND" "$TAG" "$OTAR" "" "$GHR" debloat "$OTAB" || { echo "debloat ota FAILED"; exit 1; }
-
-shred -u "$HOME/.gh_token_master" 2>/dev/null || rm -f "$HOME/.gh_token_master"
-rm -f "$HOME/.gh_token"
-echo "chain done $(date -u): both variants published together under $TAG, VM kept"
-CHAIN
-  gcloud_ compute scp --quiet "$tmpd/doha-remote.sh" "$VM:doha-remote.sh" >/dev/null
-  gcloud_ compute scp --quiet "$tmpd/doha-chain.sh" "$VM:doha-chain.sh" >/dev/null
-  printf '%s' "$(resolve_token)" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.gh_token_master'
-  gcloud_ compute ssh "$VM" --command "chmod +x \$HOME/doha-chain.sh; tmux kill-session -t publish 2>/dev/null; tmux new-session -d -s publish \"REPO='$REPO' BRANCH='$BRANCH' VARIANT='$VARIANT' SESS='$SESSION' SYNC='$SYNC_JOBS' SWAP='$SWAP_GB' JOBS_='$JOBS' DEPTH='${REPO_DEPTH:-}' TAG='${TAG:-}' GHR='$GH_REPO' OTAR='$OTA_REPO' OTAB='$OTA_BRANCH' FIRST='$first' \$HOME/doha-chain.sh\"; sleep 2; tmux ls; tail -n 3 \$HOME/doha-chain.log 2>/dev/null || true"
-  echo "auto-finish: chain runs in tmux 'publish' on $VM; log: $VM:~/doha-chain.log"
-  echo "auto-finish: builds $([ "$first" = 1 ] && echo debloat || echo standard), then $([ "$first" = 1 ] && echo standard || echo debloat), and publishes both in one release; the VM is not deleted" ;;
-
-setup)
-  remote_exec setup
-  # Remember which account owns the build state: `logs`, `state` and `finish`
-  # then keep working after the local username changes (see resolve_vuser).
-  gcloud_ compute instances add-metadata "$NAME" --metadata=doha-build-user="$VUSER" >/dev/null
-  echo "build state owner: $VUSER (recorded in $NAME metadata; VUSER=... overrides)" ;;
+  exec "$0" pipeline ;;
 state|verify) remote_exec "$1" ;;
 
 att)    gcloud compute ssh "$VM" --project "$PROJECT" --zone "$ZONE" -- tmux attach -t "$SESSION" ;;
@@ -1133,7 +1373,19 @@ logs)
   case ${2:-} in
     --full|-f|--raw) full=1 ;;
     '') ;;
-    *) echo "usage: $0 logs [--full]" >&2; exit 1 ;;
+    backup-auth)   shift; cmd_drive_backup auth "$@" ;;
+backup)        shift; cmd_drive_backup backup "$@" ;;
+restore)       shift; cmd_drive_backup restore "$@" ;;
+backup-status) shift; cmd_drive_backup status "$@" ;;
+backup-reset)  shift; cmd_drive_backup reset "$@" ;;
+-h|--help|help|'')
+  echo "Usage: tools/cloud.sh <command> [args...]"
+  echo "  VM:      create | setup | ssh | att | stop | delete"
+  echo "  Build:   build | pipeline | logs [--full] | pipeline-logs | state | verify | fetch | validate"
+  echo "  GitHub:  gh-check | gh-set | release | ota | promote"
+  echo "  Drive:   backup-auth | backup | restore | backup-status | backup-reset"
+  exit 0 ;;
+*) echo "usage: $0 logs [--full]" >&2; exit 1 ;;
   esac
   tmp=$(mktemp)
   size=$(gcloud_ compute ssh "$VM" --command 'wc -c < $HOME/build.log 2>/dev/null || echo x' 2>/dev/null | tr -d '[:space:]')
@@ -1145,27 +1397,16 @@ logs)
   if [ "$full" = 1 ]; then
     printf -- '-- full build log: %s (%s KiB), from the start --\n' "$NAME" "$((size / 1024))" >&2
     trap 'rm -f "$tmp"' EXIT
-    first=1
-    while :; do
-      if [ "$first" = 1 ]; then
-        gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
-          --command 'tail -c +1 -F "$HOME/build.log"' 2>/dev/null || true
-        first=0
-      else
-        gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
-          --command 'tail -n 50 -F "$HOME/build.log"' 2>/dev/null || true
-      fi
-      sleep 3
-    done
+    stream_remote_log '"$HOME/build.log"' 0 0
   fi
   pending=$(mktemp); state=$(mktemp); seen=$(mktemp)
-  LOGFMT="$ROOT/tools/logfmt.py"
+  LOGFMT="$ROOT/tools/studio.py"
   case ${FORCE_COLOR:-0} in
     1|true|yes|always) log_color=always ;;
     *) if [ -t 1 ]; then log_color=auto; else log_color=never; fi ;;
   esac
   cleanup() {
-    python3 "$LOGFMT" --flush --pending "$pending" --state "$state" --seen "$seen" \
+    python3 "$LOGFMT" --logfmt --flush --pending "$pending" --state "$state" --seen "$seen" \
       --color "$log_color" 2>/dev/null || true
     rm -f "$tmp" "$pending" "$state" "$seen"
     printf '\n' >&2
@@ -1179,21 +1420,8 @@ logs)
     printf '\033[2m│\033[0m \033[2m✖ error   ▲ warning   ▸ phase   ✔ success   ▰ progress\033[0m\n' >&2
     printf '\033[2m└─\033[0m following; Ctrl-C stops this view, the build keeps running\n' >&2
   fi
-  # Single persistent SSH stream (auto-reconnects only on drop) instead of
-  # spawning a new SSH session every 5 seconds.
   off=$(( size > 8192 ? size - 8192 : 0 ))
-  first=1
-  while :; do
-    skip=""
-    [ "$first" = 1 ] && [ "$off" -gt 0 ] && skip=--skip-first
-    gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
-      --command "tail -c +$((off + 1)) -F \$HOME/build.log" 2>/dev/null \
-      | python3 "$LOGFMT" --pending "$pending" --state "$state" --seen "$seen" --color "$log_color" $skip - || true
-    first=0
-    off=$(gcloud_ compute ssh "$VM" --command 'wc -c < $HOME/build.log 2>/dev/null || echo 0' 2>/dev/null | tr -d '[:space:]')
-    case ${off:-} in ''|*[!0-9]*) off=0 ;; esac
-    sleep 3
-  done ;;
+  stream_remote_log '"$HOME/build.log"' "$off" 1 ;;
 stop)   gcloud_ compute ssh "$VM" --command "tmux kill-session -t '$SESSION' 2>/dev/null || true; pkill -f 'repo/main.py' 2>/dev/null || true; pkill -f 'git-remote-https' 2>/dev/null || true; echo 'stopped $SESSION on $NAME'" ;;
 ssh)    gcloud_ compute ssh "$VM" ;;
 fetch)  fetch_artifacts ;;
@@ -1324,55 +1552,51 @@ fi
 git -C /mnt/build/manifest fetch -q origin "$BRANCH" &&
   git -C /mnt/build/manifest checkout -q -B "$BRANCH" FETCH_HEAD || fail "manifest git pull failed"
 echo ">>> manifest: $(git -C /mnt/build/manifest log -1 --format='%h %s')"
-if [ -n "${ONLY_VARIANT:-}" ] && [ "$ONLY_VARIANT" != "standard" ]; then
-  echo ">>> [1/6] Skipping Standard (ONLY_VARIANT=$ONLY_VARIANT)"
-elif [ "${SKIP_STD:-0}" = 1 ] && [ -s "$HOME/build.prop.standard" ] && ls /mnt/build/zips/crDroid-doha-*.zip 2>/dev/null | grep -v -- -debloat | grep -vq -- -vanilla; then
-  echo ">>> [1/6] Resuming at Stage 2 — reusing verified Standard build + build.prop.standard"
-  run verify 0 || fail "Existing Standard verify failed"
+# Branch-aware DRY variant pipeline (2 variants on restructuring, 3 on erofs)
+if [ "$BRANCH" = "erofs" ]; then
+  VARIANTS=(standard debloat vanilla)
+  TOTAL_STAGES=6
 else
-  _t0=$(date +%s)
-  echo ">>> [1/6] Building Standard variant (EROFS + NikGapps, DEBLOAT=0, user)..."
-  rm -f "$HOME/build.exit"
-  run build 0 0 standard "$SKIP_SYNC" || fail "Standard build failed to start"
-  wait_build || fail "Standard build failed (see ~/build.log)"
-  save_prop standard
-  run verify 0 || fail "Standard verify failed"
-  variant_summary standard "$_t0" "crDroid-doha-*[0-9].zip"
+  VARIANTS=(standard debloat)
+  TOTAL_STAGES=5
 fi
 
-# Stage 2: Debloat (EROFS + NikGapps, DEBLOAT=1) user release build (always SKIP_SYNC=1)
-if [ -n "${ONLY_VARIANT:-}" ] && [ "$ONLY_VARIANT" != "debloat" ]; then
-  echo ">>> [2/6] Skipping Debloat (ONLY_VARIANT=$ONLY_VARIANT)"
-elif [ "${SKIP_DEBLOAT:-0}" = 1 ] && [ -s "$HOME/build.prop.debloat" ] && ls /mnt/build/zips/crDroid-doha-*-debloat.zip 2>/dev/null | grep -q .; then
-  echo ">>> [2/6] Resuming at Stage 3 — reusing verified Debloat build + build.prop.debloat"
-  run verify 1 || fail "Existing Debloat verify failed"
-else
-  _t0=$(date +%s)
-  echo ">>> [2/6] Building Debloat variant (EROFS + NikGapps, DEBLOAT=1, user, SKIP_SYNC=1)..."
+run_variant_stage() {
+  local idx=$1 ch=$2 deb=$3 sync_flag=$4 skip_var=$5 zip_glob=$6
+  if [ -n "${ONLY_VARIANT:-}" ] && [ "$ONLY_VARIANT" != "$ch" ]; then
+    echo ">>> [$idx/$TOTAL_STAGES] Skipping $ch (ONLY_VARIANT=$ONLY_VARIANT)"
+    return 0
+  fi
+  local has_zip=0
+  if [ "$ch" = "standard" ]; then
+    ls /mnt/build/zips/crDroid-doha-*.zip 2>/dev/null | grep -v -- -debloat | grep -vq -- -vanilla && has_zip=1 || true
+  else
+    ls /mnt/build/zips/$zip_glob 2>/dev/null | grep -q . && has_zip=1 || true
+  fi
+  if [ "${!skip_var:-0}" = 1 ] && [ -s "$HOME/build.prop.$ch" ] && [ "$has_zip" = 1 ]; then
+    echo ">>> [$idx/$TOTAL_STAGES] Resuming — reusing verified $ch build + build.prop.$ch"
+    run verify "$deb" || fail "Existing $ch verify failed"
+    return 0
+  fi
+  local _t0; _t0=$(date +%s)
+  echo ">>> [$idx/$TOTAL_STAGES] Building $ch variant (branch=$BRANCH, DEBLOAT=$deb, SKIP_SYNC=$sync_flag)..."
   rm -f "$HOME/build.exit"
-  run build 1 0 debloat 1 || fail "Debloat build failed to start"
-  wait_build || fail "Debloat build failed (see ~/build.log)"
-  save_prop debloat
-  run verify 1 || fail "Debloat verify failed"
-  variant_summary debloat "$_t0" "crDroid-doha-*-debloat.zip"
-fi
+  run build "$deb" 0 "$ch" "$sync_flag" || fail "$ch build failed to start"
+  wait_build || fail "$ch build failed (see ~/build.log)"
+  save_prop "$ch"
+  run verify "$deb" || fail "$ch verify failed"
+  variant_summary "$ch" "$_t0" "$zip_glob"
+}
 
-# Stage 3: Vanilla (EROFS, no GApps, DEBLOAT=0) user release build (always SKIP_SYNC=1)
-if [ -n "${ONLY_VARIANT:-}" ] && [ "$ONLY_VARIANT" != "vanilla" ]; then
-  echo ">>> [3/6] Skipping Vanilla (ONLY_VARIANT=$ONLY_VARIANT)"
-elif [ "${SKIP_VANILLA:-0}" = 1 ] && [ -s "$HOME/build.prop.vanilla" ] && ls /mnt/build/zips/crDroid-doha-*-vanilla.zip 2>/dev/null | grep -q .; then
-  echo ">>> [3/6] Resuming at Stage 4 — reusing verified Vanilla build + build.prop.vanilla"
-  run verify 0 || fail "Existing Vanilla verify failed"
-else
-  _t0=$(date +%s)
-  echo ">>> [3/6] Building Vanilla variant (EROFS, no GApps, DEBLOAT=0, user, SKIP_SYNC=1)..."
-  rm -f "$HOME/build.exit"
-  run build 0 0 vanilla 1 || fail "Vanilla build failed to start"
-  wait_build || fail "Vanilla build failed (see ~/build.log)"
-  save_prop vanilla
-  run verify 0 || fail "Vanilla verify failed"
-  variant_summary vanilla "$_t0" "crDroid-doha-*-vanilla.zip"
-fi
+idx=1
+for ch in "${VARIANTS[@]}"; do
+  case $ch in
+    standard) run_variant_stage "$idx" standard 0 "$SKIP_SYNC" SKIP_STD     "crDroid-doha-*[0-9].zip" ;;
+    debloat)  run_variant_stage "$idx" debloat  1 1            SKIP_DEBLOAT "crDroid-doha-*-debloat.zip" ;;
+    vanilla)  run_variant_stage "$idx" vanilla  0 1            SKIP_VANILLA "crDroid-doha-*-vanilla.zip" ;;
+  esac
+  idx=$((idx + 1))
+done
 
 if [ -n "${ONLY_VARIANT:-}" ]; then
   echo ">>> Single-variant test build ($ONLY_VARIANT) complete — skipping Release/Backup/Delete."
@@ -1382,25 +1606,25 @@ if [ -n "${ONLY_VARIANT:-}" ]; then
   exit 0
 fi
 
-# Stage 4: Publish GitHub Release + all 3 OTA feeds
+# Publish GitHub Release + all branch OTA feeds
 REL_STAMP="$HOME/stage.release.${TAG}.done"
 if [ "${RESUME_MODE:-0}" = 1 ] && [ -f "$REL_STAMP" ]; then
-  echo ">>> [4/6] Resuming at Stage 5 — Release & OTA already published ($TAG)"
+  echo ">>> [$idx/$TOTAL_STAGES] Resuming — Release & OTA already published ($TAG)"
 else
-  echo ">>> [4/6] Publishing GitHub Release ($TAG) + OTA feeds (standard, debloat, vanilla)..."
+  echo ">>> [$idx/$TOTAL_STAGES] Publishing GitHub Release ($TAG) + OTA feeds (${VARIANTS[*]})..."
   token; run release 1 "$TAG" "$GHR" || fail "GitHub Release upload failed"
-  token; run ota 1 "$TAG" "$OTAR" "" "$GHR" standard "$OTAB" || fail "Standard OTA update failed"
-  token; run ota 1 "$TAG" "$OTAR" "" "$GHR" debloat "$OTAB" || fail "Debloat OTA update failed"
-  token; run ota 1 "$TAG" "$OTAR" "" "$GHR" vanilla "$OTAB" || fail "Vanilla OTA update failed"
+  for ch in "${VARIANTS[@]}"; do
+    token; run ota 1 "$TAG" "$OTAR" "" "$GHR" "$ch" "$OTAB" || fail "$ch OTA update failed"
+  done
   touch "$REL_STAMP"
-  echo ">>> Release & all 3 OTA feeds published under $TAG!"
+  echo ">>> Release & OTA feeds (${VARIANTS[*]}) published under $TAG!"
 fi
 shred -u "$HOME/.gh_token_master" 2>/dev/null || rm -f "$HOME/.gh_token_master"
 rm -f "$HOME/.gh_token"
 
 # Stage 4: Incremental Google Drive restic backup directly on VM
 if [ "$DO_BACKUP" = 1 ]; then
-  echo ">>> [5/6] Running incremental Google Drive backup (restic)..."
+  echo ">>> [$((TOTAL_STAGES-1))/$TOTAL_STAGES] Running incremental Google Drive backup (restic)..."
   if ! command -v rclone >/dev/null || ! command -v restic >/dev/null; then
     sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rclone restic || fail "failed to install rclone/restic"
   fi
@@ -1419,7 +1643,7 @@ if [ "$DO_BACKUP" = 1 ]; then
   restic snapshots --tag doha --compact | tail -5
   echo ">>> Incremental Drive backup complete!"
 else
-  echo ">>> [5/6] Drive backup skipped (BACKUP=0)"
+  echo ">>> [$((TOTAL_STAGES-1))/$TOTAL_STAGES] Drive backup skipped (BACKUP=0)"
 fi
 
 echo 0 > "$HOME/pipeline.exit"
@@ -1428,11 +1652,11 @@ notify "SUCCEEDED: https://github.com/$GHR/releases/tag/$TAG"
 
 # Stage 5: Self-delete GCP VM if requested
 if [ "$DO_DELETE" = 1 ]; then
-  echo ">>> [6/6] Self-deleting VM $VM_NAME in $VM_ZONE..."
+  echo ">>> [$TOTAL_STAGES/$TOTAL_STAGES] Self-deleting VM $VM_NAME in $VM_ZONE..."
   gcloud compute instances delete "$VM_NAME" ${VM_PROJECT:+--project="$VM_PROJECT"} --zone="$VM_ZONE" --quiet || \
     echo "warning: self-delete failed (delete manually with tools/gcp-build.sh delete)"
 else
-  echo ">>> [6/6] NO_DELETE=1: VM $VM_NAME kept running."
+  echo ">>> [$TOTAL_STAGES/$TOTAL_STAGES] NO_DELETE=1: VM $VM_NAME kept running."
 fi
 PIPELINE_SH
 
@@ -1467,18 +1691,7 @@ pipeline-logs)
   printf -- '-- pipeline log: %s (%s KiB) --\n' "$NAME" "$((size / 1024))" >&2
   off=0
   [ "$full" = 0 ] && [ "$size" -gt 16384 ] && off=$((size - 16384))
-  first=1
-  while :; do
-    if [ "$first" = 1 ]; then
-      gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
-        --command "tail -c +$((off + 1)) -F \$HOME/doha-pipeline.log" 2>/dev/null || true
-      first=0
-    else
-      gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
-        --command 'tail -n 50 -F "$HOME/doha-pipeline.log"' 2>/dev/null || true
-    fi
-    sleep 3
-  done ;;
+  stream_remote_log '"$HOME/doha-pipeline.log"' "$off" 0 ;;
 
 pipeline-stop)
   gcloud_ compute ssh "$VM" --command "tmux kill-session -t pipeline 2>/dev/null || true; tmux kill-session -t '$SESSION' 2>/dev/null || true; tmux kill-session -t backup 2>/dev/null || true; pkill -f 'repo/main.py' 2>/dev/null || true; echo 'stopped pipeline/build/backup tmux sessions on $NAME'" ;;
@@ -1647,7 +1860,7 @@ else:
 
 print("")
 print("3. OTA Feeds (GitHub " + branch + ")")
-for ch in ("standard", "debloat", "vanilla"):
+for ch in (("standard", "debloat", "vanilla") if branch == "erofs" else ("standard", "debloat")):
     c2, obj = gh_get(f"https://api.github.com/repos/{repo}/contents/ota/{ch}/doha.json?ref={branch}")
     if c2 != 200 or not isinstance(obj, dict) or "content" not in obj:
         emit("FAIL", f"ota/{ch}/doha.json missing on {branch} (HTTP {c2})")

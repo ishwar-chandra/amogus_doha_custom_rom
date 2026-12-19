@@ -42,8 +42,26 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-# shellcheck source=tools/lib.sh
-source "$HERE/tools/lib.sh"
+# Kit defaults & variant resolver (inlined so build.sh is standalone)
+DEFAULT_SKIN_THROTTLE_C=45
+DEFAULT_READAHEAD_KB=128
+DEFAULT_ZRAM_MB=4096
+die() { printf '%s: %s\n' "$(basename "$0" .sh)" "$*" >&2; exit 1; }
+resolve_build_variant() {
+  RELEASE=${RELEASE:-0}; TEST=${TEST:-0}
+  case $RELEASE in 0|1) ;; *) die "RELEASE must be 0 or 1" ;; esac
+  case $TEST in 0|1) ;; *) die "TEST must be 0 or 1" ;; esac
+  [ "$RELEASE" = 1 ] && [ "$TEST" = 1 ] && die "RELEASE=1 and TEST=1 are mutually exclusive"
+  if [ "$RELEASE" = 1 ]; then
+    [ "${DEV_BUILD:-0}" = 0 ] || die "RELEASE=1 cannot be combined with DEV_BUILD=1"
+    [ -z "${ADB_KEY:-}" ] || die "RELEASE=1 cannot be combined with ADB_KEY"
+    VARIANT=user
+  elif [ "$TEST" = 1 ] || [ "${OTA_CHANNEL:-}" = test ] || [ "${DEV_BUILD:-0}" = 1 ] || [ -n "${ADB_KEY:-}" ]; then
+    VARIANT=${VARIANT:-userdebug}
+  else
+    VARIANT=${VARIANT:-user}
+  fi
+}
 while [ $# -gt 0 ]; do
   case $1 in
     --release) RELEASE=1; shift ;;
@@ -279,7 +297,7 @@ key_files=("$product/recovery/root/system/product/etc/security/adb_keys" "$produ
 # Bake official crDroid NikGapps into vendor/nikgapps/ for Standard & Debloat EROFS builds.
 if [ "$WITH_GAPPS" = 1 ]; then
   nikgapps_cache=${NIKGAPPS_CACHE_DIR:-$(dirname "$SRC")/cache/nikgapps}
-  python3 "$HERE/tools/extract-nikgapps.py" "$SRC/vendor/nikgapps" --cache-dir "$nikgapps_cache"
+  python3 "$HERE/tools/studio.py" --extract-nikgapps "$SRC/vendor/nikgapps" --cache-dir "$nikgapps_cache"
 fi
 
 rm -rf vendor/extra
