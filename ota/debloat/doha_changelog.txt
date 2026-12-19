@@ -1,7 +1,7 @@
 crDroid 13 (Android 17) for the Motorola Moto G8 Plus — device `doha`, tree `amogus_doha`.
 Maintained by **Ishwar Chandra** ([@ishwar-chandra](https://github.com/ishwar-chandra)).
 
-**Variants:** standard + debloat · **branch:** restructuring · **manifest:** 2c3aeed
+**Variants:** standard + debloat · **branch:** restructuring · **manifest:** c71133f
 
 ## What's new
 
