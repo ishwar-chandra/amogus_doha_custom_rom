@@ -1388,6 +1388,13 @@ build)
 
 auto-finish)
   exec "$0" pipeline ;;
+setup)
+  remote_exec setup
+  # Remember which account owns the build state: `logs`, `state` and `finish`
+  # then keep working after the local username changes (see resolve_vuser).
+  gcloud_ compute instances add-metadata "$NAME" --metadata=doha-build-user="$VUSER" >/dev/null
+  echo "build state owner: $VUSER (recorded in $NAME metadata; VUSER=... overrides)" ;;
+
 state|verify) remote_exec "$1" ;;
 
 att)    gcloud compute ssh "$VM" --project "$PROJECT" --zone "$ZONE" -- tmux attach -t "$SESSION" ;;
