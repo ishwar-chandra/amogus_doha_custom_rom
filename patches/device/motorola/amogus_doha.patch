@@ -389,7 +389,7 @@ new file mode 100644
 +dontaudit dumpstate vendor_fsg_file:filesystem getattr;
 +
 +# Silence noisy diag char-device probes from IMS and QTI sensors on user builds.
-+dontaudit { vendor_ims vendor_sensors_qti } vendor_diag_device:chr_file { read write };
++dontaudit { vendor_ims vendor_sensors_qti vendor_hal_rcsservice } vendor_diag_device:chr_file { read write };
 diff --git a/sepolicy/vendor/property.te b/sepolicy/vendor/property.te
 new file mode 100644
 --- /dev/null
