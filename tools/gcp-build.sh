@@ -847,6 +847,23 @@ PY
   esac
   echo "gh-check passed" ;;
 
+gh-set)
+  # Save a new GitHub PAT to $TOKEN_FILE (0600) and verify it via gh-check.
+  mkdir -p "$(dirname "$TOKEN_FILE")"
+  chmod 700 "$(dirname "$TOKEN_FILE")" 2>/dev/null || true
+  if [ -n "${1:-}" ] && [ "$1" = "gh-set" ] && [ -n "${2:-}" ]; then
+    tok=$2
+  else
+    read -rsp "Paste new GitHub PAT (input hidden): " tok; echo
+  fi
+  tok=$(printf '%s' "$tok" | tr -d '\n[:space:]')
+  [ -n "$tok" ] || { echo "gh-set: empty token, aborted" >&2; exit 1; }
+  umask 077
+  printf '%s' "$tok" > "$TOKEN_FILE"
+  chmod 600 "$TOKEN_FILE"
+  echo "Saved token to $TOKEN_FILE (0600). Verifying..."
+  exec "$0" gh-check ;;
+
 release)  publish_release ;;
 ota)
   # Writes the feed entry, so the ROM's Updater finds this release. Runs after
@@ -1200,7 +1217,9 @@ pipeline)
     printf 'set -uo pipefail\n'
     printf 'export REPO=%q BRANCH=%q VARIANT=%q SESS=%q SYNC=%q SWAP=%q JOBS_=%q DEPTH=%q\n'       "$REPO" "$BRANCH" "user" "$SESSION" "$SYNC_JOBS" "$SWAP_GB" "$JOBS" "${REPO_DEPTH:-}"
     DO_SKIP_STD=$(( ${RESUME:-0} == 1 || ${SKIP_STD:-0} == 1 ? 1 : 0 ))
-    printf 'export TAG=%q GHR=%q OTAR=%q OTAB=%q SKIP_SYNC=%q SKIP_STD=%q\n' "$TAG" "$GH_REPO" "$OTA_REPO" "$OTA_BRANCH" "${SKIP_SYNC:-0}" "$DO_SKIP_STD"
+    DO_SKIP_DEBLOAT=$(( ${RESUME:-0} == 1 || ${SKIP_DEBLOAT:-0} == 1 ? 1 : 0 ))
+    DO_SKIP_VANILLA=$(( ${RESUME:-0} == 1 || ${SKIP_VANILLA:-0} == 1 ? 1 : 0 ))
+    printf 'export TAG=%q GHR=%q OTAR=%q OTAB=%q SKIP_SYNC=%q SKIP_STD=%q SKIP_DEBLOAT=%q SKIP_VANILLA=%q\n' "$TAG" "$GH_REPO" "$OTA_REPO" "$OTA_BRANCH" "${SKIP_SYNC:-0}" "$DO_SKIP_STD" "$DO_SKIP_DEBLOAT" "$DO_SKIP_VANILLA"
     printf 'export DO_BACKUP=%q DO_DELETE=%q RESTIC_REPO=%q PASS_REMOTE=%q\n'       "$DO_BACKUP" "$DO_DELETE" "$RESTIC_REPO" "$PASS_REMOTE"
     printf 'export VM_NAME=%q VM_ZONE=%q VM_PROJECT=%q\n'       "$NAME" "$ZONE" "$PROJECT"
   } > "$tmpd/doha-pipeline.sh"
@@ -1264,20 +1283,30 @@ else
 fi
 
 # Stage 2: Debloat (EROFS + NikGapps, DEBLOAT=1) user release build (always SKIP_SYNC=1)
-echo ">>> [2/6] Building Debloat variant (EROFS + NikGapps, DEBLOAT=1, user, SKIP_SYNC=1)..."
-rm -f "$HOME/build.exit"
-run build 1 0 debloat 1 || fail "Debloat build failed to start"
-wait_build || fail "Debloat build failed (see ~/build.log)"
-save_prop debloat
-run verify 1 || fail "Debloat verify failed"
+if [ "${SKIP_DEBLOAT:-0}" = 1 ] && [ -s "$HOME/build.prop.debloat" ] && ls /mnt/build/zips/crDroid-doha-*-debloat.zip 2>/dev/null | grep -q .; then
+  echo ">>> [2/6] Resuming at Stage 3 — reusing verified Debloat build + build.prop.debloat"
+  run verify 1 || fail "Existing Debloat verify failed"
+else
+  echo ">>> [2/6] Building Debloat variant (EROFS + NikGapps, DEBLOAT=1, user, SKIP_SYNC=1)..."
+  rm -f "$HOME/build.exit"
+  run build 1 0 debloat 1 || fail "Debloat build failed to start"
+  wait_build || fail "Debloat build failed (see ~/build.log)"
+  save_prop debloat
+  run verify 1 || fail "Debloat verify failed"
+fi
 
 # Stage 3: Vanilla (EROFS, no GApps, DEBLOAT=0) user release build (always SKIP_SYNC=1)
-echo ">>> [3/6] Building Vanilla variant (EROFS, no GApps, DEBLOAT=0, user, SKIP_SYNC=1)..."
-rm -f "$HOME/build.exit"
-run build 0 0 vanilla 1 || fail "Vanilla build failed to start"
-wait_build || fail "Vanilla build failed (see ~/build.log)"
-save_prop vanilla
-run verify 0 || fail "Vanilla verify failed"
+if [ "${SKIP_VANILLA:-0}" = 1 ] && [ -s "$HOME/build.prop.vanilla" ] && ls /mnt/build/zips/crDroid-doha-*-vanilla.zip 2>/dev/null | grep -q .; then
+  echo ">>> [3/6] Resuming at Stage 4 — reusing verified Vanilla build + build.prop.vanilla"
+  run verify 0 || fail "Existing Vanilla verify failed"
+else
+  echo ">>> [3/6] Building Vanilla variant (EROFS, no GApps, DEBLOAT=0, user, SKIP_SYNC=1)..."
+  rm -f "$HOME/build.exit"
+  run build 0 0 vanilla 1 || fail "Vanilla build failed to start"
+  wait_build || fail "Vanilla build failed (see ~/build.log)"
+  save_prop vanilla
+  run verify 0 || fail "Vanilla verify failed"
+fi
 
 # Stage 4: Publish GitHub Release + all 3 OTA feeds
 echo ">>> [4/6] Publishing GitHub Release ($TAG) + OTA feeds (standard, debloat, vanilla)..."

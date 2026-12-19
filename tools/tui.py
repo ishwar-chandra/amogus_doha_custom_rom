@@ -508,6 +508,18 @@ class LogStreamer:
         self._v_head = 0
         self._v_counts: collections.deque[int] = collections.deque()
         self._last_max_sb = 0
+        self._queued_input: dict | None = None
+
+    def queue_input(self, prompt: dict) -> None:
+        with self._lock:
+            self._queued_input = prompt
+            self._ver += 1
+
+    def pop_input(self) -> dict | None:
+        with self._lock:
+            p = self._queued_input
+            self._queued_input = None
+            return p
 
     def _append_locked(self, line: str) -> None:
         if len(self.lines) == self._max_lines:
@@ -563,6 +575,7 @@ class LogStreamer:
         raw_mode: bool = False,
         is_build_log: bool = False,
         on_success=None,
+        on_failure=None,
     ) -> None:
         self.stop()
         with self._lock:
@@ -640,6 +653,11 @@ class LogStreamer:
                 if rc == 0 and on_success is not None:
                     try:
                         on_success()
+                    except Exception:
+                        pass
+                elif rc != 0 and not self.stopped and on_failure is not None:
+                    try:
+                        on_failure()
                     except Exception:
                         pass
                 with self._lock:
@@ -1116,6 +1134,33 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         argv.append(path)
         streamer.start("Scan Bugreport", argv)
 
+    def _save_and_recheck_gh_token(raw_val: str) -> None:
+        tok = raw_val.strip()
+        if not tok:
+            return
+        tok_path = Path.home() / ".config" / "crdroid-gh-token"
+        tok_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tok_path.write_text(tok, encoding="utf-8")
+        os.chmod(tok_path, 0o600)
+        _run_gh_check()
+
+    def _run_gh_check() -> None:
+        def _ask_new_token() -> None:
+            streamer.queue_input({
+                "label": "New GitHub PAT (saved 0600)",
+                "value": "",
+                "secret": True,
+                "on_submit": _save_and_recheck_gh_token,
+                "focus_right": True,
+            })
+
+        streamer.start(
+            "GH Token Check",
+            ["tools/gcp-build.sh", "gh-check"],
+            on_success=lambda: st.mark_done("gh"),
+            on_failure=_ask_new_token,
+        )
+
     full = [
         {"type": "HEADER", "cat": "VM", "label": "PREP & VM"},
         {
@@ -1136,16 +1181,12 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cat": "VM",
             "step": "gh",
             "label": "2. GH Token Check",
-            "desc": "Checks ~/.config/crdroid-gh-token permissions against GitHub so release/OTA publishing won't fail.",
-            "tip": "Run before shipping to verify your GitHub PAT is valid. Streams inline.",
+            "desc": "Checks ~/.config/crdroid-gh-token permissions against GitHub. If missing or expired, automatically prompts for a new PAT, saves it (0600), and re-verifies.",
+            "tip": "Run before shipping to verify or replace your GitHub PAT. Streams inline.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "gh-check"]),
             "danger": False,
             "inline": True,
-            "fn": lambda: streamer.start(
-                "GH Token Check",
-                ["tools/gcp-build.sh", "gh-check"],
-                on_success=lambda: st.mark_done("gh"),
-            ),
+            "fn": _run_gh_check,
         },
         {
             "type": "ACTION",
@@ -1267,12 +1308,12 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cat": "PIPELINE",
             "step": "resume",
             "label": "7. Resume Pipeline",
-            "desc": "Resumes the VM pipeline from Stage 2 (Debloat) with RESUME=1: skips rebuilding Standard when ~/build.prop.standard + Standard zip already exist on the VM, then runs Debloat → Release → OTA → Drive backup → auto-delete.",
+            "desc": "Resumes the VM pipeline from the last completed checkpoint with RESUME=1: skips any variant whose zip + ~/build.prop.<channel> already exist on the VM (jumping straight to Release/OTA if all builds finished).",
             "tip": "Launches inline right inside TUI! Run 1. Commit & Push first if you fixed scripts.",
             "cmd": fmt_cmd(["tools/gcp-build.sh", "pipeline"], r_env),
             "danger": True,
             "inline": True,
-            "confirm": f"Resume Pipeline (RESUME=1, skip Standard) for '{st.tag}' ({'keep VM' if st.no_delete else 'auto-delete VM'})?",
+            "confirm": f"Resume Pipeline (RESUME=1, from last checkpoint) for '{st.tag}' ({'keep VM' if st.no_delete else 'auto-delete VM'})?",
             "fn": lambda: streamer.start(
                 "Resume Pipeline (VM)",
                 ["tools/gcp-build.sh", "pipeline"],
@@ -1859,6 +1900,9 @@ def tui_main(stdscr) -> None:
                 continue
             last_stream_ver = cur_ver
             need_redraw = False
+            _q_in = streamer.pop_input()
+            if _q_in is not None and pending_input is None:
+                pending_input = _q_in
 
             menu = build_menu(st, streamer)
             selectable = [i for i, item in enumerate(menu) if item["type"] == "ACTION"]
@@ -2162,7 +2206,8 @@ def tui_main(stdscr) -> None:
                 pfx = f"❯ {pending_input['label']}: "
                 pw = disp_width(pfx)
                 safe_put(stdscr, prompt_y, in_x, pfx, min(in_w, pw), curses.color_pair(C_CORAL) | curses.A_BOLD)
-                val_disp = pending_input["value"] + "▌"
+                _rv = pending_input["value"]
+                val_disp = ("•" * len(_rv) if pending_input.get("secret") else _rv) + "▌"
                 avail = max(4, in_w - pw - disp_width(i_right) - 2)
                 if disp_width(val_disp) > avail:
                     val_disp = val_disp[-(avail):]
