@@ -162,7 +162,79 @@ die() {
   exit 1
 }
 
-gcloud_() { gcloud "$@" --project "$PROJECT" --zone "$ZONE"; }
+SSH_MUX_DIR="${DOHA_SSH_MUX_DIR:-${XDG_RUNTIME_DIR:-/tmp}/doha-ssh-mux}"
+mkdir -p -m 700 "$SSH_MUX_DIR" 2>/dev/null || true
+SSH_MUX_SOCK="$SSH_MUX_DIR/master.sock"
+VM_CACHE="$SSH_MUX_DIR/vm.env"
+
+ssh_mux_close() {
+  if [ -S "$SSH_MUX_SOCK" ]; then
+    ssh -S "$SSH_MUX_SOCK" -O exit _ >/dev/null 2>&1 || true
+    rm -f "$SSH_MUX_SOCK" 2>/dev/null || true
+  fi
+  rm -f "$VM_CACHE" 2>/dev/null || true
+}
+
+gcloud_() {
+  if [ "${1:-}" = compute ] && [ "${2:-}" = ssh ]; then
+    shift 2
+    local target="" cmd="" has_dd=0
+    local extra_ssh=() tail_args=() orig_args=("$@")
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --command) cmd=${2:-}; shift 2 ;;
+        --command=*) cmd=${1#--command=}; shift ;;
+        --ssh-flag=*) extra_ssh+=("${1#--ssh-flag=}"); shift ;;
+        --ssh-flag) extra_ssh+=("${2:-}"); shift 2 ;;
+        --) has_dd=1; shift; tail_args=("$@"); break ;;
+        -*) shift ;;
+        *) [ -z "$target" ] && target=$1; shift ;;
+      esac
+    done
+    local mux_user="${VUSER:-$(id -un)}"
+    case "$target" in *@*) mux_user="${target%@*}" ;; esac
+    if [ -n "${VM_IP:-}" ] && [ -S "$SSH_MUX_SOCK" ] && ssh -S "$SSH_MUX_SOCK" -O check "${mux_user}@${VM_IP}" >/dev/null 2>&1; then
+      if [ "$has_dd" = 1 ]; then
+        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${mux_user}@${VM_IP}" "${tail_args[@]}"
+        return $?
+      elif [ -n "$cmd" ]; then
+        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${mux_user}@${VM_IP}" "$cmd"
+        return $?
+      else
+        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${mux_user}@${VM_IP}"
+        return $?
+      fi
+    fi
+    local pre=() post=() seen_dd=0 a
+    for a in "${orig_args[@]}"; do
+      if [ "$seen_dd" = 0 ] && [ "$a" = "--" ]; then
+        seen_dd=1; post+=("$a")
+      elif [ "$seen_dd" = 1 ]; then
+        post+=("$a")
+      else
+        pre+=("$a")
+      fi
+    done
+    gcloud compute ssh "${pre[@]}" --project "$PROJECT" --zone "$ZONE" \
+      --ssh-flag="-o ControlMaster=auto" \
+      --ssh-flag="-o ControlPersist=30m" \
+      --ssh-flag="-o ControlPath=$SSH_MUX_SOCK" \
+      --ssh-flag="-o ServerAliveInterval=30" \
+      --ssh-flag="-o ServerAliveCountMax=3" \
+      "${post[@]}"
+    return $?
+  elif [ "${1:-}" = compute ] && [ "${2:-}" = scp ]; then
+    shift 2
+    gcloud compute scp "$@" --project "$PROJECT" --zone "$ZONE" \
+      --scp-flag="-o ControlMaster=auto" \
+      --scp-flag="-o ControlPersist=30m" \
+      --scp-flag="-o ControlPath=$SSH_MUX_SOCK" \
+      --scp-flag="-o ServerAliveInterval=30" \
+      --scp-flag="-o ServerAliveCountMax=3"
+    return $?
+  fi
+  gcloud "$@" --project "$PROJECT" --zone "$ZONE"
+}
 
 instance_status() {
   gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE" \
@@ -205,7 +277,40 @@ VM=$NAME
 # with neither set, a single running instance is used. Instances created by
 # this script carry labels.doha-build=1, which keeps the discovery stable
 # when unrelated VMs share the project.
+_load_vm_cache() {
+  [ -f "$VM_CACHE" ] || return 1
+  local now mtime
+  now=$(date +%s)
+  mtime=$(stat -c %Y "$VM_CACHE" 2>/dev/null || stat -f %m "$VM_CACHE" 2>/dev/null || echo 0)
+  [ $((now - mtime)) -lt 900 ] || return 1
+  local c_proj="" c_zone="" c_name="" c_vuser="" c_ip=""
+  # shellcheck disable=SC1090
+  source "$VM_CACHE" 2>/dev/null || return 1
+  [ -n "$c_proj" ] && [ -n "$c_zone" ] && [ -n "$c_name" ] && [ -n "$c_ip" ] || return 1
+  if [ -n "${NAME:-}" ] && [ "$NAME" != "$c_name" ]; then return 1; fi
+  if [ -n "${ZONE:-}" ] && [ "$ZONE" != "$c_zone" ]; then return 1; fi
+  PROJECT=${PROJECT:-$c_proj}
+  ZONE=${ZONE:-$c_zone}
+  NAME=${NAME:-$c_name}
+  VUSER=${VUSER:-$c_vuser}
+  VM_IP=$c_ip
+  return 0
+}
+
+_save_vm_cache() {
+  [ -n "${PROJECT:-}" ] && [ -n "${ZONE:-}" ] && [ -n "${NAME:-}" ] || return 0
+  if [ -z "${VM_IP:-}" ]; then
+    VM_IP=$(gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE" \
+      --format='value(networkInterfaces[0].accessConfigs[0].natIP)' 2>/dev/null | head -1 || true)
+  fi
+  [ -n "${VM_IP:-}" ] || return 0
+  umask 077
+  printf 'c_proj=%q\nc_zone=%q\nc_name=%q\nc_vuser=%q\nc_ip=%q\n' \
+    "$PROJECT" "$ZONE" "$NAME" "${VUSER:-}" "$VM_IP" > "$VM_CACHE" 2>/dev/null || true
+}
+
 resolve_instance() {
+  if _load_vm_cache; then return 0; fi
   case ${PROJECT:-} in ''|'(unset)')
     PROJECT=$(gcloud config get-value project 2>/dev/null) ;;
   esac
@@ -245,6 +350,12 @@ resolve_instance() {
 }
 
 resolve_vuser() {
+  if [ -z "$VUSER" ] || [ -z "${VM_IP:-}" ]; then
+    local desc
+    desc=$(gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE" \
+             --format='value(networkInterfaces[0].accessConfigs[0].natIP)' 2>/dev/null | head -1 || true)
+    [ -n "$desc" ] && VM_IP=$desc
+  fi
   [ -n "$VUSER" ] ||
     VUSER=$(gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE" \
               --format='flattened(metadata.items)' 2>/dev/null |
@@ -252,8 +363,10 @@ resolve_vuser() {
                          $1 ~ /\.value$/ && k=="doha-build-user" {print $2; exit}' || true)
   case ${VUSER:-} in ''|*[!A-Za-z0-9._-]*) VUSER=$(id -un) ;; esac
   VM=$VUSER@$NAME
+  _save_vm_cache
 }
 delete_instance() {
+  ssh_mux_close
   [ "$(instance_status)" = MISSING ] || {
     gcloud compute instances delete "$NAME" --project "$PROJECT" --zone "$ZONE" --quiet
     echo "deleted $NAME"
@@ -1135,7 +1248,7 @@ REMOTE
 # create/delete never log in (and create is the first call on a fresh VM, so
 # there is no metadata to read yet); everything that talks to the VM does.
 case "${1:-}" in
-  setup|build|state|stop|verify|release|ota|att|logs|ssh|fetch|finish|auto-finish|delete|pipeline|pipeline-logs|pipeline-stop)
+  setup|build|state|stop|verify|release|ota|att|logs|ssh|ssh-warm|fetch|finish|auto-finish|delete|pipeline|pipeline-logs|pipeline-stop)
     resolve_instance; resolve_vuser ;;
   create|build-both|validate|backup-auth|backup|restore|backup-status|backup-reset|-h|--help|help|'')
     # create/build-both may run on a fresh project, so default name and zone.
@@ -1145,6 +1258,7 @@ esac
 
 case "${1:-}" in
 create)
+  ssh_mux_close
   extra=()
   [ "$HOURS" != 0 ] && extra=(--max-run-duration="$((HOURS * 3600))s" --instance-termination-action=DELETE)
   case "${SSD_COUNT:-0}" in
@@ -1397,7 +1511,8 @@ setup)
 
 state|verify) remote_exec "$1" ;;
 
-att)    gcloud compute ssh "$VM" --project "$PROJECT" --zone "$ZONE" -- tmux attach -t "$SESSION" ;;
+att)    gcloud_ compute ssh "$VM" -- -t tmux attach -t "$SESSION" ;;
+ssh-warm) gcloud_ compute ssh "$VM" --command "true" >/dev/null 2>&1 || true ;;
 # Two traps here, both of which look like "the build died": a wrong account has
 # an empty home, so the file is simply not there; and ssh only flushes a remote
 # command's output when that command exits, so `tail -f` prints nothing while the
