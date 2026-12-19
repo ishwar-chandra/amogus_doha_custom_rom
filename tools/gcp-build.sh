@@ -144,7 +144,11 @@ SESSION=doha
 GH_REPO=${GH_REPO:-ishwar-chandra/amogus_doha_custom_rom}
 OTA_REPO=${OTA_REPO:-$GH_REPO}
 OTA_BRANCH=${OTA_BRANCH:-$BRANCH}
-TAG=${TAG:-crdroid-$(date +%Y%m%d)}
+default_tag() {
+  local d; d=$(date -u +%Y%m%d)
+  [ "${BRANCH:-restructuring}" = "erofs" ] && echo "crdroid-${d}-erofs" || echo "crdroid-${d}"
+}
+TAG=${TAG:-$(default_tag)}
 TOKEN_FILE=${TOKEN_FILE:-$HOME/.config/crdroid-gh-token}
 # mka's -j comes from the build machine, not from nproc at launch time,
 # since build.sh would otherwise cache the core count of a smaller box.
@@ -459,26 +463,55 @@ install_gh() {
 }
 
 release_notes() {
-  # One tag carries every variant built that day, so the notes list what is
-  # actually in ZIP_DIR instead of deriving a single variant from the tag.
-  local variants="standard" changes=""
-  ls "$ZIPS"/*-debloat*.zip >/dev/null 2>&1 && variants="standard + debloat"
-  # The tag date picks the CHANGELOG section, so a release says what changed
-  # instead of only how to flash. Body = lines until the next "## " heading.
-  local day=${TAG#crdroid-}
-  day=${day:0:4}-${day:4:2}-${day:6:2}
-  if [ -f "$MANIFEST/CHANGELOG.md" ]; then
-    changes=$(awk -v h="## $day" '
-      $0 ~ "^"h"( |$)" { f=1; next }
-      f && /^## / { exit }
-      f { print }
-    ' "$MANIFEST/CHANGELOG.md")
+  # Auto-detect every variant actually present in $ZIPS, version/patch metadata
+  # from build.prop, and changelog (tag date -> zip date -> latest section -> git log).
+  local vlist=() variants="" changes="" prop="" ver="13.2" android_rel="17" sec_patch=""
+  ls "$ZIPS"/crDroid-doha-*.zip 2>/dev/null | grep -v -- -debloat | grep -v -- -vanilla | grep -vq -- -adbkey && vlist+=(standard)
+  ls "$ZIPS"/*-debloat.zip 2>/dev/null | grep -vq -- -adbkey && vlist+=(debloat)
+  ls "$ZIPS"/*-vanilla.zip 2>/dev/null | grep -vq -- -adbkey && vlist+=(vanilla)
+  [ ${#vlist[@]} -gt 0 ] && variants=$(IFS=' + '; echo "${vlist[*]}") || variants="standard"
+  for c in "$HOME/build.prop.standard" "$HOME/build.prop.debloat" "$HOME/build.prop.vanilla"            "$SRC/out/target/product/amogus_doha/system/build.prop"; do
+    [ -s "$c" ] && prop=$c && break
+  done
+  if [ -n "$prop" ]; then
+    ver=$(sed -n 's/^ro.crdroid.version=//p; s/^ro.cm.version=//p' "$prop" | head -1)
+    android_rel=$(sed -n 's/^ro.build.version.release=//p' "$prop" | head -1)
+    sec_patch=$(sed -n 's/^ro.build.version.security_patch=//p' "$prop" | head -1)
+    ver=${ver:-13.2}; android_rel=${android_rel:-17}
   fi
+  local day=${TAG#crdroid-} zip_day=""
+  day=${day:0:4}-${day:4:2}-${day:6:2}
+  zip_day=$(ls "$ZIPS"/crDroid-doha-*.zip 2>/dev/null | sed -n 's/.*crDroid-doha-\([0-9]\{8\}\).*/\1/p' | sort -u | tail -1)
+  [ -n "$zip_day" ] && zip_day=${zip_day:0:4}-${zip_day:4:2}-${zip_day:6:2}
+  if [ -f "$MANIFEST/CHANGELOG.md" ]; then
+    for try_day in "$day" "$zip_day"; do
+      [ -n "$try_day" ] || continue
+      changes=$(awk -v h="## $try_day" '
+        $0 ~ "^"h"( |$)" { f=1; next }
+        f && /^## / { exit }
+        f { print }
+      ' "$MANIFEST/CHANGELOG.md")
+      [ -n "$changes" ] && break
+    done
+    # Fallback: pick the newest (top) ## YYYY-MM-DD section if date drifted
+    if [ -z "$changes" ]; then
+      changes=$(awk '
+        /^## [0-9]{4}-[0-9]{2}-[0-9]{2}/ { if (f) exit; f=1; next }
+        f && /^## / { exit }
+        f { print }
+      ' "$MANIFEST/CHANGELOG.md")
+    fi
+  fi
+  if [ -z "$changes" ]; then
+    changes=$(git -C "$MANIFEST" log -n 10 --pretty='- %s (`%h`)' 2>/dev/null || true)
+  fi
+  local meta_line="**Variants:** $variants · **branch:** $BRANCH · **manifest:** $(git -C "$MANIFEST" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  [ -n "$sec_patch" ] && meta_line="$meta_line · **security patch:** $sec_patch"
   cat <<EOF
-crDroid 13 (Android 17) for the Motorola Moto G8 Plus — device \`doha\`, tree \`amogus_doha\`.
+crDroid $ver (Android $android_rel) for the Motorola Moto G8 Plus — device \`doha\`, tree \`amogus_doha\`.
 Maintained by **Ishwar Chandra** ([@ishwar-chandra](https://github.com/ishwar-chandra)).
 
-**Variants:** $variants · **branch:** $BRANCH · **manifest:** $(git -C "$MANIFEST" rev-parse --short HEAD 2>/dev/null || echo unknown)
+$meta_line
 
 ## What's new
 
@@ -1180,7 +1213,7 @@ pipeline)
   # incremental Google Drive restic backup, and self-deletes the VM (unless
   # NO_DELETE=1). Your workstation can shut down right after this returns.
   export RELEASE=1 VARIANT=user
-  export TAG=${TAG:-crdroid-$(date +%Y%m%d)}
+  export TAG=${TAG:-$(default_tag)}
   status=$(instance_status)
   [ "$status" = RUNNING ] || { echo "pipeline: VM $NAME is $status (run create + setup first)" >&2; exit 1; }
   tok=$(resolve_token) || exit 1
@@ -1386,7 +1419,7 @@ pipeline-stop)
 build-both)
   export RELEASE=1 VARIANT=user
   export MACHINE=${MACHINE:-n2-custom-12-49152}
-  export TAG=${TAG:-crdroid-$(date +%Y%m%d)}
+  export TAG=${TAG:-$(default_tag)}
   echo "VM: $NAME | tag: $TAG | machine: $MACHINE"
   if [ "$(instance_status)" = RUNNING ]; then
     echo "VM $NAME is RUNNING: reusing it, skipping create/setup"
@@ -1402,7 +1435,7 @@ build-both)
 
 validate)
   NAME=${NAME:-crdroid-build}
-  TAG=${TAG:-crdroid-$(date +%Y%m%d)}
+  TAG=${TAG:-$(default_tag)}
   OTA_REPO=${OTA_REPO:-ishwar-chandra/amogus_doha_custom_rom}
   OTA_BRANCH=${OTA_BRANCH:-$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo restructuring)}
   BACKUP_REMOTE=${BACKUP_REMOTE:-gdrive:doha-backup/crdroid-17.0}
