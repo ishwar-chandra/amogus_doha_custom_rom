@@ -1561,7 +1561,16 @@ logs)
   fi
   off=$(( size > 8192 ? size - 8192 : 0 ))
   stream_remote_log '"$HOME/build.log"' "$off" 1 ;;
-stop)   gcloud_ compute ssh "$VM" --command "tmux kill-session -t '$SESSION' 2>/dev/null || true; pkill -f 'repo/main.py' 2>/dev/null || true; pkill -f 'git-remote-https' 2>/dev/null || true; echo 'stopped $SESSION on $NAME'" ;;
+stop|pipeline-stop)
+  gcloud_ compute ssh "$VM" --command "
+    for s in pipeline '$SESSION' backup; do tmux kill-session -t \"\$s\" 2>/dev/null || true; done
+    PAT='doha-pipeline\.sh|run-build\.sh|build\.sh|soong_ui|soong_build|ckati|siso|ninja|repo/main\.py|git-remote-https|restic'
+    pkill -TERM -f \"\$PAT\" 2>/dev/null || true
+    sleep 1
+    pkill -KILL -f \"\$PAT\" 2>/dev/null || true
+    echo 'stopped all build/pipeline processes on $NAME'
+    tmux ls 2>/dev/null || echo 'tmux: no active sessions'
+  " ;;
 ssh)    gcloud_ compute ssh "$VM" ;;
 fetch)  fetch_artifacts ;;
 delete) delete_instance ;;
@@ -1832,8 +1841,7 @@ pipeline-logs)
   [ "$full" = 0 ] && [ "$size" -gt 16384 ] && off=$((size - 16384))
   stream_remote_log '"$HOME/doha-pipeline.log"' "$off" 0 ;;
 
-pipeline-stop)
-  gcloud_ compute ssh "$VM" --command "tmux kill-session -t pipeline 2>/dev/null || true; tmux kill-session -t '$SESSION' 2>/dev/null || true; tmux kill-session -t backup 2>/dev/null || true; pkill -f 'repo/main.py' 2>/dev/null || true; echo 'stopped pipeline/build/backup tmux sessions on $NAME'" ;;
+
 
 build-both)
   export RELEASE=1 VARIANT=user
