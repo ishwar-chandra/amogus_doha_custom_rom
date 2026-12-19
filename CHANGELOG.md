@@ -22,6 +22,16 @@ Fixes from the 2026-12-18 build bugreport (`bugreport-doha-CP2A.260605.016-2026-
   `CONFIG_SLAB_FREELIST_HARDENED`, and `CONFIG_HARDENED_USERCOPY` to eliminate
   `kswapd0` thrashing and LMKD kills while keeping zero-overhead hardening and
   `page-cluster=0`.
+- **Dolby Atmos in-app power button & live icon repaint (`dolby/DaxUI.apk`).**
+  Replaced the old 1-instruction NOP workaround with a proper 4-part smali fix:
+  restored `MainActivity.dsPowerChanged()` OFF branch so the power icon repaints
+  live, moved `mPowerOffLayout` into `R.id.containerView` (below the toolbar),
+  raised `MainActivity` `DolbyAudioEffect` priority to `1` so Quick Settings
+  tile usage no longer locks out `hasControl()`, and made `FragPower.onClick()`
+  update the UI immediately after `setDsOn()`.
+- **Device maintainer name in About Phone (`crDroidSettings.patch`).** Set
+  `build_maintainer_unofficial` to `Ishwar Chandra (@ishwar-chandra)` so About
+  Phone displays the maintainer name on unofficial builds.
 - **Dolby Atmos HAL crash loop (`sepolicy/vendor/dolby.te`).** Added missing
   reverse `binder_call(hal_dms_default, platform_app)` and
   `binder_call(hal_dms_default, platform_app_36)` rules to stop `dms@2.0-service`

@@ -11,6 +11,15 @@ index 31d98da..ca16b2b 100644
      <string name="game_spoofing_title">Game spoofing</string>
      <string name="game_spoofing_summary">Spoof device properties for specific games</string>
  
+@@ -1921,7 +1923,7 @@ A small donation helps keep this project alive and improving. You can dismiss th
+ 
+     <!-- Build details -->
+     <string name="build_maintainer_title">Device maintainer</string>
+-    <string name="build_maintainer_unofficial">Unofficial</string>
++    <string name="build_maintainer_unofficial" translatable="false">Ishwar Chandra (@ishwar-chandra)</string>
+     <string name="build_maintainer_summary" translatable="false"></string>
+     <string name="build_maintainer_donate_url" translatable="false">https://crdroid.net/donate</string>
+ 
 diff --git a/src/com/crdroid/settings/fragments/LockScreen.java b/src/com/crdroid/settings/fragments/LockScreen.java
 index 29409d3..0fa06fd 100644
 --- a/src/com/crdroid/settings/fragments/LockScreen.java

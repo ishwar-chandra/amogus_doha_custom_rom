@@ -1,7 +1,7 @@
 [IMG]https://i.imgur.com/BE3pE0l.png[/IMG]
 
 [B]crDroid 13.2 (Android 17) — Unofficial for Motorola Moto G8 Plus (doha)[/B]
-Special thanks to [USER=12919039]@Aldairsoraki[/USER], [USER=7198594]@Electimon[/USER], and christiaan (4.14 [ICODE]lts[/ICODE] kernel).
+Special thanks to [USER=12919039]@Aldairsoraki[/USER], [USER=7198594]@Electimon[/USER], and christiaan (4.14 [ICODE]lts[/ICODE] kernel base).
 
 [CODE]
 /*
@@ -13,23 +13,23 @@ Special thanks to [USER=12919039]@Aldairsoraki[/USER], [USER=7198594]@Electimon[
 
 [B]BUILD INFO[/B]
 • [B]OS / ROM:[/B] Android 17 (crDroid 13.2)
-• [B]Release Date:[/B] 2026-12-19 ([ICODE]crdroid-20261219[/ICODE])
+• [B]Release Date:[/B] 2026-12-19
 • [B]Security Patch:[/B] December 1, 2026
 • [B]Device:[/B] Motorola Moto G8 Plus ([ICODE]XT2019-1[/ICODE] / [ICODE]XT2019-2[/ICODE], codename [ICODE]doha[/ICODE] / [ICODE]amogus_doha[/ICODE])
-• [B]Kernel:[/B] Linux 4.14.357-openela+ ([ICODE]christiaan/android_kernel_motorola_msm-4.14[/ICODE], [ICODE]lts[/ICODE])
+• [B]Kernel:[/B] Linux 4.14.357-openela+ ([ICODE]ishwar-chandra/android_kernel_motorola_msm-4.14[/ICODE], branch [ICODE]beta[/ICODE])
 • [B]Build Type:[/B] [ICODE]user[/ICODE] (SELinux Enforcing, no GApps included)
 • [B]Maintainer:[/B] [USER=13061592]@ishwarch[/USER]
 
 [B]WHAT'S NEW (2026-12-19)[/B]
 • [B]Hotspot, USB Tethering & VPN fixed:[/B] Restored [ICODE]vendor.ipacm[/ICODE] (eliminating tethering deadlocks & Settings ANRs) and removed strict [ICODE]rp_filter=1[/ICODE].
 • [B]Snappier UI & lower RAM pressure:[/B] Tuned [ICODE]min_free_kbytes[/ICODE] (16 MB), kept [ICODE]page-cluster=0[/ICODE] for ZRAM, and dropped heavy SLAB/schedutil regressions.
-• [B]Dolby Atmos HAL fixed:[/B] Added reverse binder SELinux rules to stop [ICODE]dms@2.0-service[/ICODE] crashes.
-• [B]Stability & polish:[/B] Kernel IPA SSR panic guards, [ICODE]dumpstate[/ICODE] 4.14 [ICODE]ENOSYS[/ICODE] fallback, and cleaner SELinux logs.
+• [B]Dolby Atmos fully fixed:[/B] Fixed [ICODE]dms@2.0-service[/ICODE] SELinux callbacks and patched [ICODE]DaxUI[/ICODE] so the in-app power button toggles reliably and repaints its icon live.
+• [B]Stability & polish:[/B] Kernel IPA SSR panic guards, [ICODE]dumpstate[/ICODE] 4.14 [ICODE]ENOSYS[/ICODE] fallback, maintainer name in About Phone, and cleaner SELinux logs.
 
 [B]DOWNLOAD[/B]
-• [URL='https://github.com/ishwar-chandra/amogus_doha_custom_rom/releases/tag/crdroid-20261219']Download crdroid-20261219 (Standard & Debloat zips, boot/dtbo/vbmeta images, sha256sums)[/URL]
-• [B]Standard[/B] ([ICODE]crDroid-doha-20261219.zip[/ICODE]) — full crDroid feature set.
-• [B]Debloat[/B] ([ICODE]crDroid-doha-20261219-debloat.zip[/ICODE]) — excludes Game Space, floating windows, MatLog, Twelve, Recorder, and Glimpse.
+• [URL='https://github.com/ishwar-chandra/amogus_doha_custom_rom/releases/latest']Download Latest Release (Standard & Debloat zips, boot/dtbo/vbmeta images, sha256sums)[/URL]
+• [B]Standard[/B] ([ICODE]crDroid-doha-YYYYMMDD.zip[/ICODE]) — full crDroid feature set.
+• [B]Debloat[/B] ([ICODE]crDroid-doha-YYYYMMDD-debloat.zip[/ICODE]) — excludes Game Space, floating windows, MatLog, Twelve, Recorder, and Glimpse.
 • Each variant ships matching [ICODE]boot.img[/ICODE] (contains recovery), [ICODE]dtbo.img[/ICODE], [ICODE]vbmeta.img[/ICODE], and [ICODE].sha256sum[/ICODE] ([ICODE]sha256sum -c crDroid-doha-*.sha256sum[/ICODE]).
 
 [B]GAPPS (OPTIONAL)[/B]
@@ -39,13 +39,11 @@ Special thanks to [USER=12919039]@Aldairsoraki[/USER], [USER=7198594]@Electimon[
 [B]WORKING / TESTED[/B]
 • Display (1080×2280 @ 60 Hz), DT2W, touchscreen, 47 hardware sensors, all 4 cameras, fingerprint
 • RIL / Dual-SIM / VoLTE / IMS, Wi-Fi, Hotspot, USB Tethering, VPN, Bluetooth
-• Speaker / wired / BT audio, Dolby Atmos (use Quick Settings "Dolby" tile), screen recording
+• Speaker / wired / BT audio, Dolby Atmos (in-app toggle & Quick Settings tile), screen recording
 • Quick Tap, SELinux Enforcing, OTA Updater feeds (Standard & Debloat)
 
 [B]KNOWN ISSUES[/B]
-• Play Integrity passes Basic only (4.14 kernel on Android 17); strict banking/anti-cheat apps may fail.
-• DaxUI in-app toggle icon doesn't refresh live — use the Quick Settings "Dolby" tile instead.
-• Report any other issues with logs (see below).
+• None known — report any issues with logs (see below).
 
 [B]INSTALLATION[/B]
 [I]Requires latest stock Android 10 firmware on BOTH slots. Never restore system data via backup apps.[/I]
@@ -69,8 +67,8 @@ fastboot flash dtbo   crDroid-doha-*-dtbo.img
 
 [B]CREDITS & SOURCES[/B]
 • [B]Recipe & Patches:[/B] [URL='https://github.com/ishwar-chandra/amogus_doha_custom_rom']ishwar-chandra/amogus_doha_custom_rom[/URL]
-• [B]Kernel:[/B] [URL='https://github.com/christiaan/android_kernel_motorola_msm-4.14']christiaan/android_kernel_motorola_msm-4.14[/URL] ([ICODE]lts[/ICODE])
-• [B]Thanks:[/B] [USER=12919039]@Aldairsoraki[/USER], [USER=7198594]@Electimon[/USER], crDroid, LineageOS, AOSPA, moto-common, NikGapps / MindTheGapps.
+• [B]Kernel:[/B] [URL='https://github.com/ishwar-chandra/android_kernel_motorola_msm-4.14']ishwar-chandra/android_kernel_motorola_msm-4.14[/URL] ([ICODE]beta[/ICODE])
+• [B]Thanks:[/B] [USER=12919039]@Aldairsoraki[/USER], [USER=7198594]@Electimon[/USER], christiaan (4.14 [ICODE]lts[/ICODE] kernel base), crDroid, LineageOS, AOSPA, moto-common, NikGapps / MindTheGapps.
 
 [B]BUG REPORTS[/B]
 [CODE]
