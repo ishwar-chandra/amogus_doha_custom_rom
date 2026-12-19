@@ -353,13 +353,15 @@ diff --git a/sepolicy/vendor/dolby.te b/sepolicy/vendor/dolby.te
 new file mode 100644
 --- /dev/null
 +++ b/sepolicy/vendor/dolby.te
-@@ -0,0 +1,6 @@
+@@ -0,0 +1,8 @@
 +# DaxUI-patched and daxService are re-signed with the platform key and
 +# target SDK <= 36, so Android 17 places them in platform_app_36.
 +allow platform_app hal_dms_hwservice:hwservice_manager find;
 +allow platform_app_36 hal_dms_hwservice:hwservice_manager find;
 +binder_call(platform_app, hal_dms_default)
 +binder_call(platform_app_36, hal_dms_default)
++binder_call(hal_dms_default, platform_app)
++binder_call(hal_dms_default, platform_app_36)
 diff --git a/sepolicy/vendor/vendor_location.te b/sepolicy/vendor/vendor_location.te
 new file mode 100644
 --- /dev/null
@@ -373,7 +375,7 @@ diff --git a/sepolicy/vendor/doha_fixes.te b/sepolicy/vendor/doha_fixes.te
 new file mode 100644
 --- /dev/null
 +++ b/sepolicy/vendor/doha_fixes.te
-@@ -0,0 +1,11 @@
+@@ -0,0 +1,14 @@
 +# Health HAL reading SoC name prop on trinket.
 +get_prop(hal_health_default, vendor_soc_name_prop)
 +
@@ -385,6 +387,9 @@ new file mode 100644
 +dontaudit installd { firmware_file bt_firmware_file vendor_fsg_file }:filesystem quotaget;
 +dontaudit dumpstate vendor_fsg_file:dir getattr;
 +dontaudit dumpstate vendor_fsg_file:filesystem getattr;
++
++# Silence noisy diag char-device probes from IMS and QTI sensors on user builds.
++dontaudit { vendor_ims vendor_sensors_qti } vendor_diag_device:chr_file { read write };
 diff --git a/sepolicy/vendor/property.te b/sepolicy/vendor/property.te
 new file mode 100644
 --- /dev/null
