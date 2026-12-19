@@ -169,7 +169,7 @@ VM_CACHE="$SSH_MUX_DIR/vm.env"
 
 ssh_mux_close() {
   if [ -S "$SSH_MUX_SOCK" ]; then
-    ssh -S "$SSH_MUX_SOCK" -O exit _ >/dev/null 2>&1 || true
+    timeout 3 timeout 3 ssh -S "$SSH_MUX_SOCK" -O exit _ >/dev/null 2>&1 || true
     rm -f "$SSH_MUX_SOCK" 2>/dev/null || true
   fi
   rm -f "$VM_CACHE" 2>/dev/null || true
@@ -1590,15 +1590,24 @@ logs)
   off=$(( size > 8192 ? size - 8192 : 0 ))
   stream_remote_log '"$HOME/build.log"' "$off" 1 ;;
 stop|pipeline-stop)
-  gcloud_ compute ssh "$VM" --command "
-    for s in pipeline '$SESSION' backup; do tmux kill-session -t \"\$s\" 2>/dev/null || true; done
-    PAT='[d]oha-pipeline\.sh|[r]un-build\.sh|[b]uild\.sh|[s]oong_ui|[s]oong_build|[c]kati|[s]iso|[n]inja|[r]epo/main\.py|[g]it-remote-https|[r]estic'
-    pkill -TERM -f \"\$PAT\" 2>/dev/null || true
-    sleep 1
-    pkill -KILL -f \"\$PAT\" 2>/dev/null || true
-    echo 'stopped all build/pipeline processes on $NAME'
-    tmux ls 2>/dev/null || echo 'tmux: no active sessions'
-  " ;;
+  echo "stopping build/pipeline on $NAME..."
+  stop_cmd=$(cat <<STOP_EOF
+for s in pipeline '$SESSION' backup; do
+  timeout 5 tmux kill-session -t "\$s" 2>/dev/null || true
+done
+PAT='[d]oha-pipeline\.sh|[r]un-build\.sh|[b]uild\.sh|[s]oong_ui|[s]oong_build|[c]kati|[s]iso|[n]inja|[r]epo/main\.py|[g]it-remote-https|[r]estic'
+pkill -TERM -f "\$PAT" 2>/dev/null || true
+sleep 1
+pkill -KILL -f "\$PAT" 2>/dev/null || true
+echo "stopped all build/pipeline processes on $NAME"
+timeout 5 tmux ls 2>/dev/null || echo "tmux: no active sessions"
+STOP_EOF
+)
+  if ! SSH_TIMEOUT=15 gcloud_ compute ssh "$VM" --command "$stop_cmd" </dev/null; then
+    echo "stop: SSH mux stalled or failed — resetting SSH connection and retrying..." >&2
+    ssh_mux_close
+    SSH_TIMEOUT=25 gcloud_ compute ssh "$VM" --command "$stop_cmd" </dev/null
+  fi ;;
 ssh)    gcloud_ compute ssh "$VM" ;;
 fetch)  fetch_artifacts ;;
 delete) delete_instance ;;
