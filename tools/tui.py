@@ -2082,11 +2082,11 @@ def tui_main(stdscr) -> None:
                 t_style = THEMES[st.theme_idx % len(THEMES)].get("table", "rounded")
                 cfg_rows = [
                     ["Branch", st.branch, "Active git branch"],
-                    ["Profile", st.profile["label"], "Build variant / target"],
-                    ["Release Tag", st.tag, "GitHub Release & OTA tag"],
-                    ["Sync", "SKIP_SYNC=1" if st.skip_sync else f"SYNC_JOBS={st.sync_jobs}", "Toggle in Settings"],
-                    ["VM Policy", "Keep (NO_DELETE=1)" if st.no_delete else "Auto-delete after pipeline", "Press [D] to toggle"],
-                    ["Theme / Layout", f"{st.theme_name} · {st.layout_label}", "[t] theme · [l] layout"],
+                    ["Profile", st.profile["name"], f"[p] {st.profile['detail']}"],
+                    ["Release Tag", st.tag, "[t] edit Release & OTA tag"],
+                    ["Sync", "SKIP_SYNC=1" if st.skip_sync else f"SYNC_JOBS={st.sync_jobs}", "[s] skip · [n] jobs"],
+                    ["VM Policy", "Keep (NO_DELETE=1)" if st.no_delete else "Auto-delete after pipeline", "[d] toggle NO_DELETE"],
+                    ["Theme / Layout", f"{st.theme_name} · {st.layout_label}", "[g] theme · [v] layout"],
                     ["Pipeline Steps", f"{st.core_done_count()}/6 complete", "Next: " + (STEP_LABELS[st.next_step()] if st.next_step() else "All done")],
                 ]
                 g_rows.extend(build_table_rows("Active Configuration", ["Setting", "Value", "Notes"], cfg_rows, min(gw, 82), style=t_style))
