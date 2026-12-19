@@ -847,7 +847,7 @@ class State:
         self.sync_jobs = "4"
         self.skip_sync = False
         self.branch = git_branch()
-        today_tag = f"crdroid-{datetime.date.today().strftime('%Y%m%d')}"
+        today_tag = f"crdroid-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d')}"
         self.tag = f"{today_tag}-erofs" if self.branch == "erofs" else today_tag
         self.no_release = False
         self.no_ota = False
@@ -2538,7 +2538,7 @@ def tui_main(stdscr) -> None:
                 elif selectable:
                     sel_pos = len(selectable) - 1
             elif key in (ord("b"), ord("B")):
-                today_tag = f"crdroid-{datetime.date.today().strftime('%Y%m%d')}"
+                today_tag = f"crdroid-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d')}"
                 if st.branch == "erofs":
                     st.branch = "restructuring"
                     if st.tag == f"{today_tag}-erofs":
