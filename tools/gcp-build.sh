@@ -1145,23 +1145,17 @@ logs)
   if [ "$full" = 1 ]; then
     printf -- '-- full build log: %s (%s KiB), from the start --\n' "$NAME" "$((size / 1024))" >&2
     trap 'rm -f "$tmp"' EXIT
-    off=0
-    first=0
+    first=1
     while :; do
-      gcloud_ compute ssh "$VM" --command "tail -c +$((off + 1)) \$HOME/build.log" > "$tmp" 2>/dev/null || true
-      n=$(wc -c < "$tmp")
-      if [ "$n" -gt 0 ]; then
-        # Count what was copied, not what is printed: the log grows during the
-        # copy, so the next offset comes from the bytes received.
-        off=$(( off + n ))
-        if [ "$first" = 1 ] && [ "$off" -gt "$n" ]; then
-          sed '1d' "$tmp"
-        else
-          cat "$tmp"
-        fi
+      if [ "$first" = 1 ]; then
+        gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
+          --command 'tail -c +1 -F "$HOME/build.log"' 2>/dev/null || true
         first=0
+      else
+        gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
+          --command 'tail -n 50 -F "$HOME/build.log"' 2>/dev/null || true
       fi
-      sleep 5
+      sleep 3
     done
   fi
   pending=$(mktemp); state=$(mktemp); seen=$(mktemp)
@@ -1185,23 +1179,20 @@ logs)
     printf '\033[2m│\033[0m \033[2m✖ error   ▲ warning   ▸ phase   ✔ success   ▰ progress\033[0m\n' >&2
     printf '\033[2m└─\033[0m following; Ctrl-C stops this view, the build keeps running\n' >&2
   fi
-  # Start ~8 KB back so there is context, without dumping a 12 MB log.
+  # Single persistent SSH stream (auto-reconnects only on drop) instead of
+  # spawning a new SSH session every 5 seconds.
   off=$(( size > 8192 ? size - 8192 : 0 ))
   first=1
   while :; do
-    gcloud_ compute ssh "$VM" --command "tail -c +$((off + 1)) \$HOME/build.log" > "$tmp" 2>/dev/null || true
-    n=$(wc -c < "$tmp")
-    if [ "$n" -gt 0 ]; then
-      # Count what was copied, not what is printed: the log grows during the
-      # copy, so the next offset comes from the bytes received.
-      off=$(( off + n ))
-      skip=
-      [ "$first" = 1 ] && [ "$off" -gt "$n" ] && skip=--skip-first
-      python3 "$LOGFMT" --pending "$pending" --state "$state" --seen "$seen" \
-        --color "$log_color" $skip "$tmp" || true
-      first=0
-    fi
-    sleep 5
+    skip=""
+    [ "$first" = 1 ] && [ "$off" -gt 0 ] && skip=--skip-first
+    gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
+      --command "tail -c +$((off + 1)) -F \$HOME/build.log" 2>/dev/null \
+      | python3 "$LOGFMT" --pending "$pending" --state "$state" --seen "$seen" --color "$log_color" $skip - || true
+    first=0
+    off=$(gcloud_ compute ssh "$VM" --command 'wc -c < $HOME/build.log 2>/dev/null || echo 0' 2>/dev/null | tr -d '[:space:]')
+    case ${off:-} in ''|*[!0-9]*) off=0 ;; esac
+    sleep 3
   done ;;
 stop)   gcloud_ compute ssh "$VM" --command "tmux kill-session -t '$SESSION' 2>/dev/null || true; pkill -f 'repo/main.py' 2>/dev/null || true; pkill -f 'git-remote-https' 2>/dev/null || true; echo 'stopped $SESSION on $NAME'" ;;
 ssh)    gcloud_ compute ssh "$VM" ;;
@@ -1218,6 +1209,12 @@ pipeline)
   status=$(instance_status)
   [ "$status" = RUNNING ] || { echo "pipeline: VM $NAME is $status (run create + setup first)" >&2; exit 1; }
   tok=$(resolve_token) || exit 1
+  if [ -z "${ONLY_VARIANT:-}" ]; then
+    "$0" gh-check || { echo "pipeline: gh-check failed — replace PAT (tools/gcp-build.sh gh-set) before starting build" >&2; exit 1; }
+  fi
+  NOTIFY_FILE=${NOTIFY_FILE:-$HOME/.config/crdroid-notify-url}
+  NOTIFY_URL_VAL=${NOTIFY_URL:-}
+  [ -z "$NOTIFY_URL_VAL" ] && [ -s "$NOTIFY_FILE" ] && NOTIFY_URL_VAL=$(tr -d '\n[:space:]' < "$NOTIFY_FILE")
 
   RCLONE_CONF=${RCLONE_CONF:-$HOME/.config/rclone/rclone.conf}
   RESTIC_PASS_FILE=${RESTIC_PASSWORD_FILE:-$HOME/.restic-pass}
@@ -1254,7 +1251,7 @@ pipeline)
     DO_SKIP_VANILLA=$(( ${RESUME:-0} == 1 || ${SKIP_VANILLA:-0} == 1 ? 1 : 0 ))
     printf 'export TAG=%q GHR=%q OTAR=%q OTAB=%q SKIP_SYNC=%q SKIP_STD=%q SKIP_DEBLOAT=%q SKIP_VANILLA=%q\n' "$TAG" "$GH_REPO" "$OTA_REPO" "$OTA_BRANCH" "${SKIP_SYNC:-0}" "$DO_SKIP_STD" "$DO_SKIP_DEBLOAT" "$DO_SKIP_VANILLA"
     printf 'export DO_BACKUP=%q DO_DELETE=%q RESTIC_REPO=%q PASS_REMOTE=%q\n'       "$DO_BACKUP" "$DO_DELETE" "$RESTIC_REPO" "$PASS_REMOTE"
-    printf 'export VM_NAME=%q VM_ZONE=%q VM_PROJECT=%q\n'       "$NAME" "$ZONE" "$PROJECT"
+    printf 'export VM_NAME=%q VM_ZONE=%q VM_PROJECT=%q ONLY_VARIANT=%q RESUME_MODE=%q NOTIFY_URL=%q\n' "$NAME" "$ZONE" "$PROJECT" "${ONLY_VARIANT:-}" "${RESUME:-0}" "${NOTIFY_URL_VAL:-}"
   } > "$tmpd/doha-pipeline.sh"
   cat >> "$tmpd/doha-pipeline.sh" <<'PIPELINE_SH'
 export PATH="$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
@@ -1262,8 +1259,28 @@ R=$HOME/doha-remote.sh
 rm -f "$HOME/pipeline.exit"
 exec > >(tee -a "$HOME/doha-pipeline.log") 2>&1
 
+notify() {
+  [ -n "${NOTIFY_URL:-}" ] || return 0
+  curl -fsS -m 10 -H "Title: crDroid doha ($BRANCH / $TAG)" -d "$1" "$NOTIFY_URL" >/dev/null 2>&1 || true
+}
+
+variant_summary() {
+  local label=$1 t0=$2 pattern=$3
+  local elapsed=$(( $(date +%s) - t0 ))
+  local mins=$(( elapsed / 60 )) secs=$(( elapsed % 60 ))
+  local zf zsz cc_hit
+  zf=$(ls /mnt/build/zips/$pattern 2>/dev/null | head -1 || true)
+  zsz=$([ -n "$zf" ] && du -h "$zf" | cut -f1 || echo "?")
+  cc_hit=$(CCACHE_DIR=$([ -b /dev/nvme0n2 ] && echo /mnt/cache/ccache || echo /mnt/build/cache/ccache) ccache -s 2>/dev/null | awk '/Hits:/ {print $2, $3, $4; exit}' || true)
+  echo ">>> SUMMARY [$label]: ${mins}m${secs}s | zip=${zsz}${cc_hit:+ | ccache=${cc_hit}}"
+}
+
 fail() {
   echo "=== PIPELINE FAILED ($(date -u)): $* ==="
+  local tail_err
+  tail_err=$(tail -n 5 "$HOME/build.log" 2>/dev/null || true)
+  notify "FAILED ($TAG): $*
+$tail_err"
   shred -u "$HOME/.gh_token_master" 2>/dev/null || rm -f "$HOME/.gh_token_master"
   rm -f "$HOME/.gh_token"
   echo 1 > "$HOME/pipeline.exit"
@@ -1296,64 +1313,94 @@ save_prop() {
 
 echo "============================================================"
 echo "=== PIPELINE START $(date -u) | tag=$TAG | branch=$BRANCH ==="
-echo "=== backup=$DO_BACKUP | auto_delete=$DO_DELETE | skip_sync=$SKIP_SYNC ==="
+echo "=== backup=$DO_BACKUP | auto_delete=$DO_DELETE | skip_sync=$SKIP_SYNC | only=${ONLY_VARIANT:-all} ==="
 echo "============================================================"
+if [ "${RESUME_MODE:-0}" != 1 ] && [ -z "${ONLY_VARIANT:-}" ]; then
+  echo ">>> Fresh pipeline run: clearing stale /mnt/build/zips and ~/build.prop.*"
+  rm -rf /mnt/build/zips/* "$HOME"/build.prop.* "$HOME"/stage.release.*.done 2>/dev/null || true
+fi"
 
 # Stage 1: Standard (EROFS + NikGapps, DEBLOAT=0) user release build
 git -C /mnt/build/manifest fetch -q origin "$BRANCH" &&
   git -C /mnt/build/manifest checkout -q -B "$BRANCH" FETCH_HEAD || fail "manifest git pull failed"
 echo ">>> manifest: $(git -C /mnt/build/manifest log -1 --format='%h %s')"
-if [ "${SKIP_STD:-0}" = 1 ] && [ -s "$HOME/build.prop.standard" ] && ls /mnt/build/zips/crDroid-doha-*.zip 2>/dev/null | grep -v -- -debloat | grep -vq -- -vanilla; then
+if [ -n "${ONLY_VARIANT:-}" ] && [ "$ONLY_VARIANT" != "standard" ]; then
+  echo ">>> [1/6] Skipping Standard (ONLY_VARIANT=$ONLY_VARIANT)"
+elif [ "${SKIP_STD:-0}" = 1 ] && [ -s "$HOME/build.prop.standard" ] && ls /mnt/build/zips/crDroid-doha-*.zip 2>/dev/null | grep -v -- -debloat | grep -vq -- -vanilla; then
   echo ">>> [1/6] Resuming at Stage 2 — reusing verified Standard build + build.prop.standard"
   run verify 0 || fail "Existing Standard verify failed"
 else
+  _t0=$(date +%s)
   echo ">>> [1/6] Building Standard variant (EROFS + NikGapps, DEBLOAT=0, user)..."
   rm -f "$HOME/build.exit"
   run build 0 0 standard "$SKIP_SYNC" || fail "Standard build failed to start"
   wait_build || fail "Standard build failed (see ~/build.log)"
   save_prop standard
   run verify 0 || fail "Standard verify failed"
+  variant_summary standard "$_t0" "crDroid-doha-*[0-9].zip"
 fi
 
 # Stage 2: Debloat (EROFS + NikGapps, DEBLOAT=1) user release build (always SKIP_SYNC=1)
-if [ "${SKIP_DEBLOAT:-0}" = 1 ] && [ -s "$HOME/build.prop.debloat" ] && ls /mnt/build/zips/crDroid-doha-*-debloat.zip 2>/dev/null | grep -q .; then
+if [ -n "${ONLY_VARIANT:-}" ] && [ "$ONLY_VARIANT" != "debloat" ]; then
+  echo ">>> [2/6] Skipping Debloat (ONLY_VARIANT=$ONLY_VARIANT)"
+elif [ "${SKIP_DEBLOAT:-0}" = 1 ] && [ -s "$HOME/build.prop.debloat" ] && ls /mnt/build/zips/crDroid-doha-*-debloat.zip 2>/dev/null | grep -q .; then
   echo ">>> [2/6] Resuming at Stage 3 — reusing verified Debloat build + build.prop.debloat"
   run verify 1 || fail "Existing Debloat verify failed"
 else
+  _t0=$(date +%s)
   echo ">>> [2/6] Building Debloat variant (EROFS + NikGapps, DEBLOAT=1, user, SKIP_SYNC=1)..."
   rm -f "$HOME/build.exit"
   run build 1 0 debloat 1 || fail "Debloat build failed to start"
   wait_build || fail "Debloat build failed (see ~/build.log)"
   save_prop debloat
   run verify 1 || fail "Debloat verify failed"
+  variant_summary debloat "$_t0" "crDroid-doha-*-debloat.zip"
 fi
 
 # Stage 3: Vanilla (EROFS, no GApps, DEBLOAT=0) user release build (always SKIP_SYNC=1)
-if [ "${SKIP_VANILLA:-0}" = 1 ] && [ -s "$HOME/build.prop.vanilla" ] && ls /mnt/build/zips/crDroid-doha-*-vanilla.zip 2>/dev/null | grep -q .; then
+if [ -n "${ONLY_VARIANT:-}" ] && [ "$ONLY_VARIANT" != "vanilla" ]; then
+  echo ">>> [3/6] Skipping Vanilla (ONLY_VARIANT=$ONLY_VARIANT)"
+elif [ "${SKIP_VANILLA:-0}" = 1 ] && [ -s "$HOME/build.prop.vanilla" ] && ls /mnt/build/zips/crDroid-doha-*-vanilla.zip 2>/dev/null | grep -q .; then
   echo ">>> [3/6] Resuming at Stage 4 — reusing verified Vanilla build + build.prop.vanilla"
   run verify 0 || fail "Existing Vanilla verify failed"
 else
+  _t0=$(date +%s)
   echo ">>> [3/6] Building Vanilla variant (EROFS, no GApps, DEBLOAT=0, user, SKIP_SYNC=1)..."
   rm -f "$HOME/build.exit"
   run build 0 0 vanilla 1 || fail "Vanilla build failed to start"
   wait_build || fail "Vanilla build failed (see ~/build.log)"
   save_prop vanilla
   run verify 0 || fail "Vanilla verify failed"
+  variant_summary vanilla "$_t0" "crDroid-doha-*-vanilla.zip"
+fi
+
+if [ -n "${ONLY_VARIANT:-}" ]; then
+  echo ">>> Single-variant test build ($ONLY_VARIANT) complete — skipping Release/Backup/Delete."
+  echo ">>> Fetch & test on hardware, then run RESUME=1 to build remaining variants & publish."
+  notify "Single-variant build ($ONLY_VARIANT) ready on $VM_NAME ($TAG)"
+  echo 0 > "$HOME/pipeline.exit"
+  exit 0
 fi
 
 # Stage 4: Publish GitHub Release + all 3 OTA feeds
-echo ">>> [4/6] Publishing GitHub Release ($TAG) + OTA feeds (standard, debloat, vanilla)..."
-token; run release 1 "$TAG" "$GHR" || fail "GitHub Release upload failed"
-token; run ota 1 "$TAG" "$OTAR" "" "$GHR" standard "$OTAB" || fail "Standard OTA update failed"
-token; run ota 1 "$TAG" "$OTAR" "" "$GHR" debloat "$OTAB" || fail "Debloat OTA update failed"
-token; run ota 1 "$TAG" "$OTAR" "" "$GHR" vanilla "$OTAB" || fail "Vanilla OTA update failed"
+REL_STAMP="$HOME/stage.release.${TAG}.done"
+if [ "${RESUME_MODE:-0}" = 1 ] && [ -f "$REL_STAMP" ]; then
+  echo ">>> [4/6] Resuming at Stage 5 — Release & OTA already published ($TAG)"
+else
+  echo ">>> [4/6] Publishing GitHub Release ($TAG) + OTA feeds (standard, debloat, vanilla)..."
+  token; run release 1 "$TAG" "$GHR" || fail "GitHub Release upload failed"
+  token; run ota 1 "$TAG" "$OTAR" "" "$GHR" standard "$OTAB" || fail "Standard OTA update failed"
+  token; run ota 1 "$TAG" "$OTAR" "" "$GHR" debloat "$OTAB" || fail "Debloat OTA update failed"
+  token; run ota 1 "$TAG" "$OTAR" "" "$GHR" vanilla "$OTAB" || fail "Vanilla OTA update failed"
+  touch "$REL_STAMP"
+  echo ">>> Release & all 3 OTA feeds published under $TAG!"
+fi
 shred -u "$HOME/.gh_token_master" 2>/dev/null || rm -f "$HOME/.gh_token_master"
 rm -f "$HOME/.gh_token"
-echo ">>> Release & all 3 OTA feeds published under $TAG!"
 
 # Stage 4: Incremental Google Drive restic backup directly on VM
 if [ "$DO_BACKUP" = 1 ]; then
-  echo ">>> [4/5] Running incremental Google Drive backup (restic)..."
+  echo ">>> [5/6] Running incremental Google Drive backup (restic)..."
   if ! command -v rclone >/dev/null || ! command -v restic >/dev/null; then
     sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rclone restic || fail "failed to install rclone/restic"
   fi
@@ -1372,19 +1419,20 @@ if [ "$DO_BACKUP" = 1 ]; then
   restic snapshots --tag doha --compact | tail -5
   echo ">>> Incremental Drive backup complete!"
 else
-  echo ">>> [4/5] Drive backup skipped (BACKUP=0)"
+  echo ">>> [5/6] Drive backup skipped (BACKUP=0)"
 fi
 
 echo 0 > "$HOME/pipeline.exit"
 echo "=== PIPELINE SUCCEEDED ($(date -u)) — tag=$TAG ==="
+notify "SUCCEEDED: https://github.com/$GHR/releases/tag/$TAG"
 
 # Stage 5: Self-delete GCP VM if requested
 if [ "$DO_DELETE" = 1 ]; then
-  echo ">>> [5/5] Self-deleting VM $VM_NAME in $VM_ZONE..."
+  echo ">>> [6/6] Self-deleting VM $VM_NAME in $VM_ZONE..."
   gcloud compute instances delete "$VM_NAME" ${VM_PROJECT:+--project="$VM_PROJECT"} --zone="$VM_ZONE" --quiet || \
     echo "warning: self-delete failed (delete manually with tools/gcp-build.sh delete)"
 else
-  echo ">>> [5/5] NO_DELETE=1: VM $VM_NAME kept running."
+  echo ">>> [6/6] NO_DELETE=1: VM $VM_NAME kept running."
 fi
 PIPELINE_SH
 
@@ -1419,14 +1467,17 @@ pipeline-logs)
   printf -- '-- pipeline log: %s (%s KiB) --\n' "$NAME" "$((size / 1024))" >&2
   off=0
   [ "$full" = 0 ] && [ "$size" -gt 16384 ] && off=$((size - 16384))
+  first=1
   while :; do
-    gcloud_ compute ssh "$VM" --command "tail -c +$((off + 1)) \$HOME/doha-pipeline.log" > "$tmp" 2>/dev/null || true
-    n=$(wc -c < "$tmp")
-    if [ "$n" -gt 0 ]; then
-      off=$((off + n))
-      cat "$tmp"
+    if [ "$first" = 1 ]; then
+      gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
+        --command "tail -c +$((off + 1)) -F \$HOME/doha-pipeline.log" 2>/dev/null || true
+      first=0
+    else
+      gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
+        --command 'tail -n 50 -F "$HOME/doha-pipeline.log"' 2>/dev/null || true
     fi
-    sleep 4
+    sleep 3
   done ;;
 
 pipeline-stop)
@@ -1596,7 +1647,7 @@ else:
 
 print("")
 print("3. OTA Feeds (GitHub " + branch + ")")
-for ch in ("standard", "debloat"):
+for ch in ("standard", "debloat", "vanilla"):
     c2, obj = gh_get(f"https://api.github.com/repos/{repo}/contents/ota/{ch}/doha.json?ref={branch}")
     if c2 != 200 or not isinstance(obj, dict) or "content" not in obj:
         emit("FAIL", f"ota/{ch}/doha.json missing on {branch} (HTTP {c2})")

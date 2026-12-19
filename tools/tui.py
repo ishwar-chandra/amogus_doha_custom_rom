@@ -852,6 +852,7 @@ class State:
         self.no_release = False
         self.no_ota = False
         self.no_delete = (self.branch == "erofs")
+        self.only_variant = ""
         self.query = ""
         self.filtering = False
         self.theme_idx, self.layout_idx, self.done_steps = load_prefs()
@@ -926,6 +927,8 @@ class State:
             env["SKIP_SYNC"] = "1"
         if self.no_delete:
             env["NO_DELETE"] = "1"
+        if self.only_variant:
+            env["ONLY_VARIANT"] = self.only_variant
         return env
 
     def finish_env(self) -> dict:
@@ -1104,7 +1107,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             st.branch = git_branch()
         streamer.start(
             "Commit & Push",
-            ["bash", "-c", f"git add -A && git commit -m {shlex.quote(m)} && git push"],
+            ["bash", "-c", f"python3 tools/check-patches.py && git add -A && git commit -m {shlex.quote(m)} && git push"],
             on_success=_done,
         )
 
@@ -1307,7 +1310,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
                 "Full Pipeline (VM)",
                 ["tools/gcp-build.sh", "pipeline"],
                 extra_env=p_env,
-                on_success=lambda: st.mark_done("pipeline"),
+                on_success=lambda: (
+                    st.mark_done("pipeline"),
+                    streamer.start("Pipeline Logs", ["tools/gcp-build.sh", "pipeline-logs"]),
+                ),
             ),
         },
         {
@@ -1325,7 +1331,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
                 "Resume Pipeline (VM)",
                 ["tools/gcp-build.sh", "pipeline"],
                 extra_env=r_env,
-                on_success=lambda: st.mark_done("resume"),
+                on_success=lambda: (
+                    st.mark_done("resume"),
+                    streamer.start("Pipeline Logs", ["tools/gcp-build.sh", "pipeline-logs"]),
+                ),
             ),
         },
         {
@@ -1517,6 +1526,28 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "inline": True,
             "confirm": "Delete the GCP VM now? (Ensure fetch & backup finished!)",
             "fn": lambda: streamer.start("Delete GCP VM", ["tools/gcp-build.sh", "delete"]),
+        },
+        {
+            "type": "ACTION",
+            "cat": "DEVICE",
+            "label": "Device Check (ADB)",
+            "desc": "Runs tools/device-check.sh over ADB to verify Wi-Fi, tethering, Dolby, SELinux, and EROFS mounts after flashing.",
+            "tip": "Connect Moto G8 Plus via USB with ADB enabled. Streams inline.",
+            "cmd": "tools/device-check.sh",
+            "danger": False,
+            "inline": True,
+            "fn": lambda: streamer.start("Device Check (ADB)", ["tools/device-check.sh"]),
+        },
+        {
+            "type": "ACTION",
+            "cat": "DEVICE",
+            "label": "Flash ROM",
+            "desc": "Runs tools/flash.sh interactively to flash boot/dtbo/vbmeta and sideload the fetched ROM zip.",
+            "tip": "Suspends TUI for interactive fastboot/adb prompts.",
+            "cmd": "tools/flash.sh",
+            "danger": True,
+            "inline": False,
+            "fn": lambda: run_cmd(["tools/flash.sh"]),
         },
         {
             "type": "ACTION",
@@ -2137,6 +2168,7 @@ def tui_main(stdscr) -> None:
                     ["Release Tag", st.tag, "[t] edit Release & OTA tag"],
                     ["Sync", "SKIP_SYNC=1" if st.skip_sync else f"SYNC_JOBS={st.sync_jobs}", "[s] skip · [n] jobs"],
                     ["VM Policy", "Keep (NO_DELETE=1)" if st.no_delete else "Auto-delete after pipeline", "[d] toggle NO_DELETE"],
+                    ["Variants", st.only_variant or ("all (std/deb/van)" if st.branch == "erofs" else "all (std/deb)"), "[w] cycle single-variant test"],
                     ["Theme / Layout", f"{st.theme_name} · {st.layout_label}", "[g] theme · [v] layout"],
                     ["Pipeline Steps", f"{st.core_done_count()}/6 complete", "Next: " + (STEP_LABELS[st.next_step()] if st.next_step() else "All done")],
                 ]
@@ -2538,16 +2570,28 @@ def tui_main(stdscr) -> None:
                 elif selectable:
                     sel_pos = len(selectable) - 1
             elif key in (ord("b"), ord("B")):
+                target = "restructuring" if st.branch == "erofs" else "erofs"
                 today_tag = f"crdroid-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d')}"
-                if st.branch == "erofs":
-                    st.branch = "restructuring"
-                    if st.tag == f"{today_tag}-erofs":
-                        st.tag = today_tag
+                dirty = subprocess.run(["git", "status", "--porcelain"], cwd=str(ROOT), capture_output=True, text=True)
+                if dirty.returncode == 0 and not dirty.stdout.strip():
+                    co = subprocess.run(["git", "checkout", target], cwd=str(ROOT), capture_output=True, text=True)
+                    if co.returncode == 0:
+                        st.branch = target
                 else:
-                    st.branch = "erofs"
+                    st.branch = target
+                if st.branch == "erofs":
                     if st.tag == today_tag:
                         st.tag = f"{today_tag}-erofs"
                     st.no_delete = True
+                else:
+                    if st.tag == f"{today_tag}-erofs":
+                        st.tag = today_tag
+                    if st.only_variant == "vanilla":
+                        st.only_variant = ""
+            elif key in (ord("w"), ord("W")):
+                opts = ("", "standard", "debloat", "vanilla") if st.branch == "erofs" else ("", "standard", "debloat")
+                idx = opts.index(st.only_variant) if st.only_variant in opts else 0
+                st.only_variant = opts[(idx + 1) % len(opts)]
             elif key in (ord("p"), ord("P")):
                 st.profile_idx = (st.profile_idx + 1) % len(PROFILES)
             elif key in (ord("s"), ord("S")):
