@@ -351,7 +351,7 @@ stream_remote_log() {
       [ "$first" = 1 ] && [ "$off" -gt 0 ] && skip=--skip-first
       gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
         --command "tail -c +$((off + 1)) -F $rfile" 2>/dev/null \
-        | python3 "$LOGFMT" --logfmt --pending "$pending" --state "$state" --seen "$seen" --color "$log_color" $skip - || true
+        | python3 -u "$LOGFMT" --logfmt --pending "$pending" --state "$state" --seen "$seen" --color "$log_color" $skip || true
       first=0
       off=$(gcloud_ compute ssh "$VM" --command "wc -c < $rfile 2>/dev/null || echo 0" 2>/dev/null | tr -d '[:space:]')
       case ${off:-} in ''|*[!0-9]*) off=0 ;; esac
@@ -1401,19 +1401,7 @@ logs)
   case ${2:-} in
     --full|-f|--raw) full=1 ;;
     '') ;;
-    backup-auth)   shift; cmd_drive_backup auth "$@" ;;
-backup)        shift; cmd_drive_backup backup "$@" ;;
-restore)       shift; cmd_drive_backup restore "$@" ;;
-backup-status) shift; cmd_drive_backup status "$@" ;;
-backup-reset)  shift; cmd_drive_backup reset "$@" ;;
--h|--help|help|'')
-  echo "Usage: tools/cloud.sh <command> [args...]"
-  echo "  VM:      create | setup | ssh | att | stop | delete"
-  echo "  Build:   build | pipeline | logs [--full] | pipeline-logs | state | verify | fetch | validate"
-  echo "  GitHub:  gh-check | gh-set | release | ota | promote"
-  echo "  Drive:   backup-auth | backup | restore | backup-status | backup-reset"
-  exit 0 ;;
-*) echo "usage: $0 logs [--full]" >&2; exit 1 ;;
+    *) echo "usage: $0 logs [--full]" >&2; exit 1 ;;
   esac
   tmp=$(mktemp)
   size=$(gcloud_ compute ssh "$VM" --command 'wc -c < $HOME/build.log 2>/dev/null || echo x' 2>/dev/null | tr -d '[:space:]')
@@ -1426,6 +1414,7 @@ backup-reset)  shift; cmd_drive_backup reset "$@" ;;
     printf -- '-- full build log: %s (%s KiB), from the start --\n' "$NAME" "$((size / 1024))" >&2
     trap 'rm -f "$tmp"' EXIT
     stream_remote_log '"$HOME/build.log"' 0 0
+    exit 0
   fi
   pending=$(mktemp); state=$(mktemp); seen=$(mktemp)
   LOGFMT="$ROOT/tools/studio.py"
@@ -1971,5 +1960,17 @@ PYEOF
   fi ;;
 
 
+backup-auth)   shift; cmd_drive_backup auth "$@" ;;
+backup)        shift; cmd_drive_backup backup "$@" ;;
+restore)       shift; cmd_drive_backup restore "$@" ;;
+backup-status) shift; cmd_drive_backup status "$@" ;;
+backup-reset)  shift; cmd_drive_backup reset "$@" ;;
+-h|--help|help|'')
+  echo "Usage: tools/cloud.sh <command> [args...]"
+  echo "  VM:      create | setup | ssh | att | stop | delete"
+  echo "  Build:   build | pipeline | logs [--full] | pipeline-logs | state | verify | fetch | validate"
+  echo "  GitHub:  gh-check | gh-set | release | ota | promote"
+  echo "  Drive:   backup-auth | backup | restore | backup-status | backup-reset"
+  exit 0 ;;
 *)      sed -n '2,26p' "$0"; exit 1 ;;
 esac
