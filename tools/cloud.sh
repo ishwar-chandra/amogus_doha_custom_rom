@@ -1592,7 +1592,7 @@ logs)
 stop|pipeline-stop)
   gcloud_ compute ssh "$VM" --command "
     for s in pipeline '$SESSION' backup; do tmux kill-session -t \"\$s\" 2>/dev/null || true; done
-    PAT='doha-pipeline\.sh|run-build\.sh|build\.sh|soong_ui|soong_build|ckati|siso|ninja|repo/main\.py|git-remote-https|restic'
+    PAT='[d]oha-pipeline\.sh|[r]un-build\.sh|[b]uild\.sh|[s]oong_ui|[s]oong_build|[c]kati|[s]iso|[n]inja|[r]epo/main\.py|[g]it-remote-https|[r]estic'
     pkill -TERM -f \"\$PAT\" 2>/dev/null || true
     sleep 1
     pkill -KILL -f \"\$PAT\" 2>/dev/null || true
