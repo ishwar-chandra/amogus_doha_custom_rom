@@ -1,6 +1,6 @@
 # Changelog
 
-Unofficial crDroid 13.1 (Android 17) for the Motorola Moto G8 Plus (`doha`,
+Unofficial crDroid 13.2 (Android 17) for the Motorola Moto G8 Plus (`doha`,
 in-tree device `amogus_doha`), maintained by **Ishwar Chandra**
 ([@ishwar-chandra](https://github.com/ishwar-chandra)). One section per build;
 the date in the heading is what `tools/gcp-build.sh release` matches to fill the
@@ -10,7 +10,7 @@ GitHub release notes.
 
 Fixes from the 2026-12-18 build bugreport (`bugreport-doha-CP2A.260605.016-2026-12-19-03-26-34.zip`).
 
-- **Hotspot, USB Tethering, VPN & Settings ANRs (`init.amogus.rc`).** Removed
+- **Internet, Hotspot, USB Tethering, VPN & Settings ANRs (`init.amogus.rc`).** Removed
   the `stop vendor.ipacm` and `stop vendor.ipacm-diag` triggers (which deadlocked
   `OffloadHalHidlImpl` and `"android.tethering"`, breaking Hotspot/USB tethering
   and causing 3x Settings ANRs) and removed `net.ipv4.conf.all.rp_filter=1`

@@ -21,7 +21,7 @@ Special thanks to [USER=12919039]@Aldairsoraki[/USER], [USER=7198594]@Electimon[
 • [B]Maintainer:[/B] [USER=13061592]@ishwarch[/USER]
 
 [B]WHAT'S NEW (2026-12-19)[/B]
-• [B]Hotspot, USB Tethering & VPN fixed:[/B] Restored [ICODE]vendor.ipacm[/ICODE] (eliminating tethering deadlocks & Settings ANRs) and removed strict [ICODE]rp_filter=1[/ICODE].
+• [B]Internet, Hotspot, USB Tethering & VPN fixed:[/B] Restored [ICODE]vendor.ipacm[/ICODE] (eliminating tethering deadlocks & Settings ANRs) and removed strict [ICODE]rp_filter=1[/ICODE].
 • [B]Snappier UI & lower RAM pressure:[/B] Tuned [ICODE]min_free_kbytes[/ICODE] (16 MB), kept [ICODE]page-cluster=0[/ICODE] for ZRAM, and dropped heavy SLAB/schedutil regressions.
 • [B]Dolby Atmos fully fixed:[/B] Fixed [ICODE]dms@2.0-service[/ICODE] SELinux callbacks and patched [ICODE]DaxUI[/ICODE] so the in-app power button toggles reliably and repaints its icon live.
 • [B]Stability & polish:[/B] Kernel IPA SSR panic guards, [ICODE]dumpstate[/ICODE] 4.14 [ICODE]ENOSYS[/ICODE] fallback, maintainer name in About Phone, and cleaner SELinux logs.

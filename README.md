@@ -53,9 +53,9 @@ For local Docker/native builds, flashing steps, GApps, Magisk, and troubleshooti
 - **Base**: crDroid 13.2 (`17.0` / Android 17), kernel `4.14.357-openela+` ([`ishwar-chandra/android_kernel_motorola_msm-4.14`](https://github.com/ishwar-chandra/android_kernel_motorola_msm-4.14), branch `beta`).
 - **Working**: Boots clean, RIL/calls/VoLTE/mobile data, Wi-Fi, Bluetooth/A2DP, NFC, fingerprint (`ets`/`fpc`), camera, sensors, Dolby Atmos, USB/MTP, Play Integrity spoofing, in-repo OTA (`standard` / `debloat` / `test`).
 - **Key fixes in `patches/` (32 patches)**:
-  - **Kernel 4.14 compatibility**: `dumpstate` `pidfd_open(2)` `ENOSYS` `waitpid` fallback, IPA SSR `BUG()` panic guard (`ipa.c`), BPF/PSI/cgroup-freezer/zram/hardened-slab/usercopy config, `vendor.ipacm` & `vendor.ipacm-diag` disabled to avoid legacy HIDL 1.0 tether crashes.
-  - **Performance, memory & hardening**: `45°C` thermal skin ceiling, `schedutil` `up_rate_limit_us=500` on `vendor.post_boot.parsed=1`, `lmkd` PSI (`70`/`700` ms) + heaviest-task kill, app freezer enabled, `zram0` lz4 with `page-cluster=0` and `min_free_kbytes=32768`, `ro.adb.secure=1`, `perfetto_boottrace=false`, `0.5x` default animations.
-  - **Hardware & UI**: Dolby Atmos integration, Launcher3 `widget_internal_focus_bg` resource guard, `init.aospa.perf.common.sh` missing-MDSS IRQ fix, SELinux policies, crDroid `system/security` + `external/rust/crates/openssl` manifest tracking.
+  - **Kernel 4.14 compatibility**: `dumpstate` `pidfd_open(2)` `ENOSYS` `waitpid` fallback, kernel IPA SSR `BUG()` panic guards (`ipa.c` & `ipa_nat.c`) with `vendor.ipacm` kept active for internet/hotspot/USB tethering, BPF/PSI/cgroup-freezer/zram/connmark/SYN-cookies config.
+  - **Performance, memory & hardening**: `45°C` thermal skin ceiling, `lmkd` PSI (`70`/`700` ms) + heaviest-task kill, app freezer enabled, `zram0` lz4 with `page-cluster=0` and `min_free_kbytes=16384`, `ro.adb.secure=1`, `perfetto_boottrace=false`, `0.5x` default animations.
+  - **Hardware & UI**: Dolby Atmos (`dms@2.0-service` SELinux callbacks + 4-part `DaxUI.apk` power-button & live icon fix), About Phone maintainer name, Launcher3 `widget_internal_focus_bg` resource guard, `init.aospa.perf.common.sh` missing-MDSS IRQ fix, SELinux policies, crDroid `system/security` + `external/rust/crates/openssl` manifest tracking.
 
 ## Documentation
 
