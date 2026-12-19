@@ -1,11 +1,11 @@
 {
   "response": [
     {
-      "filename": "crDroid-doha-20261218-debloat.zip",
-      "download": "https://github.com/ishwar-chandra/amogus_doha_custom_rom/releases/download/crdroid-20261218/crDroid-doha-20261218-debloat.zip",
-      "timestamp": 1797602216,
-      "sha256": "8e025fc340b86f7014b9154c7b9fb76f3b80295635fc2ec4ec637732c6307e19",
-      "size": 1136771795,
+      "filename": "crDroid-doha-20261219-debloat.zip",
+      "download": "https://github.com/ishwar-chandra/amogus_doha_custom_rom/releases/download/crdroid-20261219/crDroid-doha-20261219-debloat.zip",
+      "timestamp": 1797696290,
+      "sha256": "59e455c53fcd1b0c83039c9ae3e5786f6a436f9c01f4e09c4a8b5259ec0015a0",
+      "size": 1136757098,
       "version": "13.2",
       "buildtype": "user",
       "os_patch_level": "2026-12-01",
