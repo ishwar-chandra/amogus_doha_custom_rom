@@ -22,6 +22,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 import unicodedata
 from pathlib import Path
 
@@ -128,6 +129,7 @@ THEMES = [
     },
     {
         "name": "Mono Pro",
+        "table": "sharp",
         "256": {
             C_CORAL: (255, -1), C_TEXT: (255, -1), C_SUB: (250, -1), C_MUTED: (242, -1), C_LINE: (237, -1),
             C_GREEN: (114, -1), C_BLUE: (252, -1), C_PURPLE: (248, -1), C_AMBER: (222, -1), C_TEAL: (250, -1),
@@ -135,7 +137,114 @@ THEMES = [
             C_BTN: (252, 236), C_BTN_ALT: (255, 238), C_LOG_SEL: (16, 255),
         },
     },
+    {
+        "name": "Nord",
+        "table": "rounded",
+        "256": {
+            C_CORAL: (110, -1), C_TEXT: (255, -1), C_SUB: (195, -1), C_MUTED: (103, -1), C_LINE: (60, -1),
+            C_GREEN: (150, -1), C_BLUE: (110, -1), C_PURPLE: (139, -1), C_AMBER: (222, -1), C_TEAL: (109, -1),
+            C_RED: (167, -1), C_SEL_BG: (255, 237), C_SEL_BAR: (110, 237), C_SEL_RED: (255, 52),
+            C_BTN: (195, 237), C_BTN_ALT: (110, 237), C_LOG_SEL: (16, 110),
+        },
+    },
+    {
+        "name": "Dracula",
+        "table": "rounded",
+        "256": {
+            C_CORAL: (212, -1), C_TEXT: (255, -1), C_SUB: (253, -1), C_MUTED: (103, -1), C_LINE: (60, -1),
+            C_GREEN: (84, -1), C_BLUE: (117, -1), C_PURPLE: (141, -1), C_AMBER: (228, -1), C_TEAL: (123, -1),
+            C_RED: (203, -1), C_SEL_BG: (255, 237), C_SEL_BAR: (212, 237), C_SEL_RED: (255, 52),
+            C_BTN: (253, 237), C_BTN_ALT: (141, 237), C_LOG_SEL: (16, 212),
+        },
+    },
+    {
+        "name": "Solarized",
+        "table": "sharp",
+        "256": {
+            C_CORAL: (37, -1), C_TEXT: (254, -1), C_SUB: (248, -1), C_MUTED: (242, -1), C_LINE: (238, -1),
+            C_GREEN: (106, -1), C_BLUE: (33, -1), C_PURPLE: (61, -1), C_AMBER: (136, -1), C_TEAL: (37, -1),
+            C_RED: (160, -1), C_SEL_BG: (254, 236), C_SEL_BAR: (37, 236), C_SEL_RED: (255, 52),
+            C_BTN: (248, 236), C_BTN_ALT: (37, 236), C_LOG_SEL: (16, 37),
+        },
+    },
+    {
+        "name": "Matrix",
+        "table": "heavy",
+        "256": {
+            C_CORAL: (46, -1), C_TEXT: (157, -1), C_SUB: (114, -1), C_MUTED: (65, -1), C_LINE: (22, -1),
+            C_GREEN: (46, -1), C_BLUE: (42, -1), C_PURPLE: (48, -1), C_AMBER: (190, -1), C_TEAL: (43, -1),
+            C_RED: (196, -1), C_SEL_BG: (157, 22), C_SEL_BAR: (46, 22), C_SEL_RED: (255, 52),
+            C_BTN: (114, 22), C_BTN_ALT: (46, 22), C_LOG_SEL: (16, 46),
+        },
+    },
 ]
+
+SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+TABLE_BORDERS = {
+    "rounded": ("╭", "┬", "╮", "│", "├", "┼", "┤", "╰", "┴", "╯", "─"),
+    "sharp":   ("┌", "┬", "┐", "│", "├", "┼", "┤", "└", "┴", "┘", "─"),
+    "heavy":   ("┏", "┳", "┓", "┃", "┣", "╋", "┫", "┗", "┻", "┛", "━"),
+}
+_RE_NINJA_PCT = re.compile(r"\[\s*(\d{1,3})%\s+(\d+/\d+)(?:\s+[^\]]*)?\]")
+_RE_STAGE     = re.compile(r">>>\s*\[(\d+/\d+)\]\s*(.+)")
+_RE_GEN_PCT   = re.compile(r"(?:Fetching|Checking out|Receiving objects|Resolving deltas|Compressing|Transferred|files|MiB|GiB|ETA).*?(\d{1,3}(?:\.\d+)?)%", re.I)
+
+
+def fmt_elapsed(sec: float) -> str:
+    sec = max(0, int(sec))
+    if sec < 60:
+        return f"00:{sec:02d}"
+    m, s_rem = divmod(sec, 60)
+    if m < 60:
+        return f"{m:02d}:{s_rem:02d}"
+    h, m = divmod(m, 60)
+    return f"{h}h{m:02d}m"
+
+
+def build_table_rows(
+    title: str,
+    headers: list[str],
+    rows: list[list[str]],
+    max_w: int,
+    style: str = "rounded",
+) -> list[tuple[str, object]]:
+    """Build aligned Unicode box-drawn table rows for the right guide pane."""
+    tl, tm, tr, v, ml, mm, mr, bl, bm, br, h = TABLE_BORDERS.get(style, TABLE_BORDERS["rounded"])
+    ncols = len(headers)
+    if ncols == 0 or max_w < 16:
+        return []
+    # Compute natural column widths then fit within max_w
+    widths = [disp_width(hd) for hd in headers]
+    for r in rows:
+        for i in range(min(ncols, len(r))):
+            widths[i] = max(widths[i], disp_width(r[i]))
+    overhead = 3 * ncols + 1  # borders + 1-space padding each side
+    avail = max(ncols * 4, max_w - overhead)
+    total = sum(widths)
+    if total > avail:
+        # Shrink widest columns proportionally while preserving at least 6 chars
+        for _ in range(total - avail):
+            widest = max(range(ncols), key=lambda i: widths[i])
+            if widths[widest] <= 6:
+                break
+            widths[widest] -= 1
+    elif total < avail and ncols >= 2:
+        widths[-1] += min(18, avail - total)
+
+    def hline(left: str, mid: str, right: str) -> str:
+        return left + mid.join(h * (cw + 2) for cw in widths) + right
+
+    out: list[tuple[str, object]] = []
+    top = hline(tl, tm, tr)
+    if title and len(top) > len(title) + 6:
+        top = tl + h + f" {title} " + top[len(title) + 4:]
+    out.append((top, curses.color_pair(C_LINE)))
+    out.append(("__TROW__", (headers, widths, v, True)))
+    out.append((hline(ml, mm, mr), curses.color_pair(C_LINE)))
+    for r in rows:
+        out.append(("__TROW__", (r, widths, v, False)))
+    out.append((hline(bl, bm, br), curses.color_pair(C_LINE)))
+    return out
 LAYOUTS = [
     {"id": "20/80",   "label": "20/80"},
     {"id": "30/70",   "label": "30/70"},
@@ -378,6 +487,12 @@ class LogStreamer:
         self.copy_notice = ""
         self.raw_mode = False     # True = print full raw log as-is (no tinting/filtering)
         self.is_build_log = False # Enables [ Clean / Full Raw ] quick toggle button
+        self.started_at: float = 0.0
+        self.last_output_at: float = 0.0
+        self.ended_at: float = 0.0
+        self.progress_pct: float | None = None
+        self.progress_label: str = ""
+        self.stage_label: str = ""
         self._proc: subprocess.Popen | None = None
         self._thread: threading.Thread | None = None
         # Incremental wrap-cache state (protected by _lock)
@@ -398,8 +513,33 @@ class LogStreamer:
         if len(self.lines) == self._max_lines:
             self._evicted += 1
         self.lines.append(line)
+        self.last_output_at = time.monotonic()
+        m_ninja = _RE_NINJA_PCT.search(line)
+        if m_ninja:
+            self.progress_pct = min(100.0, float(m_ninja.group(1)))
+            self.progress_label = m_ninja.group(2)
+        else:
+            m_stage = _RE_STAGE.search(line)
+            if m_stage:
+                self.stage_label = f"Stage {m_stage.group(1)}: {m_stage.group(2).strip()[:36]}"
+            else:
+                m_pct = _RE_GEN_PCT.search(line)
+                if m_pct:
+                    self.progress_pct = min(100.0, float(m_pct.group(1)))
+                    self.progress_label = ""
         self._seq += 1
         self._ver += 1
+
+    def progress_info(self) -> tuple[float, float, float, float | None, str, str]:
+        with self._lock:
+            return (
+                self.started_at,
+                self.last_output_at,
+                self.ended_at,
+                self.progress_pct,
+                self.progress_label,
+                self.stage_label,
+            )
 
     def _reset_cache_locked(self) -> None:
         self._v_w = 0
@@ -442,6 +582,12 @@ class LogStreamer:
             self.copy_notice = ""
             self.raw_mode = raw_mode
             self.is_build_log = is_build_log
+            self.started_at = time.monotonic()
+            self.last_output_at = 0.0
+            self.ended_at = 0.0
+            self.progress_pct = None
+            self.progress_label = ""
+            self.stage_label = ""
             self._ver += 1
 
         err = validate_command(argv)
@@ -499,6 +645,9 @@ class LogStreamer:
                 with self._lock:
                     self.rc = rc
                     self.running = False
+                    self.ended_at = time.monotonic()
+                    if rc == 0 and self.progress_pct is not None:
+                        self.progress_pct = 100.0
                     self._ver += 1
 
         t = threading.Thread(target=_reader, args=(proc,), daemon=True)
@@ -1416,24 +1565,30 @@ def draw_log_pane(
     sel_range: tuple[tuple[int, int], tuple[int, int]] | None = None,
 ) -> dict:
     """Render live inline log output (Clean or Full Raw) with clickable header controls."""
-    log_y = y + 3
-    log_h = max(1, h - 3)
+    log_y = y + 4
+    log_h = max(1, h - 4)
     text_w = max(12, w - 2)
     (
         slice_lines, n_raw, total_v, max_sb,
         running, stopped, rc, title, cmd_str,
         follow, eff_sb, notice, raw_mode, is_build_log,
     ) = streamer.get_view(text_w, log_h)
+    started_at, last_out_at, ended_at, prog_pct, prog_lbl, stage_lbl = streamer.progress_info()
+    now = time.monotonic()
+    elapsed = (now - started_at) if (running and started_at) else ((ended_at - started_at) if (ended_at and started_at) else 0.0)
+    spin = SPINNER_FRAMES[int(now * 8) % len(SPINNER_FRAMES)]
     buttons: dict[str, tuple[int, int, int]] = {}
 
-    if running:
-        badge, b_col = "✳ live", C_GREEN
+    if running and n_raw == 0:
+        badge, b_col = f"{spin} connecting {fmt_elapsed(elapsed)}", C_AMBER
+    elif running:
+        badge, b_col = f"{spin} live {fmt_elapsed(elapsed)}", C_GREEN
     elif stopped:
-        badge, b_col = "■ stopped", C_AMBER
+        badge, b_col = f"■ stopped {fmt_elapsed(elapsed)}", C_AMBER
     elif rc == 0:
-        badge, b_col = "⠶ exit 0", C_GREEN
+        badge, b_col = f"✓ exit 0 · {fmt_elapsed(elapsed)}", C_GREEN
     else:
-        badge, b_col = f"✕ exit {rc}", C_RED
+        badge, b_col = f"✕ exit {rc} · {fmt_elapsed(elapsed)}", C_RED
 
     btn_specs = []
     if is_build_log:
@@ -1466,23 +1621,60 @@ def draw_log_pane(
     elif running and not follow:
         sub_r = f"  [paused +{eff_sb}]"
         sub_col = C_CORAL
+    elif running and n_raw == 0:
+        sub_r = "  [connecting…]"
+        sub_col = C_AMBER
     elif running:
-        sub_r = "  [follow]"
-        sub_col = C_MUTED
+        idle_s = (now - last_out_at) if last_out_at else elapsed
+        if idle_s >= 5.0:
+            sub_r = f"  [{n_raw} lines · silent {int(idle_s)}s]"
+            sub_col = C_AMBER
+        else:
+            sub_r = f"  [{n_raw} lines · follow]"
+            sub_col = C_GREEN
     else:
         sub_r = f"  [{n_raw} lines]"
         sub_col = C_MUTED
     safe_put(win, y + 1, x, sub, max(6, w - disp_width(sub_r) - 1), curses.color_pair(C_MUTED))
     safe_put(win, y + 1, x + w - disp_width(sub_r), sub_r, disp_width(sub_r), curses.color_pair(sub_col))
 
-    # Row 2: Hairline rule
-    safe_put(win, y + 2, x, "─" * w, w, curses.color_pair(C_LINE))
+    # Row 2: Live progress bar (determinate % or animated pulse while running)
+    bar_w = max(10, min(26, w // 3))
+    if prog_pct is not None:
+        filled = max(0, min(bar_w, int(round(bar_w * prog_pct / 100.0))))
+        bar_str = "▰" * filled + "▱" * (bar_w - filled)
+        pct_txt = f" {prog_pct:5.1f}%" if (prog_pct % 1) else f" {int(prog_pct):3d}%"
+        detail = " · ".join(x for x in (prog_lbl, stage_lbl) if x)
+        info_txt = f"{pct_txt}" + (f" · {detail}" if detail else "")
+        bar_col = C_GREEN if (not running and rc == 0) else (C_RED if (not running and rc) else C_CORAL)
+    elif running:
+        pos = int(now * 10) % max(1, bar_w)
+        chars = ["▱"] * bar_w
+        for k in range(4):
+            chars[(pos + k) % bar_w] = "▰"
+        bar_str = "".join(chars)
+        status_msg = stage_lbl if stage_lbl else ("Connecting / SSH handshake in background…" if n_raw == 0 else "Streaming live output…")
+        info_txt = f" {spin} {status_msg}"
+        bar_col = C_AMBER if n_raw == 0 else C_GREEN
+    else:
+        bar_str = ("▰" * bar_w) if rc == 0 else ("▱" * bar_w)
+        info_txt = f" Completed in {fmt_elapsed(elapsed)}" if rc == 0 else (f" Stopped after {fmt_elapsed(elapsed)}" if stopped else f" Failed (exit {rc}) after {fmt_elapsed(elapsed)}")
+        bar_col = C_GREEN if rc == 0 else (C_AMBER if stopped else C_RED)
+    safe_put(win, y + 2, x, bar_str, bar_w, curses.color_pair(bar_col) | curses.A_BOLD)
+    safe_put(win, y + 2, x + bar_w, info_txt, max(0, w - bar_w), curses.color_pair(C_SUB))
+
+    # Row 3: Hairline rule
+    safe_put(win, y + 3, x, "─" * w, w, curses.color_pair(C_LINE))
 
     meta = {"buttons": buttons, "log_y": log_y, "log_x": x, "log_h": log_h, "text_w": text_w, "visible": slice_lines}
 
     if n_raw == 0:
-        msg = "Waiting for output…" if running else "(no output)"
-        safe_put(win, log_y, x, msg, w, curses.color_pair(C_MUTED))
+        if running:
+            safe_put(win, log_y + 1, x, f"{spin} Working in background ({fmt_elapsed(elapsed)} elapsed)…", w, curses.color_pair(C_AMBER) | curses.A_BOLD)
+            safe_put(win, log_y + 2, x, "  Connecting via SSH / gcloud or waiting for first log line.", w, curses.color_pair(C_MUTED))
+            safe_put(win, log_y + 3, x, "  Press [x] or click [ ✕ ] anytime to cancel.", w, curses.color_pair(C_MUTED))
+        else:
+            safe_put(win, log_y, x, "(no output)", w, curses.color_pair(C_MUTED))
         return meta
 
     norm_sel = sorted(sel_range) if sel_range else None
@@ -1656,6 +1848,8 @@ def tui_main(stdscr) -> None:
                 except KeyboardInterrupt:
                     break
                 if key == -1:
+                    if streamer.running:
+                        need_redraw = True
                     continue
                 if key == curses.KEY_RESIZE:
                     need_redraw = True
@@ -1883,6 +2077,20 @@ def tui_main(stdscr) -> None:
                     g_rows.append(("__CMD__", (cl, box_w)))
                 g_rows.append(("╰" + "─" * max(0, box_w - 2) + "╯", curses.color_pair(C_LINE)))
 
+                # Formatted Session & Build Config Table
+                g_rows.append(("", 0))
+                t_style = THEMES[st.theme_idx % len(THEMES)].get("table", "rounded")
+                cfg_rows = [
+                    ["Branch", st.branch, "Active git branch"],
+                    ["Profile", st.profile["label"], "Build variant / target"],
+                    ["Release Tag", st.tag, "GitHub Release & OTA tag"],
+                    ["Sync", "SKIP_SYNC=1" if st.skip_sync else f"SYNC_JOBS={st.sync_jobs}", "Toggle in Settings"],
+                    ["VM Policy", "Keep (NO_DELETE=1)" if st.no_delete else "Auto-delete after pipeline", "Press [D] to toggle"],
+                    ["Theme / Layout", f"{st.theme_name} · {st.layout_label}", "[t] theme · [l] layout"],
+                    ["Pipeline Steps", f"{st.core_done_count()}/6 complete", "Next: " + (STEP_LABELS[st.next_step()] if st.next_step() else "All done")],
+                ]
+                g_rows.extend(build_table_rows("Active Configuration", ["Setting", "Value", "Notes"], cfg_rows, min(gw, 82), style=t_style))
+
                 max_gs = max(0, len(g_rows) - right_h)
                 guide_scroll = max(0, min(guide_scroll, max_gs))
                 visible = g_rows[guide_scroll:guide_scroll + right_h]
@@ -1899,6 +2107,23 @@ def tui_main(stdscr) -> None:
                         for txt_s, cid, bld in cl:
                             cx_c += safe_put(stdscr, right_y + i, cx_c, txt_s, right_x + bw - 2 - cx_c, curses.color_pair(cid) | (curses.A_BOLD if bld else 0))
                         safe_put(stdscr, right_y + i, right_x + bw - 1, "│", 1, curses.color_pair(C_LINE))
+                    elif kind == "__TROW__":
+                        cells, widths, vbar, is_hdr = payload
+                        cx_t = right_x
+                        cx_t += safe_put(stdscr, right_y + i, cx_t, vbar, 1, curses.color_pair(C_LINE))
+                        for ci, cw in enumerate(widths):
+                            val = cells[ci] if ci < len(cells) else ""
+                            cell_txt = " " + pad_w(truncate_w(val, cw), cw) + " "
+                            if is_hdr:
+                                attr_t = curses.color_pair(C_CORAL) | curses.A_BOLD
+                            elif ci == 0:
+                                attr_t = curses.color_pair(C_TEXT) | curses.A_BOLD
+                            elif ci == 1:
+                                attr_t = curses.color_pair(C_GREEN if "complete" in val else C_BLUE)
+                            else:
+                                attr_t = curses.color_pair(C_MUTED)
+                            cx_t += safe_put(stdscr, right_y + i, cx_t, cell_txt, cw + 2, attr_t)
+                            cx_t += safe_put(stdscr, right_y + i, cx_t, vbar, 1, curses.color_pair(C_LINE))
                     elif kind:
                         safe_put(stdscr, right_y + i, right_x, kind, gw, payload)
 
