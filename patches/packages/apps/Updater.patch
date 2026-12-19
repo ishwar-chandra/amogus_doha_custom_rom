@@ -2,7 +2,7 @@ diff --git a/app/src/main/java/org/lineageos/updater/data/UpdatesRepository.kt b
 index 490a1a7..eaefe11 100644
 --- a/app/src/main/java/org/lineageos/updater/data/UpdatesRepository.kt
 +++ b/app/src/main/java/org/lineageos/updater/data/UpdatesRepository.kt
-@@ -138,6 +138,20 @@ class UpdatesRepository(
+@@ -138,6 +138,19 @@ class UpdatesRepository(
              Log.d(TAG, "${update.name} is older than current Android version")
              return false
          }
