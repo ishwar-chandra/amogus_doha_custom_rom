@@ -486,9 +486,12 @@ ${changes:-See the repository CHANGELOG.md for this build.}
 
 ## Flash it
 
-The phone is A/B and recovery lives inside \`boot\`. Each zip has its own images, named after it:
-\`crDroid-doha-*-boot.img\` for the standard build, \`crDroid-doha-*-debloat-boot.img\` for the
-debloat build. Flash the images that match the zip you are going to sideload.
+The phone is A/B and recovery lives inside \`boot\`. All 3 variants use **EROFS** for `/system` and `/vendor`:
+- **Standard** (\`crDroid-doha-*.zip\`) — full crDroid + official crDroid NikGapps baked in.
+- **Debloat** (\`crDroid-doha-*-debloat.zip\`) — debloated crDroid + official crDroid NikGapps baked in.
+- **Vanilla** (\`crDroid-doha-*-vanilla.zip\`) — full crDroid, no GApps.
+
+Each zip has its own matching \`boot.img\`, \`dtbo.img\`, and \`vbmeta.img\`.
 
 1. Unlock the bootloader. From stock or another ROM, flash the images of this release:
    \`\`\`
@@ -501,16 +504,11 @@ debloat build. Flash the images that match the zip you are going to sideload.
 4. **Apply update → Apply from ADB**, then \`adb sideload crDroid-doha-*.zip\`.
 5. Reboot. First boot takes several minutes; the second is normal.
 
-## Google apps (optional, not included)
+## Google apps
 
-This build ships no Google apps. Flash crDroid's own NikGapps package for Android 17 / arm64 in
-the same recovery session, right after the ROM, answering **Yes** to "install additional packages":
-
-[NikGapps-crdroid-official-arm64-17](https://sourceforge.net/projects/crdroid/files/gapps/NikGapps-crdroid-official-arm64-17-20261021.zip/download) (486 MB)
-
-It lives in [crDroid's gapps folder](https://sourceforge.net/projects/crdroid/files/gapps/); take the newest
-arm64-17 official file there if that date has been superseded. MindTheGapps 17.0.0 arm64
-(https://github.com/MindTheGapps/17.0.0-arm64/releases) is the smaller tested alternative.
+**Standard** and **Debloat** builds already include the official crDroid Android 17 NikGapps
+(`NikGapps-crdroid-official-arm64-17-20261126.zip`) baked directly into the EROFS `/system` image—do
+**not** sideload GApps on top. **Vanilla** ships no Google apps (read-only EROFS; use microG if needed).
 
 ## Checksums
 
@@ -555,8 +553,9 @@ build)
         [ -n "$CHANNEL" ] || {
           if [ "$DEBLOAT_BUILD" = 1 ]; then CHANNEL=debloat; else CHANNEL=standard; fi
         }
-        case $CHANNEL in standard|debloat|test) ;;
+        case $CHANNEL in vanilla|standard|debloat|test) ;;
           *) echo "bad OTA channel: $CHANNEL" >&2; exit 1 ;; esac
+        WITH_GAPPS_BUILD=$([ "$CHANNEL" = vanilla ] && echo 0 || echo 1)
         # `finish`/`ota` default to this, so a manual run cannot publish a test
         # build into standard just because it did not repeat OTA_CHANNEL.
         printf '%s\n' "$CHANNEL" > "$HOME/build.channel"
@@ -610,7 +609,7 @@ EOS
         adb_env=
         [ "$ADB_KEY_BUILD" = 1 ] && adb_env="ADB_KEY='$HOME/adbkey.pub' "
         tmux new-session -d -s "$SESSION" \
-          "$adb_env SKIP_SYNC='$SKIP_SYNC_BUILD' VARIANT='$VARIANT' DEBLOAT='$DEBLOAT_BUILD' OTA_CHANNEL='$CHANNEL' SYNC_JOBS='$SYNC_JOBS' JOBS='$JOBS_BUILD' REPO_DEPTH='$REPO_DEPTH' '$HOME/run-build.sh' 2>&1 | tee '$LOG'"
+          "$adb_env SKIP_SYNC='$SKIP_SYNC_BUILD' VARIANT='$VARIANT' DEBLOAT='$DEBLOAT_BUILD' WITH_GAPPS='$WITH_GAPPS_BUILD' OTA_CHANNEL='$CHANNEL' SYNC_JOBS='$SYNC_JOBS' JOBS='$JOBS_BUILD' REPO_DEPTH='$REPO_DEPTH' '$HOME/run-build.sh' 2>&1 | tee '$LOG'"
         sleep 3; tmux ls
         echo "started in tmux '$SESSION'; log: $LOG" ;;
 
@@ -676,7 +675,7 @@ ota)  TAG=${1:?usage: ota <tag> <owner/repo> [--dry-run]}
       [ -n "$channel" ] || {
         if [ "${DEBLOAT_BUILD:-0}" = 1 ]; then channel=debloat; else channel=standard; fi
       }
-      case $channel in standard|debloat|test) ;; *) echo "bad OTA channel: $channel" >&2; exit 1 ;; esac
+      case $channel in vanilla|standard|debloat|test) ;; *) echo "bad OTA channel: $channel" >&2; exit 1 ;; esac
       # A run that publishes both variants at once builds them one after the other,
       # so $SRC/out only holds the last variant's props. auto-finish saves each
       # variant's build.prop as ~/build.prop.<channel> right after its build.
@@ -689,8 +688,10 @@ ota)  TAG=${1:?usage: ota <tag> <owner/repo> [--dry-run]}
       [ -n "$prop" ] || { echo "no build.prop yet: the build has not packaged" >&2; exit 1; }
       if [ "$channel" = debloat ]; then
         zip=$(ls "$ZIPS"/*-debloat.zip 2>/dev/null | grep -v -- -adbkey | head -1)
+      elif [ "$channel" = vanilla ]; then
+        zip=$(ls "$ZIPS"/*-vanilla.zip 2>/dev/null | grep -v -- -adbkey | head -1)
       else
-        zip=$(ls "$ZIPS"/*.zip 2>/dev/null | grep -v -- -debloat | grep -v -- -adbkey | tail -1)
+        zip=$(ls "$ZIPS"/*.zip 2>/dev/null | grep -v -- -debloat | grep -v -- -vanilla | grep -v -- -adbkey | tail -1)
       fi
       [ -n "$zip" ] || { echo "no $channel zip in $ZIPS" >&2; exit 1; }
       dt=$(sed -n 's/^ro.build.date.utc=//p' "$prop" | head -1)
@@ -1246,15 +1247,15 @@ echo "=== PIPELINE START $(date -u) | tag=$TAG | branch=$BRANCH ==="
 echo "=== backup=$DO_BACKUP | auto_delete=$DO_DELETE | skip_sync=$SKIP_SYNC ==="
 echo "============================================================"
 
-# Stage 1: Standard (DEBLOAT=0) user release build
+# Stage 1: Standard (EROFS + NikGapps, DEBLOAT=0) user release build
 git -C /mnt/build/manifest fetch -q origin "$BRANCH" &&
   git -C /mnt/build/manifest checkout -q -B "$BRANCH" FETCH_HEAD || fail "manifest git pull failed"
 echo ">>> manifest: $(git -C /mnt/build/manifest log -1 --format='%h %s')"
-if [ "${SKIP_STD:-0}" = 1 ] && [ -s "$HOME/build.prop.standard" ] && ls /mnt/build/zips/crDroid-doha-*.zip 2>/dev/null | grep -vq -- -debloat; then
-  echo ">>> [1/5] Resuming at Stage 2 — reusing verified Standard build + build.prop.standard"
+if [ "${SKIP_STD:-0}" = 1 ] && [ -s "$HOME/build.prop.standard" ] && ls /mnt/build/zips/crDroid-doha-*.zip 2>/dev/null | grep -v -- -debloat | grep -vq -- -vanilla; then
+  echo ">>> [1/6] Resuming at Stage 2 — reusing verified Standard build + build.prop.standard"
   run verify 0 || fail "Existing Standard verify failed"
 else
-  echo ">>> [1/5] Building Standard variant (DEBLOAT=0, user)..."
+  echo ">>> [1/6] Building Standard variant (EROFS + NikGapps, DEBLOAT=0, user)..."
   rm -f "$HOME/build.exit"
   run build 0 0 standard "$SKIP_SYNC" || fail "Standard build failed to start"
   wait_build || fail "Standard build failed (see ~/build.log)"
@@ -1262,22 +1263,31 @@ else
   run verify 0 || fail "Standard verify failed"
 fi
 
-# Stage 2: Debloat (DEBLOAT=1) user release build (always SKIP_SYNC=1)
-echo ">>> [2/5] Building Debloat variant (DEBLOAT=1, user, SKIP_SYNC=1)..."
+# Stage 2: Debloat (EROFS + NikGapps, DEBLOAT=1) user release build (always SKIP_SYNC=1)
+echo ">>> [2/6] Building Debloat variant (EROFS + NikGapps, DEBLOAT=1, user, SKIP_SYNC=1)..."
 rm -f "$HOME/build.exit"
 run build 1 0 debloat 1 || fail "Debloat build failed to start"
 wait_build || fail "Debloat build failed (see ~/build.log)"
 save_prop debloat
 run verify 1 || fail "Debloat verify failed"
 
-# Stage 3: Publish GitHub Release + both OTA feeds
-echo ">>> [3/5] Publishing GitHub Release ($TAG) + OTA feeds (standard & debloat)..."
+# Stage 3: Vanilla (EROFS, no GApps, DEBLOAT=0) user release build (always SKIP_SYNC=1)
+echo ">>> [3/6] Building Vanilla variant (EROFS, no GApps, DEBLOAT=0, user, SKIP_SYNC=1)..."
+rm -f "$HOME/build.exit"
+run build 0 0 vanilla 1 || fail "Vanilla build failed to start"
+wait_build || fail "Vanilla build failed (see ~/build.log)"
+save_prop vanilla
+run verify 0 || fail "Vanilla verify failed"
+
+# Stage 4: Publish GitHub Release + all 3 OTA feeds
+echo ">>> [4/6] Publishing GitHub Release ($TAG) + OTA feeds (standard, debloat, vanilla)..."
 token; run release 1 "$TAG" "$GHR" || fail "GitHub Release upload failed"
 token; run ota 1 "$TAG" "$OTAR" "" "$GHR" standard "$OTAB" || fail "Standard OTA update failed"
 token; run ota 1 "$TAG" "$OTAR" "" "$GHR" debloat "$OTAB" || fail "Debloat OTA update failed"
+token; run ota 1 "$TAG" "$OTAR" "" "$GHR" vanilla "$OTAB" || fail "Vanilla OTA update failed"
 shred -u "$HOME/.gh_token_master" 2>/dev/null || rm -f "$HOME/.gh_token_master"
 rm -f "$HOME/.gh_token"
-echo ">>> Release & both OTA feeds published under $TAG!"
+echo ">>> Release & all 3 OTA feeds published under $TAG!"
 
 # Stage 4: Incremental Google Drive restic backup directly on VM
 if [ "$DO_BACKUP" = 1 ]; then

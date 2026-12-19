@@ -70,25 +70,40 @@ SKIN_THROTTLE_C=${SKIN_THROTTLE_C:-$DEFAULT_SKIN_THROTTLE_C}
 # published or fed to the Updater.
 DEV_BUILD=${DEV_BUILD:-0}
 case $DEV_BUILD in 0|1) ;; *) echo "DEV_BUILD must be 0 or 1" >&2; exit 1 ;; esac
-# Variant axis: 0 = standard (everything crDroid ships), 1 = debloat (the
-# extras listed in patches/vendor/lineage.patch are left out). Rendered into
-# the patches, so a variant switch re-applies them like any other setting.
+# Variant axes (EROFS branch):
+#   vanilla:  WITH_GAPPS=0, DEBLOAT=0 (no GApps, full crDroid features)
+#   standard: WITH_GAPPS=1, DEBLOAT=0 (official crDroid NikGapps baked in)
+#   debloat:  WITH_GAPPS=1, DEBLOAT=1 (official crDroid NikGapps baked in, bloat removed)
+VANILLA=${VANILLA:-0}
+case $VANILLA in 0|1) ;; *) echo "VANILLA must be 0 or 1" >&2; exit 1 ;; esac
 DEBLOAT=${DEBLOAT:-0}
 case $DEBLOAT in 0|1) ;; *) echo "DEBLOAT must be 0 or 1" >&2; exit 1 ;; esac
-UPDATER_CHANNEL=$([ "$DEBLOAT" = 1 ] && echo debloat || echo standard)
-# OTA_CHANNEL selects the feed URL rendered into the Updater. standard and
-# debloat are the public feeds; test is the maintainer feed a device has to be
-# flashed onto once. A build whose channel disagrees with its zip name would
-# reject its own feed entry (the Updater guard keys on the -debloat suffix), so
-# the two must match; test currently carries standard (DEBLOAT=0) builds only.
+if [ "$VANILLA" = 1 ] || [ "${OTA_CHANNEL:-}" = vanilla ]; then
+  WITH_GAPPS=${WITH_GAPPS:-0}
+else
+  WITH_GAPPS=${WITH_GAPPS:-1}
+fi
+case $WITH_GAPPS in 0|1) ;; *) echo "WITH_GAPPS must be 0 or 1" >&2; exit 1 ;; esac
+if [ "$WITH_GAPPS" = 0 ] && [ "$DEBLOAT" = 1 ]; then
+  echo "WITH_GAPPS=0 (vanilla) cannot be combined with DEBLOAT=1" >&2; exit 1
+fi
+if [ "$WITH_GAPPS" = 0 ]; then
+  UPDATER_CHANNEL=vanilla
+elif [ "$DEBLOAT" = 1 ]; then
+  UPDATER_CHANNEL=debloat
+else
+  UPDATER_CHANNEL=standard
+fi
 case ${OTA_CHANNEL:-} in
   '')      ;;
+  vanilla) UPDATER_CHANNEL=vanilla
+           [ "$WITH_GAPPS" = 0 ] && [ "$DEBLOAT" = 0 ] || { echo "OTA_CHANNEL=vanilla needs WITH_GAPPS=0 DEBLOAT=0" >&2; exit 1; } ;;
   debloat) UPDATER_CHANNEL=debloat
-           [ "$DEBLOAT" = 1 ] || { echo "OTA_CHANNEL=debloat needs DEBLOAT=1" >&2; exit 1; } ;;
+           [ "$DEBLOAT" = 1 ] && [ "$WITH_GAPPS" = 1 ] || { echo "OTA_CHANNEL=debloat needs DEBLOAT=1 WITH_GAPPS=1" >&2; exit 1; } ;;
   standard|test)
            UPDATER_CHANNEL=$OTA_CHANNEL
-           [ "$DEBLOAT" = 0 ] || { echo "OTA_CHANNEL=$OTA_CHANNEL needs DEBLOAT=0" >&2; exit 1; } ;;
-  *)       echo "OTA_CHANNEL must be standard, debloat or test" >&2; exit 1 ;;
+           [ "$DEBLOAT" = 0 ] && [ "$WITH_GAPPS" = 1 ] || { echo "OTA_CHANNEL=$OTA_CHANNEL needs DEBLOAT=0 WITH_GAPPS=1" >&2; exit 1; } ;;
+  *)       echo "OTA_CHANNEL must be vanilla, standard, debloat or test" >&2; exit 1 ;;
 esac
 resolve_build_variant
 # Runtime read_ahead_kb applied to mmcblk0 and dm-*. device/qcom/common's
@@ -212,6 +227,7 @@ OTA_BRANCH=${OTA_BRANCH:-${MANIFEST_BRANCH:-$(git -C "$HERE" symbolic-ref -q --s
 render_patch() {
   sed -e "s/@SKIN_THROTTLE_MC@/$((SKIN_THROTTLE_C * 1000))/g" \
       -e "s/@DEBLOAT@/$DEBLOAT/g" \
+      -e "s/@WITH_GAPPS@/$WITH_GAPPS/g" \
       -e "s/@READAHEAD_KB@/$READAHEAD_KB/g" \
       -e "s/@UPDATER_CHANNEL@/$UPDATER_CHANNEL/g" \
       -e "s|@OTA_BRANCH@|$OTA_BRANCH|g" \
@@ -260,6 +276,12 @@ mv "$STAMP.new" "$STAMP"
 # and crDroid/LineageOS userdebug builds set ro.debuggable=0.
 product=$SRC/out/target/product/$DEVICE
 key_files=("$product/recovery/root/system/product/etc/security/adb_keys" "$product/product/etc/security/adb_keys")
+# Bake official crDroid NikGapps into vendor/nikgapps/ for Standard & Debloat EROFS builds.
+if [ "$WITH_GAPPS" = 1 ]; then
+  nikgapps_cache=${NIKGAPPS_CACHE_DIR:-$(dirname "$SRC")/cache/nikgapps}
+  python3 "$HERE/tools/extract-nikgapps.py" "$SRC/vendor/nikgapps" --cache-dir "$nikgapps_cache"
+fi
+
 rm -rf vendor/extra
 if [ -n "${ADB_KEY:-}" ]; then
   key=$(cat "$ADB_KEY")
@@ -316,17 +338,17 @@ breakfast "$DEVICE" "$VARIANT" || exit 1
 # incremental out/ still carries the APK installed by an earlier build and
 # would pack it into the system image. One installclean after the filter
 # removes it; later builds stay incremental.
-debloat_stamp=$SRC/.repo/doha-debloat
-prev_debloat=$(cat "$debloat_stamp" 2>/dev/null || echo "")
+variant_stamp=$SRC/.repo/doha-variant
+cur_flavor="${DEBLOAT}_${WITH_GAPPS}"
+prev_flavor=$(cat "$variant_stamp" 2>/dev/null || echo "")
 if [ "${FORCE_INSTALLCLEAN:-0}" = 1 ] ||
    [ -d "$product/system/app/AudioFX" ] ||
    [ -d "$product/system/priv-app/AudioFX" ] ||
-   { [ -n "$prev_debloat" ] && [ "$prev_debloat" != "$DEBLOAT" ]; }; then
-  echo "Stale staged packages or DEBLOAT change detected in $product: running installclean"
+   { [ -n "$prev_flavor" ] && [ "$prev_flavor" != "$cur_flavor" ]; }; then
+  echo "Stale staged packages or variant change ($prev_flavor -> $cur_flavor) detected in $product: running installclean"
   mka installclean || exit 1
 fi
-printf '%s
-' "$DEBLOAT" > "$debloat_stamp"
+printf '%s\n' "$cur_flavor" > "$variant_stamp"
 # bacon alone: crDroid's OTA packaging uses the target-files staging
 # directory and deletes it afterwards. Asking for target-files-package as
 # well makes ninja zip that tree while it is being removed (lstat ENOENT).
@@ -386,6 +408,7 @@ built=$(basename "$zip" .zip)
 date=$(printf '%s' "$built" | sed -n 's/^crDroidAndroid-[^-]*-\([0-9]\{8\}\)-.*/\1/p')
 [ -n "$date" ] || date=$(date -u +%Y%m%d)
 suffix=""
+[ "$WITH_GAPPS" = 0 ] && suffix="-vanilla"
 [ "$DEBLOAT" = 1 ] && suffix="-debloat"
 [ "$DEV_BUILD" = 1 ] && suffix="$suffix-dev"
 name=crDroid-doha-$date${suffix}${ADB_KEY:+-adbkey}

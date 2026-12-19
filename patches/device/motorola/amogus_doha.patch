@@ -2,7 +2,7 @@ diff --git a/BoardConfig.mk b/BoardConfig.mk
 index 9e00b92..fbca65a 100644
 --- a/BoardConfig.mk
 +++ b/BoardConfig.mk
-@@ -31,9 +31,50 @@ ifneq ($(TARGET_PREBUILT_KERNEL),)
+@@ -31,9 +31,44 @@ ifneq ($(TARGET_PREBUILT_KERNEL),)
        $(wildcard device/motorola/amogus-kernel/modules/*.ko)
  endif
  
@@ -44,12 +44,6 @@ index 9e00b92..fbca65a 100644
  # Partitions
  BOARD_VENDORIMAGE_PARTITION_SIZE := 620756992
  BOARD_SYSTEMIMAGE_PARTITION_SIZE := 3238002688
-+# ext4 system (doha_android#53): with a fixed partition size the build
-+# doesn't size the inode table, and mke2fs' default (one per 16 KiB)
-+# gives 194688 inodes for about 8100 used. 16384 keeps 2x headroom and
-+# frees about 43 MB for GApps and addon.d restores. Too few inodes fails
-+# the build ("Out of inodes?"), not the phone.
-+BOARD_SYSTEMIMAGE_EXTFS_INODE_COUNT := 16384
  BOARD_DTBOIMG_PARTITION_SIZE := 8388608
  
  # Recovery
@@ -82,7 +76,7 @@ index 9051022..5d7beb4 100644
  
  # Partitions
  TARGET_USES_DYNAMIC_PARTITIONS := false
-@@ -44,4 +45,106 @@ PRODUCT_BUILD_PROP_OVERRIDES += \
+@@ -44,4 +45,113 @@ PRODUCT_BUILD_PROP_OVERRIDES += \
      BuildDesc="doha_retail-user 10 QPIS30.28-Q3-28-26-4-1-3 f0a9a release-keys" \
      BuildFingerprint=motorola/doha_retail/doha:10/QPIS30.28-Q3-28-26-4-1-3/f0a9a:user/release-keys
  
@@ -101,6 +95,14 @@ index 9051022..5d7beb4 100644
 +    device/motorola/amogus_doha/recovery/root/system/etc/init/touch_doha.rc:$(TARGET_COPY_OUT_RECOVERY)/root/system/etc/init/touch_doha.rc
 +
  $(call inherit-product-if-exists, vendor/motorola/amogus_doha/amogus_doha-vendor.mk)
++
++# Baked official crDroid NikGapps for EROFS Standard & Debloat builds
++# (0 = Vanilla, 1 = Standard/Debloat; rendered by build.sh).
++WITH_NIKGAPPS := @WITH_GAPPS@
++ifeq ($(WITH_NIKGAPPS),1)
++PRODUCT_SOONG_NAMESPACES += vendor/nikgapps
++$(call inherit-product, vendor/nikgapps/nikgapps.mk)
++endif
 +
 +# Dolby Atmos from vendor/motorola-dolby (userariii v1.2, DAX3 3.6).
 +# The stock doha 10 stack is gone: its libswdap (2019) rejects every DAP

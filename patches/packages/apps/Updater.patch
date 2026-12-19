@@ -2,17 +2,21 @@ diff --git a/app/src/main/java/org/lineageos/updater/data/UpdatesRepository.kt b
 index 490a1a7..eaefe11 100644
 --- a/app/src/main/java/org/lineageos/updater/data/UpdatesRepository.kt
 +++ b/app/src/main/java/org/lineageos/updater/data/UpdatesRepository.kt
-@@ -138,6 +138,15 @@ class UpdatesRepository(
+@@ -138,6 +138,20 @@ class UpdatesRepository(
              Log.d(TAG, "${update.name} is older than current Android version")
              return false
          }
 +
 +        // build.sh renders its channel here. Every channel is signed
-+        // with the same testkey, so this is the only thing that stops a
-+        // standard build from installing a debloat zip (and vice versa).
-+        val channelIsDebloat = "@UPDATER_CHANNEL@" == "debloat"
-+        if (update.name.contains("-debloat") != channelIsDebloat) {
-+            Log.d(TAG, "${update.name} is from the other channel")
++        // with the same testkey, so this stops vanilla, standard, and
++        // debloat builds from cross-installing each other's zips.
++        val matchesChannel = when ("@UPDATER_CHANNEL@") {
++            "debloat" -> update.name.contains("-debloat")
++            "vanilla" -> update.name.contains("-vanilla")
++            else -> !update.name.contains("-debloat") && !update.name.contains("-vanilla")
++        }
++        if (!matchesChannel) {
++            Log.d(TAG, "${update.name} is from another channel (@UPDATER_CHANNEL@)")
 +            return false
 +        }
          return true

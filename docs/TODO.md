@@ -1,16 +1,12 @@
-# Open TODOs (`amogus_doha`)
+# Open TODOs (`amogus_doha` — `erofs` branch)
 
 Historical completed items live in [`CHANGELOG.md`](../CHANGELOG.md) and git history.
 
-## Immediate (next flash — 2026-12-19 rebuild)
-- [ ] Run incremental **Full Pipeline (VM)** on `crdroid-build` (`TAG=crdroid-20261219 SKIP_SYNC=1 NO_DELETE=1 tools/gcp-build.sh pipeline`) to publish the single updated Standard + Debloat `crdroid-20261219` release and refresh both OTA feeds.
-- [ ] Flash the rebuilt `crdroid-20261219` zip on `doha` and verify:
-  - Internet (Wi-Fi + mobile data), Hotspot, USB tethering, and VPN work cleanly (`vendor.ipacm` running, `rp_filter=0`).
-  - Dolby Atmos in-app power button toggles on/off reliably and repaints its icon live (including after using the Quick Settings tile).
-  - Settings → About Phone displays `Ishwar Chandra (@ishwar-chandra)` under Device maintainer.
-  - `tools/perf-audit.sh` shows `45°C` thermal ceiling, `lmkd` PSI (`70`/`700`), app freezer, `zram0`, `page-cluster=0`, and `min_free_kbytes=16384`.
-- [ ] Capture a fresh bugreport (`adb bugreport`) and verify zero `dms@2.0-service` crashes, zero Settings ANRs, and clean SELinux logs.
-
-## Optional / Future
-- [ ] Clean up cosmetic vendor sensor-config copy / rejected vendor prop warnings (see `docs/REMAINING_LOCAL_PATCHES.md`).
-- [ ] Evaluate contributing `doha` fixes to upstream mainline SM6125 (`#87`) once calls/VoLTE, camera, and fingerprint mature.
+## Immediate (first EROFS build & test)
+- [ ] Run a test build on `crdroid-build` from branch `erofs` (`BRANCH=erofs OTA_BRANCH=erofs SKIP_SYNC=1 NO_DELETE=1 tools/gcp-build.sh pipeline`) and confirm all 3 variants (`standard`, `debloat`, `vanilla`) compile and package cleanly with zero Soong/Make errors.
+- [ ] Flash the EROFS **Standard** or **Debloat** build onto the inactive A/B slot (keeping your working `ext4` `2026-12-19` build on the other slot as an instant rollback) and verify:
+  - Boots cleanly on `erofs` `/system` + `/vendor` (`mount | grep erofs`).
+  - Official crDroid NikGapps works out of the box (SetupWizard, Play Store, Play Services, zero `privapp-permissions` crashes).
+  - Internet (Wi-Fi + mobile data), Hotspot, USB tethering, VPN, Dolby Atmos power button & icon repaint, and About Phone maintainer name all work identically to the `ext4` build.
+  - OTA Updater points to `erofs` branch channel (`standard`, `debloat`, or `vanilla`) and rejects other channels.
+- [ ] Merge `erofs` into `restructuring` (or promote as primary branch) once verified on-device.
