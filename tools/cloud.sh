@@ -70,7 +70,7 @@
 set -euo pipefail
 
 # Accept leading --release / --test flags before the subcommand (e.g.
-# `tools/gcp-build.sh --test build` or `tools/gcp-build.sh --release build`).
+# `tools/cloud.sh --test build` or `tools/cloud.sh --release build`).
 while [ $# -gt 0 ]; do
   case "$1" in
     --release) RELEASE=1; shift ;;
@@ -157,8 +157,36 @@ JOBS=${JOBS:-12}
 
 # --project/--zone must follow the subcommand. Commands taking a
 # `-- <cmd>` tail (ssh, scp) cannot use this and spell the flags out.
-# shellcheck source=tools/lib.sh
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+die() {
+  printf '%s: %s\n' "${SCRIPT_NAME:-$(basename "$0" .sh)}" "$*" >&2
+  exit 1
+}
+
+gcloud_() { gcloud "$@" --project "$PROJECT" --zone "$ZONE"; }
+
+instance_status() {
+  gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE" \
+    --format='value(status)' 2>/dev/null || echo MISSING
+}
+
+resolve_build_variant() {
+  RELEASE=${RELEASE:-0}
+  TEST=${TEST:-0}
+  case $RELEASE in 0|1) ;; *) die "RELEASE must be 0 or 1" ;; esac
+  case $TEST in 0|1) ;; *) die "TEST must be 0 or 1" ;; esac
+  if [ "$RELEASE" = 1 ] && [ "$TEST" = 1 ]; then
+    die "RELEASE=1 and TEST=1 are mutually exclusive"
+  fi
+  if [ "$RELEASE" = 1 ]; then
+    [ "${DEV_BUILD:-0}" = 0 ] || die "RELEASE=1 cannot be combined with DEV_BUILD=1"
+    [ -z "${ADB_KEY:-}" ] || die "RELEASE=1 cannot be combined with ADB_KEY"
+    VARIANT=user
+  elif [ "$TEST" = 1 ] || [ "${OTA_CHANNEL:-}" = test ] || [ "${DEV_BUILD:-0}" = 1 ] || [ -n "${ADB_KEY:-}" ]; then
+    VARIANT=${VARIANT:-userdebug}
+  else
+    VARIANT=${VARIANT:-user}
+  fi
+}
 resolve_build_variant
 
 # gcloud compute ssh logs in as the *local* username, but the whole build state
@@ -266,7 +294,7 @@ fetch_artifacts() {
     return 0
   done
   echo "fetch: still incomplete after $tries tries; use the rclone/Drive path:" >&2
-  echo "  tools/drive-backup.sh backup   # then rclone copy on the VM, or the release asset" >&2
+  echo "  tools/cloud.sh backup   # then rclone copy on the VM, or the release asset" >&2
   return 1
 }
 
@@ -344,16 +372,16 @@ stream_remote_log() {
 cmd_drive_backup() (
 # Keep the expensive part of the GCP build tree (the repo metadata and the
 # ccache) in personal Google Drive, so a fresh VM does not start from a
-# 9-hour cold build. Separate from tools/gcp-build.sh: nothing in the
+# 9-hour cold build. Separate from tools/cloud.sh: nothing in the
 # build/release chain depends on Drive.
 #
-#   tools/drive-backup.sh auth              # write the remote from your OAuth client
-#   tools/drive-backup.sh backup            # .repo + ccache -> Drive (restic)
-#   BACKUP_WAIT=1 tools/drive-backup.sh backup   # wait for an active build first
-#   FULL_TREE=1  tools/drive-backup.sh backup    # also snapshot the worktrees
-#   tools/drive-backup.sh restore           # latest Drive snapshot -> a fresh VM
-#   tools/drive-backup.sh status            # snapshots on Drive / is a job running
-#   tools/drive-backup.sh reset             # purge old restic repo, generate & upload new pass
+#   tools/cloud.sh backup-auth              # write the remote from your OAuth client
+#   tools/cloud.sh backup            # .repo + ccache -> Drive (restic)
+#   BACKUP_WAIT=1 tools/cloud.sh backup   # wait for an active build first
+#   FULL_TREE=1  tools/cloud.sh backup    # also snapshot the worktrees
+#   tools/cloud.sh restore           # latest Drive snapshot -> a fresh VM
+#   tools/cloud.sh backup-status            # snapshots on Drive / is a job running
+#   tools/cloud.sh backup-reset             # purge old restic repo, generate & upload new pass
 #
 # The work runs inside tmux on the VM, so a dropped laptop connection cannot
 # interrupt it. restic on top of rclone chunks and deduplicates, so a later
@@ -383,8 +411,8 @@ cmd_drive_backup() (
 #   NAME/PROJECT/ZONE  VM to use (default: crdroid-build / customrom-514215 / asia-south1-a)
 #
 # Restoring needs the VM created and set up first:
-#   tools/gcp-build.sh create && tools/gcp-build.sh setup
-#   tools/drive-backup.sh restore
+#   tools/cloud.sh create && tools/cloud.sh setup
+#   tools/cloud.sh restore
 set -euo pipefail
 
 PROJECT=${PROJECT:-customrom-514215}
@@ -604,7 +632,7 @@ RESTORE_SH
   echo "restore: pulling $RESTIC_REPO in tmux 'restore' on $NAME"
   echo "watch:  gcloud compute ssh $NAME --zone $ZONE --command 'tail -f ~/restore.log'"
   echo "result: gcloud compute ssh $NAME --zone $ZONE --command 'cat ~/restore.exit'  (0 = ok)"
-  echo "next:   tools/gcp-build.sh build   (repo sync refills the worktrees, then increments)" ;;
+  echo "next:   tools/cloud.sh build   (repo sync refills the worktrees, then increments)" ;;
 
 status)
   need_vm status
@@ -931,7 +959,7 @@ build)
         fi
         cat > "$HOME/run-build.sh" <<'EOS'
 #!/bin/bash
-# Started by tools/gcp-build.sh inside tmux; records the exit code for
+# Started by tools/cloud.sh inside tmux; records the exit code for
 # `finish`, whatever happens.
 set -o pipefail
 BUILD=/mnt/build
@@ -1309,7 +1337,7 @@ finish)
     printf '%s' "$(resolve_token)" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.gh_token'
     if ! remote_exec ota "${TAG:-}" "$OTA_REPO" "" "$GH_REPO" "$(channel_for_vm)" "$OTA_BRANCH"; then
       echo "OTA feed not updated: check $OTA_REPO and token write access." >&2
-      echo "VM kept: fix the feed/token and rerun 'tools/gcp-build.sh finish'." >&2
+      echo "VM kept: fix the feed/token and rerun 'tools/cloud.sh finish'." >&2
       exit 1
     fi
   fi
@@ -1318,7 +1346,7 @@ finish)
   # already implies keeping the VM.
   if [ "${NO_DELETE:-0}" != 1 ] && [ "${BACKUP:-1}" = 1 ]; then
     echo "backing up the build tree to Drive before deleting $NAME"
-    BACKUP_WAIT=1 "$ROOT/tools/drive-backup.sh" backup || {
+    BACKUP_WAIT=1 "$0" backup || {
       echo "backup could not start; VM kept (set BACKUP=0 to delete anyway)" >&2
       exit 1
     }
@@ -1438,7 +1466,7 @@ pipeline)
   [ "$status" = RUNNING ] || { echo "pipeline: VM $NAME is $status (run create + setup first)" >&2; exit 1; }
   tok=$(resolve_token) || exit 1
   if [ -z "${ONLY_VARIANT:-}" ]; then
-    "$0" gh-check || { echo "pipeline: gh-check failed — replace PAT (tools/gcp-build.sh gh-set) before starting build" >&2; exit 1; }
+    "$0" gh-check || { echo "pipeline: gh-check failed — replace PAT (tools/cloud.sh gh-set) before starting build" >&2; exit 1; }
   fi
   NOTIFY_FILE=${NOTIFY_FILE:-$HOME/.config/crdroid-notify-url}
   NOTIFY_URL_VAL=${NOTIFY_URL:-}
@@ -1453,14 +1481,14 @@ pipeline)
   DO_DELETE=$(( ${NO_DELETE:-0} == 1 ? 0 : 1 ))
 
   if [ "$DO_BACKUP" = 1 ]; then
-    [ -s "$RCLONE_CONF" ] || { echo "pipeline: missing $RCLONE_CONF (run tools/drive-backup.sh auth, or set BACKUP=0)" >&2; exit 1; }
+    [ -s "$RCLONE_CONF" ] || { echo "pipeline: missing $RCLONE_CONF (run tools/cloud.sh backup-auth, or set BACKUP=0)" >&2; exit 1; }
     if [ -z "${RESTIC_PASSWORD:-}" ] && [ ! -s "$RESTIC_PASS_FILE" ]; then
       echo "pipeline: missing $RESTIC_PASS_FILE — attempting recovery from $PASS_REMOTE..."
       if command -v rclone >/dev/null && rclone --config "$RCLONE_CONF" copyto "$PASS_REMOTE" "$RESTIC_PASS_FILE" 2>/dev/null && [ -s "$RESTIC_PASS_FILE" ]; then
         chmod 600 "$RESTIC_PASS_FILE"
         echo "pipeline: recovered passphrase from Drive"
       else
-        echo "pipeline: missing restic passphrase ($RESTIC_PASS_FILE); run drive-backup.sh backup/reset or set BACKUP=0" >&2
+        echo "pipeline: missing restic passphrase ($RESTIC_PASS_FILE); run tools/cloud.sh backup/backup-reset or set BACKUP=0" >&2
         exit 1
       fi
     fi
@@ -1654,7 +1682,7 @@ notify "SUCCEEDED: https://github.com/$GHR/releases/tag/$TAG"
 if [ "$DO_DELETE" = 1 ]; then
   echo ">>> [$TOTAL_STAGES/$TOTAL_STAGES] Self-deleting VM $VM_NAME in $VM_ZONE..."
   gcloud compute instances delete "$VM_NAME" ${VM_PROJECT:+--project="$VM_PROJECT"} --zone="$VM_ZONE" --quiet || \
-    echo "warning: self-delete failed (delete manually with tools/gcp-build.sh delete)"
+    echo "warning: self-delete failed (delete manually with tools/cloud.sh delete)"
 else
   echo ">>> [$TOTAL_STAGES/$TOTAL_STAGES] NO_DELETE=1: VM $VM_NAME kept running."
 fi
