@@ -846,11 +846,12 @@ class State:
         self.profile_idx = 0
         self.sync_jobs = "4"
         self.skip_sync = False
-        self.tag = f"crdroid-{datetime.date.today().strftime('%Y%m%d')}"
+        self.branch = git_branch()
+        today_tag = f"crdroid-{datetime.date.today().strftime('%Y%m%d')}"
+        self.tag = f"{today_tag}-erofs" if self.branch == "erofs" else today_tag
         self.no_release = False
         self.no_ota = False
-        self.no_delete = False
-        self.branch = git_branch()
+        self.no_delete = (self.branch == "erofs")
         self.query = ""
         self.filtering = False
         self.theme_idx, self.layout_idx, self.done_steps = load_prefs()
@@ -906,6 +907,9 @@ class State:
         env = dict(self.profile["env"])
         env["SYNC_JOBS"] = self.sync_jobs
         env["TAG"] = self.tag
+        if self.branch and self.branch != "unknown":
+            env["BRANCH"] = self.branch
+            env["OTA_BRANCH"] = self.branch
         if self.skip_sync:
             env["SKIP_SYNC"] = "1"
         return env
@@ -915,6 +919,9 @@ class State:
             "SYNC_JOBS": self.sync_jobs,
             "TAG": self.tag,
         }
+        if self.branch and self.branch != "unknown":
+            env["BRANCH"] = self.branch
+            env["OTA_BRANCH"] = self.branch
         if self.skip_sync:
             env["SKIP_SYNC"] = "1"
         if self.no_delete:
@@ -2125,7 +2132,7 @@ def tui_main(stdscr) -> None:
                 g_rows.append(("", 0))
                 t_style = THEMES[st.theme_idx % len(THEMES)].get("table", "rounded")
                 cfg_rows = [
-                    ["Branch", st.branch, "Active git branch"],
+                    ["Branch", st.branch, "[b] toggle restructuring/erofs"],
                     ["Profile", st.profile["name"], f"[p] {st.profile['detail']}"],
                     ["Release Tag", st.tag, "[t] edit Release & OTA tag"],
                     ["Sync", "SKIP_SYNC=1" if st.skip_sync else f"SYNC_JOBS={st.sync_jobs}", "[s] skip · [n] jobs"],
@@ -2530,6 +2537,17 @@ def tui_main(stdscr) -> None:
                         guide_scroll = 9999
                 elif selectable:
                     sel_pos = len(selectable) - 1
+            elif key in (ord("b"), ord("B")):
+                today_tag = f"crdroid-{datetime.date.today().strftime('%Y%m%d')}"
+                if st.branch == "erofs":
+                    st.branch = "restructuring"
+                    if st.tag == f"{today_tag}-erofs":
+                        st.tag = today_tag
+                else:
+                    st.branch = "erofs"
+                    if st.tag == today_tag:
+                        st.tag = f"{today_tag}-erofs"
+                    st.no_delete = True
             elif key in (ord("p"), ord("P")):
                 st.profile_idx = (st.profile_idx + 1) % len(PROFILES)
             elif key in (ord("s"), ord("S")):
