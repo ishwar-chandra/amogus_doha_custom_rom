@@ -652,6 +652,7 @@ class LogStreamer:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
+                start_new_session=True,
                 text=True,
                 bufsize=1,
                 errors="replace",
@@ -709,13 +710,16 @@ class LogStreamer:
                 self.stopped = True
                 self._ver += 1
             try:
-                p.terminate()
+                os.killpg(p.pid, signal.SIGTERM)
                 p.wait(timeout=1.5)
             except Exception:
                 try:
-                    p.kill()
+                    os.killpg(p.pid, signal.SIGKILL)
                 except Exception:
-                    pass
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
         with self._lock:
             self.running = False
             self._ver += 1
