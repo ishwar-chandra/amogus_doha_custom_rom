@@ -129,9 +129,10 @@ def resolve_target_path(entry: str, default_partition: str) -> tuple[str, str]:
 
 def extract_and_generate(zip_path: Path, out_dir: Path) -> None:
     stamp = out_dir / ".nikgapps_sha256"
+    expected_stamp = f"{NIKGAPPS_SHA256}:{sha256_file(Path(__file__))[:12]}"
     if (
         stamp.is_file()
-        and stamp.read_text().strip() == NIKGAPPS_SHA256
+        and stamp.read_text().strip() == expected_stamp
         and (out_dir / "Android.bp").is_file()
         and (out_dir / "nikgapps.mk").is_file()
     ):
@@ -256,17 +257,24 @@ def extract_and_generate(zip_path: Path, out_dir: Path) -> None:
                     elif rel.endswith(".jar") and rel.startswith("framework/"):
                         jar_file = os.path.basename(rel)
                         stem = os.path.splitext(jar_file)[0]
-                        mod_name = unique_name(f"NikGapps_fw_{stem}")
+                        # Use stem directly (safe inside soong_namespace {}) so dex_import
+                        # installs <partition>/framework/<stem>.jar matching etc/permissions/*.xml.
+                        mod_name = stem if stem not in used_names else unique_name(f"NikGapps_fw_{stem}")
+                        used_names.add(mod_name)
                         lines = [
-                            "prebuilt_framework {",
+                            "dex_import {",
                             f'    name: "{mod_name}",',
-                            f'    src: "{dest_rel.as_posix()}",',
-                            f'    filename: "{jar_file}",',
+                            f'    jars: ["{dest_rel.as_posix()}"],',
                         ]
                         if part_prop:
                             lines.append(f"    {part_prop}")
-                        lines.append("}")
-                        lines.append("")
+                        lines.extend([
+                            "    dex_preopt: {",
+                            "        enabled: false,",
+                            "    },",
+                            "}",
+                            "",
+                        ])
                         bp_blocks.extend(lines)
                         packages.append(mod_name)
 
@@ -350,7 +358,7 @@ def extract_and_generate(zip_path: Path, out_dir: Path) -> None:
     mk_lines.append("")
     (out_dir / "nikgapps.mk").write_text("\n".join(mk_lines))
 
-    stamp.write_text(NIKGAPPS_SHA256 + "\n")
+    stamp.write_text(expected_stamp + "\n")
     print(
         f"extract-nikgapps: generated {out_dir} "
         f"({len(packages)} Soong modules, {len(copy_files)} PRODUCT_COPY_FILES)"
