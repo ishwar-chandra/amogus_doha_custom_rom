@@ -175,6 +175,25 @@ ssh_mux_close() {
   rm -f "$VM_CACHE" 2>/dev/null || true
 }
 
+guard_vm_idle() {
+  [ "${FORCE:-0}" = 1 ] && return 0
+  local mode=$1 busy
+  busy=$(gcloud_ compute ssh "$VM" --command '
+    s=$(tmux ls -F "#{session_name}" 2>/dev/null | grep -E "^(pipeline|'"$SESSION"'|backup)$" | paste -sd, - || true)
+    p=$(pgrep -fa "doha-pipeline\.sh|run-build\.sh|build\.sh|soong_ui|soong_build|ckati|siso|ninja|repo/main\.py|restic" 2>/dev/null | grep -v pgrep | head -1 | cut -c1-100 || true)
+    [ -n "$s" ] && echo "TMUX=$s"
+    [ -n "$p" ] && echo "PROC=$p"
+  ' 2>/dev/null || true)
+  if [ -n "$busy" ]; then
+    echo "ERROR: cannot start $mode — VM $NAME already has an active job:" >&2
+    printf '%s
+' "$busy" | sed 's/^/  /' >&2
+    echo "Refusing to launch a concurrent build (would corrupt out/ and .repo)." >&2
+    echo "Check Pipeline Logs / Build Logs, or run tools/cloud.sh stop first (FORCE=1 overrides)." >&2
+    exit 1
+  fi
+}
+
 gcloud_() {
   if [ "${1:-}" = compute ] && [ "${2:-}" = ssh ]; then
     shift 2
@@ -1090,6 +1109,14 @@ export SYNC_JOBS
 # The swap device does not survive a reboot even though the file does.
 swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$CACHE/swap" ||
   sudo swapon "$CACHE/swap" 2>/dev/null || true
+if [ "${DOHA_LOCK_HELD:-0}" != 1 ]; then
+  exec 9>/tmp/doha-build.lock
+  if ! flock -n 9; then
+    echo "ERROR: another build or pipeline already holds /tmp/doha-build.lock" >&2
+    echo 99 > "$HOME/build.exit"
+    exit 99
+  fi
+fi
 cd "$BUILD/manifest" || exit 90
 rm -f "$HOME/build.exit"
 ./build.sh "$BUILD/src"; code=$?
@@ -1475,6 +1502,7 @@ finish)
   [ "${NO_DELETE:-0}" = 1 ] && echo "NO_DELETE=1: $NAME left running" || delete_instance ;;
 
 build)
+  guard_vm_idle build
   # The VM builds from its own clone of this repo: anything uncommitted or
   # unpushed simply will not be there, which has bitten this project before.
   if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
@@ -1584,6 +1612,7 @@ pipeline)
   export TAG=${TAG:-$(default_tag)}
   status=$(instance_status)
   [ "$status" = RUNNING ] || { echo "pipeline: VM $NAME is $status (run create + setup first)" >&2; exit 1; }
+  guard_vm_idle pipeline
   tok=$(resolve_token) || exit 1
   if [ -z "${ONLY_VARIANT:-}" ]; then
     "$0" gh-check || { echo "pipeline: gh-check failed — replace PAT (tools/cloud.sh gh-set) before starting build" >&2; exit 1; }
@@ -1632,8 +1661,14 @@ pipeline)
   cat >> "$tmpd/doha-pipeline.sh" <<'PIPELINE_SH'
 export PATH="$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
 R=$HOME/doha-remote.sh
-rm -f "$HOME/pipeline.exit"
 exec > >(tee -a "$HOME/doha-pipeline.log") 2>&1
+exec 9>/tmp/doha-build.lock
+if ! flock -n 9; then
+  echo "ERROR: another build or pipeline already holds /tmp/doha-build.lock — aborting" >&2
+  exit 99
+fi
+export DOHA_LOCK_HELD=1
+rm -f "$HOME/pipeline.exit"
 
 notify() {
   [ -n "${NOTIFY_URL:-}" ] || return 0
