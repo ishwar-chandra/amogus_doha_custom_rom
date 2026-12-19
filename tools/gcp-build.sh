@@ -1315,6 +1315,7 @@ if [ "$DO_BACKUP" = 1 ]; then
   case $RESTIC_REPOSITORY in
     rclone:*) rclone mkdir "${RESTIC_REPOSITORY#rclone:}" || fail "rclone mkdir failed" ;;
   esac
+  [ -d "$HOME/.cache/restic" ] && sudo chown -R "$(id -un):$(id -gn)" "$HOME/.cache/restic" 2>/dev/null || true
   restic snapshots --no-lock >/dev/null 2>&1 || restic init || fail "restic init failed"
   restic backup --tag doha --one-file-system "$BUILD/src/.repo" "$CACHE/ccache" || fail "restic backup failed"
   restic forget --tag doha --keep-latest 1 --prune || echo "warning: restic prune returned non-zero"
