@@ -1318,7 +1318,7 @@ echo "============================================================"
 if [ "${RESUME_MODE:-0}" != 1 ] && [ -z "${ONLY_VARIANT:-}" ]; then
   echo ">>> Fresh pipeline run: clearing stale /mnt/build/zips and ~/build.prop.*"
   rm -rf /mnt/build/zips/* "$HOME"/build.prop.* "$HOME"/stage.release.*.done 2>/dev/null || true
-fi"
+fi
 
 # Stage 1: Standard (EROFS + NikGapps, DEBLOAT=0) user release build
 git -C /mnt/build/manifest fetch -q origin "$BRANCH" &&
