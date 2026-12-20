@@ -327,15 +327,21 @@ else
 fi
 
 export ALLOW_MISSING_DEPENDENCIES=true
+# Release-safe build speedups (zero runtime impact on output ROM):
+# - SKIP_ABI_CHECKS skips C++ header-abi-dumper/diff AST passes (saves 5-15 min)
+# - USE_THINLTO_CACHE reuses ThinLTO bitcode across incremental/variant builds
+export SKIP_ABI_CHECKS=${SKIP_ABI_CHECKS:-true}
+export USE_THINLTO_CACHE=${USE_THINLTO_CACHE:-true}
 if command -v ccache >/dev/null; then
   export USE_CCACHE=1 CCACHE_EXEC=$(command -v ccache)
   # Soong strips CCACHE_MAXSIZE/CCACHE_COMPRESS* from ninja's environment,
   # and build/make/core/ccache.mk overrides CCACHE_SLOPPINESS/BASEDIR, so
   # these must be written to ccache.conf instead of exported.
-  ccache --set-config=max_size="${CCACHE_SIZE:-50G}" >/dev/null
+  ccache --set-config=max_size="${CCACHE_SIZE:-60G}" >/dev/null
   ccache --set-config=compression=true >/dev/null
   ccache --set-config=compression_level=1 >/dev/null
   ccache --set-config=compiler_check=content >/dev/null
+  ccache --set-config=inode_cache=true >/dev/null 2>&1 || true
   ccache --set-config=base_dir=/ >/dev/null
   ccache --set-config=hash_dir=false >/dev/null
 fi

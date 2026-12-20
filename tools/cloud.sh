@@ -156,8 +156,12 @@ TAG=${TAG:-$(default_tag)}
 TOKEN_FILE=${TOKEN_FILE:-$HOME/.config/crdroid-gh-token}
 # mka's -j comes from the build machine, not from nproc at launch time,
 # since build.sh would otherwise cache the core count of a smaller box.
-JOBS=${JOBS:-$(printf '%s' "$MACHINE" | sed -n 's/.*-custom-\([0-9]*\)-.*/\1/p;s/.*-\([0-9]*\)$/\1/p')}
-JOBS=${JOBS:-12}
+if [ -z "${JOBS:-}" ]; then
+  _vcpus=$(printf '%s' "$MACHINE" | sed -n 's/.*-custom-\([0-9]*\)-.*/\1/p;s/.*-\([0-9]*\)$/\1/p')
+  _vcpus=${_vcpus:-12}
+  # Slight +2 oversubscription keeps all vCPUs saturated across disk/Java waits.
+  JOBS=$((_vcpus + 2))
+fi
 
 # --project/--zone must follow the subcommand. Commands taking a
 # `-- <cmd>` tail (ssh, scp) cannot use this and spell the flags out.
@@ -1059,7 +1063,7 @@ mount_ssds() {
         sudo mkdir -p "$mnt"
         [ -n "$(sudo blkid -o value -s TYPE /dev/disk/by-id/google-data 2>/dev/null)" ] ||
           sudo mkfs.ext4 -F -m 0 /dev/disk/by-id/google-data >/dev/null
-        sudo mount /dev/disk/by-id/google-data "$mnt"
+        sudo mount -o noatime,nodiratime /dev/disk/by-id/google-data "$mnt"
         sudo chown "$(id -u):$(id -g)" "$mnt"
       fi
     else
@@ -1074,14 +1078,18 @@ mount_ssds() {
   for dev in /dev/nvme0n1 /dev/nvme0n2; do
     n=$((n + 1)); mnt=$([ $n = 1 ] && echo "$BUILD" || echo "$CACHE")
     [ -e "$dev" ] || continue
-    mountpoint -q "$mnt" && continue
+    if mountpoint -q "$mnt"; then
+      sudo mount -o remount,noatime,nodiratime "$mnt" 2>/dev/null || true
+      continue
+    fi
     sudo mkdir -p "$mnt"
     # Ask about *this* device: plain `blkid $dev` succeeds whenever any
     # device has a signature (the loop mounts, the boot disk), which would
     # skip the format and then fail the mount on a bare disk.
+    # Ephemeral local NVMe scratch disks don't need ext4 journaling.
     [ -n "$(sudo blkid -o value -s TYPE "$dev" 2>/dev/null)" ] ||
-      sudo mkfs.ext4 -F -m 0 "$dev" >/dev/null
-    sudo mount "$dev" "$mnt"
+      sudo mkfs.ext4 -F -m 0 -O ^has_journal "$dev" >/dev/null
+    sudo mount -o noatime,nodiratime "$dev" "$mnt"
     sudo chown "$(id -u):$(id -g)" "$mnt"
   done
 }
@@ -1112,6 +1120,8 @@ ensure_swap() {
     sudo mkswap "$f" >/dev/null
   fi
   swapon --show=NAME --noheadings | grep -qx "$f" || sudo swapon "$f" 2>/dev/null || true
+  # Keep hot Soong/Ninja heaps & dentry/inode cache in RAM; batch NVMe flushes.
+  sudo sysctl -q -w vm.swappiness=10 vm.vfs_cache_pressure=50 vm.dirty_ratio=40 vm.dirty_background_ratio=10 2>/dev/null || true
 }
 
 install_deps() {
