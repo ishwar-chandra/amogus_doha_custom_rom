@@ -112,7 +112,7 @@ esac
 # CPUS_ALL_REGIONS is 12 on this project (the regional limit of 32 does not
 # help: the global cap is what a create trips over), so 12 vCPU is the widest
 # machine that can be created today. Raise the quota, then MACHINE=n2-custom-16-49152.
-MACHINE=${MACHINE:-n2-custom-12-49152}
+MACHINE=${MACHINE:-n2-custom-12-65536}
 # Two 375 GB local NVMe devices (750 GB) are the build volume: the first
 # holds the tree/out, the second holds ccache and swap. GCP attaches local
 # SSDs in pairs, so 2 is the smallest usable count.
@@ -159,8 +159,21 @@ TOKEN_FILE=${TOKEN_FILE:-$HOME/.config/crdroid-gh-token}
 if [ -z "${JOBS:-}" ]; then
   _vcpus=$(printf '%s' "$MACHINE" | sed -n 's/.*-custom-\([0-9]*\)-.*/\1/p;s/.*-\([0-9]*\)$/\1/p')
   _vcpus=${_vcpus:-12}
-  # Slight +2 oversubscription keeps all vCPUs saturated across disk/Java waits.
-  JOBS=$((_vcpus + 2))
+  _ram_mb=$(printf '%s' "$MACHINE" | sed -n 's/.*-custom-[0-9]*-\([0-9]*\)$/\1/p')
+  if [ -n "$_ram_mb" ]; then
+    _ram_gb=$((_ram_mb / 1024))
+  else
+    _ram_gb=$((_vcpus * 4))
+  fi
+  # Cap parallel jobs by RAM to avoid swap thrashing during Soong/R8/clang++ peaks:
+  # ~4.8 GB/job below 60 GB RAM (10 jobs on 48 GB), ~4 GB/job at 64+ GB (12 on 12c/64G).
+  if [ "$_ram_gb" -lt 60 ]; then
+    _max_j=$(( (_ram_gb * 10) / 48 ))
+  else
+    _max_j=$(( _ram_gb / 4 ))
+  fi
+  [ "$_max_j" -lt 1 ] && _max_j=1
+  JOBS=$(( _vcpus < _max_j ? _vcpus : _max_j ))
 fi
 
 # --project/--zone must follow the subcommand. Commands taking a
@@ -1329,7 +1342,11 @@ CACHE=$([ -b /dev/nvme0n2 ] && echo /mnt/cache || echo "$BUILD/cache")
 export PATH="$HOME/bin:$PATH"
 export CCACHE_DIR="$CACHE/ccache" ZIP_DIR="$BUILD/zips" TMPDIR="$BUILD/tmp"
 mkdir -p "$TMPDIR"
-export JOBS=${JOBS:-$(nproc)} VARIANT=${VARIANT:-userdebug}
+_vm_ram_gb=$(awk '/MemTotal:/{printf "%d", $2/1048576}' /proc/meminfo 2>/dev/null || echo 64)
+_vm_cap=$(( _vm_ram_gb < 56 ? (_vm_ram_gb * 10 / 48) : (_vm_ram_gb / 4) ))
+[ "$_vm_cap" -lt 1 ] && _vm_cap=1
+_req_j=${JOBS:-$(nproc)}
+export JOBS=$(( _req_j < _vm_cap ? _req_j : _vm_cap )) VARIANT=${VARIANT:-userdebug}
 export REPO_DEPTH="${REPO_DEPTH:-}"
 # SYNC_JOBS can arrive as the literal word "nproc", which repo -j rejects,
 # so resolve it here where nproc means this machine.
