@@ -207,6 +207,16 @@ THEMES = [
             C_BTN: (114, 22), C_BTN_ALT: (46, 22), C_LOG_SEL: (16, 46),
         },
     },
+    {
+        "name": "Prism A11y",
+        "table": "rounded",
+        "256": {
+            C_CORAL: (214, -1), C_TEXT: (231, -1), C_SUB: (253, -1), C_MUTED: (248, -1), C_LINE: (242, -1),
+            C_GREEN: (49, -1), C_BLUE: (75, -1), C_PURPLE: (177, -1), C_AMBER: (220, -1), C_TEAL: (87, -1),
+            C_RED: (203, -1), C_SEL_BG: (231, 24), C_SEL_BAR: (220, 24), C_SEL_RED: (231, 124),
+            C_BTN: (231, 238), C_BTN_ALT: (16, 220), C_LOG_SEL: (16, 87),
+        },
+    },
 ]
 
 SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
