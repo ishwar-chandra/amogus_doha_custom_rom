@@ -43,7 +43,7 @@ index 17a02f4..5dbcf6b 100644
 @@ -43,15 +43,21 @@ PRODUCT_SYSTEM_EXT_PROPERTIES += \
  # Extra packages
  PRODUCT_PACKAGES += \
-     AxSandbox \
+     Sandbox \
 -    BatteryStatsViewer \
 -    GameSpace \
 -    LMOFreeform \

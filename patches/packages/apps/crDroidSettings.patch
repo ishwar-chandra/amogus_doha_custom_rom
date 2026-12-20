@@ -24,15 +24,15 @@ diff --git a/src/com/crdroid/settings/fragments/LockScreen.java b/src/com/crdroi
 index 29409d3..0fa06fd 100644
 --- a/src/com/crdroid/settings/fragments/LockScreen.java
 +++ b/src/com/crdroid/settings/fragments/LockScreen.java
-@@ -40,6 +40,7 @@ import com.crdroid.settings.fragments.lockscreen.MediaArtSettings;
- import com.crdroid.settings.fragments.lockscreen.UdfpsAnimation;
- import com.crdroid.settings.fragments.lockscreen.UdfpsIconPicker;
+@@ -37,6 +37,7 @@ import com.android.settingslib.search.SearchIndexable;
+ import com.crdroid.settings.fragments.lockscreen.PulseSettings;
+ import com.crdroid.settings.fragments.lockscreen.MediaArtSettings;
  import com.crdroid.settings.utils.DeviceUtils;
 +import com.crdroid.settings.utils.PreferenceAvailability;
  
  import org.omnirom.omnijaws.client.OmniJawsClient;
  
-@@ -77,6 +78,8 @@ public class LockScreen extends SettingsPreferenceFragment
+@@ -74,6 +75,8 @@ public class LockScreen extends SettingsPreferenceFragment
  
          addPreferencesFromResource(R.xml.crdroid_settings_lockscreen);
          final Context context = getContext();
