@@ -40,3 +40,11 @@ index f2d5612b5..c09c160b8 100644
  
  # PMIC devices wakeup nodes
  genfscon sysfs /devices/platform/soc/1c40000.qcom,spmi/spmi-0/spmi0-02/1c40000.qcom,spmi:qcom,pmi632@2:qcom,qpnp-smb5/power_supply/battery/wakeup u:object_r:sysfs_wakeup:s0
+diff --git a/generic/vendor/common/hal_wifi_default.te b/generic/vendor/common/hal_wifi_default.te
+--- a/generic/vendor/common/hal_wifi_default.te
++++ b/generic/vendor/common/hal_wifi_default.te
+@@ -26,3 +26,4 @@
+ # IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ 
+ allow hal_wifi vendor_wlan_device:chr_file rw_file_perms;
++allow hal_wifi_default vendor_tombstone_data_file:dir r_dir_perms;

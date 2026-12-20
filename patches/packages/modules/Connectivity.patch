@@ -217,19 +217,17 @@ index c1a4799..5d82237 100644
                  } catch (ErrnoException e) {
                      throw new IllegalStateException(
                              "Failed to initialize local_net_uid_host_allowlist map", e);
-@@ -1812,6 +1818,11 @@ public class BpfNetMaps {
+@@ -1812,6 +1818,9 @@ public class BpfNetMaps {
          final LocalNetAccessKey localNetAccessKey = new LocalNetAccessKey(lpmBitlen, ifIndex,
                  address, protocol, remotePort);
  
 +        if (sLocalNetAccessMap == null) {
-+            Log.e(TAG, "local_net_access map unsupported, skip removeLocalNetAccess for "
-+                    + localNetAccessKey);
 +            return;
 +        }
          synchronized (sLocalNetAccessLock) {
              incrementLnpGenerationId(true);
              try {
-@@ -1851,6 +1862,9 @@ public class BpfNetMaps {
+@@ -1851,6 +1860,9 @@ public class BpfNetMaps {
          }
          final LocalNetAccessKey localNetAccessKey = new LocalNetAccessKey(lpmBitlen, ifIndex,
                  address, protocol, remotePort);
@@ -239,19 +237,17 @@ index c1a4799..5d82237 100644
          try {
              Bool value;
              synchronized (sLocalNetAccessLock) {
-@@ -1902,6 +1916,11 @@ public class BpfNetMaps {
+@@ -1902,6 +1914,9 @@ public class BpfNetMaps {
      @RequiresApi(Build.VERSION_CODES.CUR_DEVELOPMENT)
      public void addUidToLocalNetBlockMap(final int uid) {
          throwIfPre25Q2("addUidToLocalNetBlockMap is not available on pre-B devices");
 +        if (sLocalNetBlockedUidMap == null) {
-+            Log.e(TAG, "local_net_blocked_uid map unsupported, skip addUidToLocalNetBlockMap for "
-+                    + uid);
 +            return;
 +        }
          try {
              sLocalNetBlockedUidMap.updateEntry(new U32(uid), new Bool(true));
          } catch (ErrnoException e) {
-@@ -1916,6 +1935,9 @@ public class BpfNetMaps {
+@@ -1916,6 +1931,9 @@ public class BpfNetMaps {
      @RequiresApi(Build.VERSION_CODES.CUR_DEVELOPMENT)
      public boolean isUidBlockedFromUsingLocalNetwork(final int uid) {
          throwIfPre25Q2("isUidBlockedFromUsingLocalNetwork is not available on pre-B devices");
@@ -261,19 +257,17 @@ index c1a4799..5d82237 100644
          try {
              final Bool value = sLocalNetBlockedUidMap.getValue(new U32(uid));
              return value == null ? false : value.val;
-@@ -1933,6 +1955,11 @@ public class BpfNetMaps {
+@@ -1933,6 +1951,9 @@ public class BpfNetMaps {
      @RequiresApi(Build.VERSION_CODES.CUR_DEVELOPMENT)
      public void removeUidFromLocalNetBlockMap(final int uid) {
          throwIfPre25Q2("removeUidFromLocalNetBlockMap is not available on pre-B devices");
 +        if (sLocalNetBlockedUidMap == null) {
-+            Log.e(TAG, "local_net_blocked_uid map unsupported, skip "
-+                    + "removeUidFromLocalNetBlockMap for " + uid);
 +            return;
 +        }
          try {
              sLocalNetBlockedUidMap.deleteEntry(new U32(uid));
          } catch (ErrnoException e) {
-@@ -1975,6 +2002,7 @@ public class BpfNetMaps {
+@@ -1975,6 +1996,7 @@ public class BpfNetMaps {
          }
  
          final LocalNetUidHostAllowlistKey key = new LocalNetUidHostAllowlistKey(uid, ifIndex);
@@ -281,7 +275,7 @@ index c1a4799..5d82237 100644
          try {
              synchronized (sLocalNetAccessLock) {
                  incrementLnpGenerationId(true);
-@@ -2009,6 +2037,7 @@ public class BpfNetMaps {
+@@ -2009,6 +2031,7 @@ public class BpfNetMaps {
      @RequiresApi(Build.VERSION_CODES.BAKLAVA)
      public void removeLocalNetHostAllowlistForInterface(final int ifIndex) {
          throwIfPre25Q2("removeLocalNetHostAllowlistForInterface is not available on pre-B devices");
@@ -289,24 +283,21 @@ index c1a4799..5d82237 100644
          synchronized (sLocalNetAccessLock) {
              incrementLnpGenerationId(true);
              try {
-@@ -2339,6 +2368,10 @@ public class BpfNetMaps {
+@@ -2339,6 +2362,9 @@ public class BpfNetMaps {
      private void updateLocalNetAccessMap(final LocalNetAccessKey key, final boolean isAllowed) {
          int eventType =
                  CORE_NETWORKING_CRITICAL_COUNTS_EVENT_OCCURRED__EVENT_TYPE__CRITICAL_COUNTS_EVENT_TYPE_LNP_TRIE_NET_OK;
 +        if (sLocalNetAccessMap == null) {
-+            Log.e(TAG, "local_net_access map unsupported, skip update for " + key);
 +            return;
 +        }
          try {
              sLocalNetAccessMap.updateEntry(key, new Bool(isAllowed));
          } catch (ErrnoException e) {
-@@ -2360,6 +2393,11 @@ public class BpfNetMaps {
+@@ -2360,6 +2386,9 @@ public class BpfNetMaps {
              final boolean isAllowed) {
          int eventType =
                  CORE_NETWORKING_CRITICAL_COUNTS_EVENT_OCCURRED__EVENT_TYPE__CRITICAL_COUNTS_EVENT_TYPE_LNP_TRIE_HOST_OK;
 +        if (sLocalNetUidHostAllowlistMap == null) {
-+            Log.e(TAG, "local_net_uid_host_allowlist map unsupported, skip update for uid "
-+                    + key.uid);
 +            return;
 +        }
          try {
@@ -357,3 +348,20 @@ index 415c421..b73b692 100644
              mLog.e("Could not insert entry (" + key + ", " + value + "): " + e);
              return false;
          } catch (IllegalStateException e) {
+diff --git a/Tethering/src/com/android/networkstack/tethering/OffloadController.java b/Tethering/src/com/android/networkstack/tethering/OffloadController.java
+--- a/Tethering/src/com/android/networkstack/tethering/OffloadController.java
++++ b/Tethering/src/com/android/networkstack/tethering/OffloadController.java
+@@ -633,9 +633,10 @@ public class OffloadController {
+     }
+ 
+     private boolean isOffloadDisabled() {
+-        final int defaultDisposition = mHwInterface.getDefaultTetherOffloadDisabled();
+-        return (Settings.Global.getInt(
+-                mContentResolver, TETHER_OFFLOAD_DISABLED, defaultDisposition) != 0);
++        // doha (msm-4.14): QCOM IPA hardware tethering offload (ipacm) triggers
++        // rmnet_ipa suspend-abort storms and modem ipa_hal.c:2393 IPA Assert
++        // Root PD SSR crashes under SoftAP/RNDIS tethering. Always use kernel NAT.
++        return true;
+     }
+ 
+     private boolean pushUpstreamParameters(String prevUpstream) {

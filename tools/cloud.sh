@@ -146,7 +146,7 @@ OTA_REPO=${OTA_REPO:-$GH_REPO}
 OTA_BRANCH=${OTA_BRANCH:-$BRANCH}
 default_tag() {
   local d; d=$(date -u +%Y%m%d)
-  [ "${BRANCH:-restructuring}" = "erofs" ] && echo "crdroid-${d}-erofs" || echo "crdroid-${d}"
+  [ "${BRANCH:-erofs}" = "erofs" ] && echo "crdroid-${d}-erofs" || echo "crdroid-${d}"
 }
 TAG=${TAG:-$(default_tag)}
 TOKEN_FILE=${TOKEN_FILE:-$HOME/.config/crdroid-gh-token}
@@ -162,7 +162,7 @@ die() {
   exit 1
 }
 
-SSH_MUX_DIR="${DOHA_SSH_MUX_DIR:-${XDG_RUNTIME_DIR:-/tmp}/doha-ssh-mux}"
+SSH_MUX_DIR="${DOHA_SSH_MUX_DIR:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/doha-ssh-mux}"
 mkdir -p -m 700 "$SSH_MUX_DIR" 2>/dev/null || true
 SSH_MUX_SOCK="$SSH_MUX_DIR/master.sock"
 VM_CACHE="$SSH_MUX_DIR/vm.env"
@@ -1908,7 +1908,7 @@ validate)
   NAME=${NAME:-crdroid-build}
   TAG=${TAG:-$(default_tag)}
   OTA_REPO=${OTA_REPO:-ishwar-chandra/amogus_doha_custom_rom}
-  OTA_BRANCH=${OTA_BRANCH:-$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo restructuring)}
+  OTA_BRANCH=${OTA_BRANCH:-$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo erofs)}
   BACKUP_REMOTE=${BACKUP_REMOTE:-gdrive:doha-backup/crdroid-17.0}
   RCLONE_CONF=${RCLONE_CONF:-$HOME/.config/rclone/rclone.conf}
   TOK=$(read_token 2>/dev/null || true)

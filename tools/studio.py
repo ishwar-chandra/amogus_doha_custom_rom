@@ -462,6 +462,7 @@ def copy_to_clipboard(text: str) -> str:
         ["wl-copy"],
         ["xclip", "-selection", "clipboard"],
         ["xsel", "--clipboard", "--input"],
+        ["termux-clipboard-set"],
     ):
         if shutil.which(cmd[0]):
             try:
@@ -2201,7 +2202,7 @@ def tui_main(stdscr) -> None:
                 g_rows.append(("", 0))
                 t_style = THEMES[st.theme_idx % len(THEMES)].get("table", "rounded")
                 cfg_rows = [
-                    ["Branch", st.branch, "[b] toggle restructuring/erofs"],
+                    ["Branch", st.branch, "erofs primary track"],
                     ["Profile", st.profile["name"], f"[p] {st.profile['detail']}"],
                     ["Release Tag", st.tag, "[t] edit Release & OTA tag"],
                     ["Sync", "SKIP_SYNC=1" if st.skip_sync else f"SYNC_JOBS={st.sync_jobs}", "[s] skip · [n] jobs"],
@@ -2623,24 +2624,7 @@ def tui_main(stdscr) -> None:
                 elif selectable:
                     sel_pos = len(selectable) - 1
             elif key in (ord("b"), ord("B")):
-                target = "restructuring" if st.branch == "erofs" else "erofs"
-                today_tag = f"crdroid-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d')}"
-                dirty = subprocess.run(["git", "status", "--porcelain"], cwd=str(ROOT), capture_output=True, text=True)
-                if dirty.returncode == 0 and not dirty.stdout.strip():
-                    co = subprocess.run(["git", "checkout", target], cwd=str(ROOT), capture_output=True, text=True)
-                    if co.returncode == 0:
-                        st.branch = target
-                else:
-                    st.branch = target
-                if st.branch == "erofs":
-                    if st.tag == today_tag:
-                        st.tag = f"{today_tag}-erofs"
-                    st.no_delete = True
-                else:
-                    if st.tag == f"{today_tag}-erofs":
-                        st.tag = today_tag
-                    if st.only_variant == "vanilla":
-                        st.only_variant = ""
+                st.branch = "erofs"
             elif key in (ord("w"), ord("W")):
                 opts = ("", "standard", "debloat", "vanilla") if st.branch == "erofs" else ("", "standard", "debloat")
                 idx = opts.index(st.only_variant) if st.only_variant in opts else 0

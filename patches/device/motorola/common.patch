@@ -148,7 +148,7 @@ diff --git a/sepolicy/vendor_qcom/hal_usb_impl.te b/sepolicy/vendor_qcom/hal_usb
 index 49a23af..3689b0b 100644
 --- a/sepolicy/vendor_qcom/hal_usb_impl.te
 +++ b/sepolicy/vendor_qcom/hal_usb_impl.te
-@@ -3,7 +3,7 @@ r_dir_file(hal_usb_impl, vendor_sysfs_battery_supply)
+@@ -3,7 +3,8 @@ r_dir_file(hal_usb_impl, vendor_sysfs_battery_supply)
  allow hal_usb_impl vendor_sysfs_battery_supply:file w_file_perms; 
  
  set_prop(hal_usb_impl, vendor_usb_prop)
@@ -157,6 +157,7 @@ index 49a23af..3689b0b 100644
  
  r_dir_file(hal_usb_impl, vendor_sysfs_usb_supply)
  allow hal_usb_impl vendor_sysfs_usb_supply:file w_file_perms;
++allow hal_usb_gadget_impl sysfs_udc:dir search;
 diff --git a/vintf/manifest-qcom.xml b/vintf/manifest-qcom.xml
 index fbb2b3c..fba9521 100644
 --- a/vintf/manifest-qcom.xml
