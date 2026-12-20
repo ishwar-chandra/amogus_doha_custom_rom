@@ -16,12 +16,12 @@
 #                            size matches the VM (scp truncates big files and
 #                            still exits 0)
 #   release                  publish zips/ as one GitHub release tag: every
-#                            variant in zips/ (standard + debloat), creating the
+#                            variant in zips/ (debloat + vanilla), creating the
 #                            tag or adding to it if it already exists
 #   ota <tag> <owner/repo>   write <channel>/doha.json to the OTA feed repo
 #                            (--dry-run prints the JSON, publishes nothing)
 #   promote <tag>            copy the tested test/doha.json entry into
-#                            standard/doha.json -- same artifact, no rebuild
+#                            debloat/doha.json -- same artifact, no rebuild
 #                            (--dry-run prints it, publishes nothing)
 #
 # Typical session:  create; setup; build; finish
@@ -49,12 +49,12 @@
 #   SWAP_GB       swap on the NVMe     (default: 32)
 #   HOURS         hard stop            (default: 48; 0 disables)
 #   VARIANT       userdebug|user|eng   (default: userdebug)
-#   DEBLOAT       1 = same ROM without the optional crDroid extras; zip gets a
-#                 -debloat suffix and needs its own TAG/channel (default: 0)
-#   OTA_CHANNEL   standard|debloat|test: the feed baked into the build and
+#   DEBLOAT       1 = EROFS + NikGapps without optional extras (default: 1);
+#                 0 = Vanilla EROFS without GApps (VANILLA=1 / OTA_CHANNEL=vanilla)
+#   OTA_CHANNEL   debloat|vanilla|test: the feed baked into the build and
 #                 written by finish/ota (default: debloat when DEBLOAT=1, else
-#                 standard). test is the maintainer feed; promote moves a
-#                 tested test build into standard without rebuilding.
+#                 vanilla). test is the maintainer feed; promote moves a
+#                 tested test build into debloat without rebuilding.
 #   ADB_KEY       path to an adb public key on this machine; `build` copies
 #                 it to the VM and bakes it in (build.sh's ADB_KEY), so adb
 #                 works from the phone's first boot. Test builds only: the
@@ -89,17 +89,21 @@ HOURS=${HOURS:-48}
 # and produces a -debloat zip, which goes into the same release tag and has its
 # own OTA channel picked with OTA_CHANNEL. Development and testing default to
 # the smaller debloat build; `auto-finish` builds and publishes both variants.
-DEBLOAT=${DEBLOAT:-1}
+if [ "${VANILLA:-0}" = 1 ] || [ "${OTA_CHANNEL:-}" = vanilla ]; then
+  DEBLOAT=${DEBLOAT:-0}
+else
+  DEBLOAT=${DEBLOAT:-1}
+fi
 case $DEBLOAT in 0|1) ;; *) echo "DEBLOAT must be 0 or 1" >&2; exit 1 ;; esac
 # The channel is compiled into the Updater, so a build and its feed must agree;
-# test currently carries standard (DEBLOAT=0) artifacts only.
+# test carries debloat (DEBLOAT=1) artifacts.
 case ${OTA_CHANNEL:-} in
   '') ;;
-  standard|test)
-    [ "$DEBLOAT" = 0 ] || { echo "OTA_CHANNEL=$OTA_CHANNEL needs DEBLOAT=0" >&2; exit 1; } ;;
-  debloat)
-    [ "$DEBLOAT" = 1 ] || { echo "OTA_CHANNEL=debloat needs DEBLOAT=1" >&2; exit 1; } ;;
-  *) echo "OTA_CHANNEL must be standard, debloat or test" >&2; exit 1 ;;
+  debloat|test)
+    [ "$DEBLOAT" = 1 ] || { echo "OTA_CHANNEL=$OTA_CHANNEL needs DEBLOAT=1" >&2; exit 1; } ;;
+  vanilla)
+    [ "$DEBLOAT" = 0 ] || { echo "OTA_CHANNEL=vanilla needs DEBLOAT=0" >&2; exit 1; } ;;
+  *) echo "OTA_CHANNEL must be debloat, vanilla or test" >&2; exit 1 ;;
 esac
 # 12 vCPU is the project's CPUS_ALL_REGIONS cap. 48 GB RAM + 32 GB swap
 # covers Soong's ~100 GB analysis peak; RAM is the expensive resource
@@ -451,21 +455,21 @@ EOF
 ota_channel() {
   if [ -n "${OTA_CHANNEL:-}" ]; then
     printf '%s\n' "$OTA_CHANNEL"
-  elif [ "${DEBLOAT:-0}" = 1 ]; then
-    echo debloat
+  elif [ "${DEBLOAT:-1}" = 0 ]; then
+    echo vanilla
   else
-    echo standard
+    echo debloat
   fi
 }
 
 # The channel the running VM was actually built with. OTA_CHANNEL wins; else
 # the marker build wrote, so a manual `finish`/`ota` after a test build cannot
-# publish it to standard by omission.
+# publish it to debloat by omission.
 channel_for_vm() {
   if [ -n "${OTA_CHANNEL:-}" ]; then printf '%s\n' "$OTA_CHANNEL"; return; fi
   local ch
   ch=$(gcloud_ compute ssh "$VM" --command 'cat $HOME/build.channel 2>/dev/null || true' 2>/dev/null |
-         grep -E '^(standard|debloat|test)$' | tail -1)
+         grep -E '^(debloat|vanilla|test)$' | tail -1)
   if [ -n "$ch" ]; then printf '%s\n' "$ch"; return; fi
   ota_channel
 }
@@ -1164,11 +1168,10 @@ release_notes() {
   # Auto-detect every variant actually present in $ZIPS, version/patch metadata
   # from build.prop, and changelog (tag date -> zip date -> latest section -> git log).
   local vlist=() variants="" changes="" prop="" ver="13.2" android_rel="17" sec_patch=""
-  ls "$ZIPS"/crDroid-doha-*.zip 2>/dev/null | grep -v -- -debloat | grep -v -- -vanilla | grep -vq -- -adbkey && vlist+=(standard)
   ls "$ZIPS"/*-debloat.zip 2>/dev/null | grep -vq -- -adbkey && vlist+=(debloat)
   ls "$ZIPS"/*-vanilla.zip 2>/dev/null | grep -vq -- -adbkey && vlist+=(vanilla)
-  [ ${#vlist[@]} -gt 0 ] && variants=$(IFS=' + '; echo "${vlist[*]}") || variants="standard"
-  for c in "$HOME/build.prop.standard" "$HOME/build.prop.debloat" "$HOME/build.prop.vanilla"            "$SRC/out/target/product/amogus_doha/system/build.prop"; do
+  [ ${#vlist[@]} -gt 0 ] && variants=$(IFS=' + '; echo "${vlist[*]}") || variants="debloat"
+  for c in "$HOME/build.prop.debloat" "$HOME/build.prop.vanilla" "$SRC/out/target/product/amogus_doha/system/build.prop"; do
     [ -s "$c" ] && prop=$c && break
   done
   if [ -n "$prop" ]; then
@@ -1209,10 +1212,10 @@ release_notes() {
   if [ "$BRANCH" = "erofs" ]; then
     local ng_name
     ng_name=$(sed -n 's/.*from \(NikGapps-[^ ]*\.zip\).*/\1/p' "$SRC/vendor/nikgapps/nikgapps.mk" 2>/dev/null | head -1)
-    fs_note="All 3 variants use **EROFS** for \`/system\` and \`/vendor\`: Standard (baked NikGapps), Debloat (baked NikGapps), and Vanilla (no GApps)."
-    gapps_note="**Standard** and **Debloat** already include official crDroid NikGapps (\`${ng_name:-NikGapps-crdroid-official-arm64}\`) baked into EROFS \`/system\`—do **not** sideload GApps on top. **Vanilla** ships no Google apps."
+    fs_note="Both variants use **EROFS** for \`/system\` and \`/vendor\`: **Debloat** (baked NikGapps) and **Vanilla** (no GApps)."
+    gapps_note="**Debloat** already includes official crDroid NikGapps (\`${ng_name:-NikGapps-crdroid-official-arm64}\`) baked into EROFS \`/system\`—do **not** sideload GApps on top. **Vanilla** ships no Google apps."
   else
-    fs_note="Each zip has its own images (\`crDroid-doha-*-boot.img\` for Standard, \`crDroid-doha-*-debloat-boot.img\` for Debloat)."
+    fs_note="Each zip has its own images (\`crDroid-doha-*-debloat-boot.img\` for Debloat, \`crDroid-doha-*-vanilla-boot.img\` for Vanilla)."
     gapps_note="No Google apps included. Sideload crDroid's official Android 17 NikGapps (or MindTheGapps 17.0.0 arm64) right after the ROM in the same recovery session."
   fi
   cat <<EOF
@@ -1285,9 +1288,9 @@ build)
         CHANNEL=${2:-}
         SKIP_SYNC_BUILD=${3:-${SKIP_SYNC:-0}}
         [ -n "$CHANNEL" ] || {
-          if [ "$DEBLOAT_BUILD" = 1 ]; then CHANNEL=debloat; else CHANNEL=standard; fi
+          if [ "$DEBLOAT_BUILD" = 0 ]; then CHANNEL=vanilla; else CHANNEL=debloat; fi
         }
-        case $CHANNEL in vanilla|standard|debloat|test) ;;
+        case $CHANNEL in debloat|vanilla|test) ;;
           *) echo "bad OTA channel: $CHANNEL" >&2; exit 1 ;; esac
         WITH_GAPPS_BUILD=$([ "$CHANNEL" = vanilla ] && echo 0 || echo 1)
         # `finish`/`ota` default to this, so a manual run cannot publish a test
@@ -1415,9 +1418,9 @@ ota)  TAG=${1:?usage: ota <tag> <owner/repo> [--dry-run]}
       # falls back to the DEBLOAT_BUILD fixed argument, then to standard.
       channel=${5:-}
       [ -n "$channel" ] || {
-        if [ "${DEBLOAT_BUILD:-0}" = 1 ]; then channel=debloat; else channel=standard; fi
+        if [ "${DEBLOAT_BUILD:-1}" = 0 ]; then channel=vanilla; else channel=debloat; fi
       }
-      case $channel in vanilla|standard|debloat|test) ;; *) echo "bad OTA channel: $channel" >&2; exit 1 ;; esac
+      case $channel in debloat|vanilla|test) ;; *) echo "bad OTA channel: $channel" >&2; exit 1 ;; esac
       # A run that publishes both variants at once builds them one after the other,
       # so $SRC/out only holds the last variant's props. auto-finish saves each
       # variant's build.prop as ~/build.prop.<channel> right after its build.
@@ -1428,12 +1431,10 @@ ota)  TAG=${1:?usage: ota <tag> <owner/repo> [--dry-run]}
         [ -s "$c" ] && prop=$c && break
       done
       [ -n "$prop" ] || { echo "no build.prop yet: the build has not packaged" >&2; exit 1; }
-      if [ "$channel" = debloat ]; then
-        zip=$(ls "$ZIPS"/*-debloat.zip 2>/dev/null | grep -v -- -adbkey | head -1)
-      elif [ "$channel" = vanilla ]; then
+      if [ "$channel" = vanilla ]; then
         zip=$(ls "$ZIPS"/*-vanilla.zip 2>/dev/null | grep -v -- -adbkey | head -1)
       else
-        zip=$(ls "$ZIPS"/*.zip 2>/dev/null | grep -v -- -debloat | grep -v -- -vanilla | grep -v -- -adbkey | tail -1)
+        zip=$(ls "$ZIPS"/*-debloat.zip 2>/dev/null | grep -v -- -adbkey | head -1)
       fi
       [ -n "$zip" ] || { echo "no $channel zip in $ZIPS" >&2; exit 1; }
       dt=$(sed -n 's/^ro.build.date.utc=//p' "$prop" | head -1)
@@ -1615,9 +1616,9 @@ ota)
   remote_exec ota "${TAG:-}" "$OTA_REPO" "${OTA_DRY:-}" "$GH_REPO" "$(channel_for_vm)" "$OTA_BRANCH" ;;
 promote)
   # Promote the artifact already tested on the test channel: the exact zip the
-  # test feed points at becomes the standard one, with no rebuild. Refuses a
-  # debloat/adbkey artifact, a tag mismatch, or a build that is not newer than
-  # what standard already advertises.
+  # test feed points at becomes the debloat one, with no rebuild. Refuses a
+  # vanilla/adbkey artifact, a tag mismatch, or a build that is not newer than
+  # what debloat already advertises.
   PTAG=${2:-${TAG:-}}
   case $PTAG in -*|'') echo "usage: promote <tag> [--dry-run]" >&2; exit 1 ;; esac
   PDRY=${3:-}
@@ -1628,11 +1629,11 @@ promote)
   tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
   code=$(curl -sS -o "$tmp/test.json" -w '%{http_code}' "${hdr[@]}" "$api/test/doha.json?ref=$OTA_BRANCH")
   [ "$code" = 200 ] || { echo "promote: no ota/test/doha.json in $OTA_REPO ($OTA_BRANCH, HTTP $code)" >&2; exit 1; }
-  scode=$(curl -sS -o "$tmp/std.json" -w '%{http_code}' "${hdr[@]}" "$api/standard/doha.json?ref=$OTA_BRANCH")
+  scode=$(curl -sS -o "$tmp/std.json" -w '%{http_code}' "${hdr[@]}" "$api/debloat/doha.json?ref=$OTA_BRANCH")
   case $scode in
     200) ;;
     404) rm -f "$tmp/std.json" ;;
-    *) echo "promote: GET standard/doha.json -> $scode" >&2; exit 1 ;;
+    *) echo "promote: GET debloat/doha.json -> $scode" >&2; exit 1 ;;
   esac
   python3 - "$tmp/test.json" "$tmp/std.json" "$PTAG" "$tmp/body.b64" "$tmp/meta" "$tmp/stdsha" <<'PY'
 import base64, json, sys
@@ -1643,8 +1644,8 @@ u = body["response"][0]
 name, ts, url = u["filename"], int(u["timestamp"]), u["download"]
 if f"/download/{tag}/" not in url:
     sys.exit(f"promote: test feed points at {url}, not tag {tag}")
-if "-debloat" in name or "-adbkey" in name:
-    sys.exit(f"promote: refusing {name}: not a standard artifact")
+if "-vanilla" in name or "-adbkey" in name:
+    sys.exit(f"promote: refusing {name}: not a debloat artifact")
 stdsha = ""
 try:
     s = json.load(open(stdp))
@@ -1654,11 +1655,11 @@ else:
     old = json.loads(base64.b64decode(s["content"]))["response"][0]
     ots = int(old["timestamp"])
     if ots > ts:
-        sys.exit(f"promote: standard already offers a newer build ({old['filename']})")
+        sys.exit(f"promote: debloat already offers a newer build ({old['filename']})")
     if ots == ts:
         if old["filename"] == name:
-            sys.exit(f"promote: {name} is already the standard build")
-        sys.exit(f"promote: standard already has a build with timestamp {ts}")
+            sys.exit(f"promote: {name} is already the debloat build")
+        sys.exit(f"promote: debloat already has a build with timestamp {ts}")
     stdsha = s["sha"]
 open(body_out, "w").write(base64.b64encode(json.dumps(body).encode()).decode())
 open(meta_out, "w").write(f"{name} {ts}")
@@ -1672,13 +1673,13 @@ PY
   python3 - "$tmp/body.b64" "$PTAG" "$(cat "$tmp/stdsha")" "$OTA_BRANCH" > "$tmp/put.json" <<'PY'
 import json, sys
 b64, tag, sha, branch = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-d = {"message": f"ota: promote {tag} to standard", "content": open(b64).read().strip(), "branch": branch}
+d = {"message": f"ota: promote {tag} to debloat", "content": open(b64).read().strip(), "branch": branch}
 if sha:
     d["sha"] = sha
 print(json.dumps(d))
 PY
-  curl -fsS -X PUT "${hdr[@]}" -d @"$tmp/put.json" "$api/standard/doha.json" >/dev/null
-  echo "promoted $(cat "$tmp/meta") to ota/standard/doha.json ($OTA_BRANCH)" ;;
+  curl -fsS -X PUT "${hdr[@]}" -d @"$tmp/put.json" "$api/debloat/doha.json" >/dev/null
+  echo "promoted $(cat "$tmp/meta") to ota/debloat/doha.json ($OTA_BRANCH)" ;;
 finish)
   echo "waiting for the build (hours; Ctrl-C is safe, the build keeps running)"
   while [ -z "$(gcloud_ compute ssh "$VM" --command "cat \$HOME/build.exit 2>/dev/null || true" 2>/dev/null | tr -d '[:space:]')" ]; do
@@ -1829,7 +1830,7 @@ fetch)  fetch_artifacts ;;
 delete) delete_instance ;;
 pipeline)
   # 100% unattended VM-side full pipeline in tmux 'pipeline':
-  # Builds Standard (DEBLOAT=0) + Debloat (DEBLOAT=1) user release zips,
+  # Builds Debloat (DEBLOAT=1, NikGapps) + Vanilla (no GApps) user release zips,
   # verifies both, publishes one GitHub Release + both OTA feeds, runs
   # incremental Google Drive restic backup, and self-deletes the VM (unless
   # NO_DELETE=1). Your workstation can shut down right after this returns.
@@ -1876,10 +1877,9 @@ pipeline)
     printf '#!/bin/bash\n'
     printf 'set -uo pipefail\n'
     printf 'export REPO=%q BRANCH=%q VARIANT=%q SESS=%q SYNC=%q SWAP=%q JOBS_=%q DEPTH=%q\n'       "$REPO" "$BRANCH" "user" "$SESSION" "$SYNC_JOBS" "$SWAP_GB" "$JOBS" "${REPO_DEPTH:-}"
-    DO_SKIP_STD=$(( ${RESUME:-0} == 1 || ${SKIP_STD:-0} == 1 ? 1 : 0 ))
     DO_SKIP_DEBLOAT=$(( ${RESUME:-0} == 1 || ${SKIP_DEBLOAT:-0} == 1 ? 1 : 0 ))
     DO_SKIP_VANILLA=$(( ${RESUME:-0} == 1 || ${SKIP_VANILLA:-0} == 1 ? 1 : 0 ))
-    printf 'export TAG=%q GHR=%q OTAR=%q OTAB=%q SKIP_SYNC=%q SKIP_STD=%q SKIP_DEBLOAT=%q SKIP_VANILLA=%q\n' "$TAG" "$GH_REPO" "$OTA_REPO" "$OTA_BRANCH" "${SKIP_SYNC:-0}" "$DO_SKIP_STD" "$DO_SKIP_DEBLOAT" "$DO_SKIP_VANILLA"
+    printf 'export TAG=%q GHR=%q OTAR=%q OTAB=%q SKIP_SYNC=%q SKIP_DEBLOAT=%q SKIP_VANILLA=%q\n' "$TAG" "$GH_REPO" "$OTA_REPO" "$OTA_BRANCH" "${SKIP_SYNC:-0}" "$DO_SKIP_DEBLOAT" "$DO_SKIP_VANILLA"
     printf 'export DO_BACKUP=%q DO_DELETE=%q RESTIC_REPO=%q PASS_REMOTE=%q\n'       "$DO_BACKUP" "$DO_DELETE" "$RESTIC_REPO" "$PASS_REMOTE"
     printf 'export VM_NAME=%q VM_ZONE=%q VM_PROJECT=%q ONLY_VARIANT=%q RESUME_MODE=%q NOTIFY_URL=%q\n' "$NAME" "$ZONE" "$PROJECT" "${ONLY_VARIANT:-}" "${RESUME:-0}" "${NOTIFY_URL_VAL:-}"
   } > "$tmpd/doha-pipeline.sh"
@@ -1956,18 +1956,12 @@ if [ "${RESUME_MODE:-0}" != 1 ] && [ -z "${ONLY_VARIANT:-}" ]; then
   rm -rf /mnt/build/zips/* "$HOME"/build.prop.* "$HOME"/stage.release.*.done 2>/dev/null || true
 fi
 
-# Stage 1: Standard (EROFS + NikGapps, DEBLOAT=0) user release build
+# Stage 1: Debloat (EROFS + NikGapps, DEBLOAT=1) + Stage 2: Vanilla (EROFS, no GApps)
 git -C /mnt/build/manifest fetch -q origin "$BRANCH" &&
   git -C /mnt/build/manifest checkout -q -B "$BRANCH" FETCH_HEAD || fail "manifest git pull failed"
 echo ">>> manifest: $(git -C /mnt/build/manifest log -1 --format='%h %s')"
-# Branch-aware DRY variant pipeline (2 variants on restructuring, 3 on erofs)
-if [ "$BRANCH" = "erofs" ]; then
-  VARIANTS=(standard debloat vanilla)
-  TOTAL_STAGES=6
-else
-  VARIANTS=(standard debloat)
-  TOTAL_STAGES=5
-fi
+VARIANTS=(debloat vanilla)
+TOTAL_STAGES=5
 
 run_variant_stage() {
   local idx=$1 ch=$2 deb=$3 sync_flag=$4 skip_var=$5 zip_glob=$6
@@ -1976,11 +1970,7 @@ run_variant_stage() {
     return 0
   fi
   local has_zip=0
-  if [ "$ch" = "standard" ]; then
-    ls /mnt/build/zips/crDroid-doha-*.zip 2>/dev/null | grep -v -- -debloat | grep -vq -- -vanilla && has_zip=1 || true
-  else
-    ls /mnt/build/zips/$zip_glob 2>/dev/null | grep -q . && has_zip=1 || true
-  fi
+  ls /mnt/build/zips/$zip_glob 2>/dev/null | grep -q . && has_zip=1 || true
   if [ "${!skip_var:-0}" = 1 ] && [ -s "$HOME/build.prop.$ch" ] && [ "$has_zip" = 1 ]; then
     echo ">>> [$idx/$TOTAL_STAGES] Resuming — reusing verified $ch build + build.prop.$ch"
     run verify "$deb" || fail "Existing $ch verify failed"
@@ -1999,8 +1989,7 @@ run_variant_stage() {
 idx=1
 for ch in "${VARIANTS[@]}"; do
   case $ch in
-    standard) run_variant_stage "$idx" standard 0 "$SKIP_SYNC" SKIP_STD     "crDroid-doha-*[0-9].zip" ;;
-    debloat)  run_variant_stage "$idx" debloat  1 1            SKIP_DEBLOAT "crDroid-doha-*-debloat.zip" ;;
+    debloat)  run_variant_stage "$idx" debloat  1 "$SKIP_SYNC" SKIP_DEBLOAT "crDroid-doha-*-debloat.zip" ;;
     vanilla)  run_variant_stage "$idx" vanilla  0 1            SKIP_VANILLA "crDroid-doha-*-vanilla.zip" ;;
   esac
   idx=$((idx + 1))
@@ -2153,13 +2142,13 @@ build-both)
   if [ "$(instance_status)" = RUNNING ]; then
     echo "VM $NAME is RUNNING: reusing it, skipping create/setup"
   else
-    DEBLOAT=0 "$0" create
-    DEBLOAT=0 "$0" setup
+    DEBLOAT=1 "$0" create
+    DEBLOAT=1 "$0" setup
   fi
-  DEBLOAT=0 "$0" build
-  DEBLOAT=0 NO_DELETE=1 "$0" finish
-  DEBLOAT=1 "$0" build
-  DEBLOAT=1 "$0" finish
+  DEBLOAT=1 OTA_CHANNEL=debloat "$0" build
+  DEBLOAT=1 OTA_CHANNEL=debloat NO_DELETE=1 "$0" finish
+  DEBLOAT=0 VANILLA=1 OTA_CHANNEL=vanilla "$0" build
+  DEBLOAT=0 VANILLA=1 OTA_CHANNEL=vanilla "$0" finish
   echo "both variants built from one VM, released under $TAG" ;;
 
 validate)
@@ -2192,8 +2181,8 @@ validate)
       echo "TMUX=$(tmux ls -F "#{session_name}" 2>/dev/null | tr "\n" "," | sed "s/,$//")"
       [ -f "$HOME/pipeline.exit" ] && echo "PEXIT=$(cat "$HOME/pipeline.exit" 2>/dev/null)" || echo "PEXIT=none"
       [ -f "$HOME/build.exit" ] && echo "BEXIT=$(cat "$HOME/build.exit" 2>/dev/null)" || echo "BEXIT=none"
-      [ -f "$HOME/build.prop.standard" ] && echo "STD_PROP=yes" || echo "STD_PROP=no"
       [ -f "$HOME/build.prop.debloat" ] && echo "DEB_PROP=yes" || echo "DEB_PROP=no"
+      [ -f "$HOME/build.prop.vanilla" ] && echo "VAN_PROP=yes" || echo "VAN_PROP=no"
       if [ -d /mnt/build/zips ]; then
         ls -lh /mnt/build/zips 2>/dev/null | tail -n +2 | sed "s/^/ZIP: /"
       fi
@@ -2204,8 +2193,8 @@ validate)
     tmux_s=$(printf '%s\n' "$vm_out" | sed -n 's/^TMUX=//p' | head -n 1)
     pexit=$(printf '%s\n' "$vm_out" | sed -n 's/^PEXIT=//p' | head -n 1)
     bexit=$(printf '%s\n' "$vm_out" | sed -n 's/^BEXIT=//p' | head -n 1)
-    std_p=$(printf '%s\n' "$vm_out" | sed -n 's/^STD_PROP=//p' | head -n 1)
     deb_p=$(printf '%s\n' "$vm_out" | sed -n 's/^DEB_PROP=//p' | head -n 1)
+    van_p=$(printf '%s\n' "$vm_out" | sed -n 's/^VAN_PROP=//p' | head -n 1)
     if printf '%s' ",$tmux_s," | grep -Eq ',(pipeline|doha|backup),'; then
       running=1
       wrn "Active tmux session(s) still running: $tmux_s"
@@ -2217,8 +2206,8 @@ validate)
       none) [ "$running" = 1 ] && wrn "pipeline.exit not written yet (in progress)" || wrn "No ~/pipeline.exit found" ;;
       *) bad "pipeline.exit = $pexit (pipeline failed)" ;;
     esac
-    [ "$std_p" = yes ] && ok "Standard build.prop present on VM" || wrn "Standard build.prop missing on VM"
     [ "$deb_p" = yes ] && ok "Debloat build.prop present on VM" || wrn "Debloat build.prop missing on VM"
+    [ "$van_p" = yes ] && ok "Vanilla build.prop present on VM" || wrn "Vanilla build.prop missing on VM"
     printf '%s\n' "$vm_out" | grep '^ZIP: ' | sed 's/^ZIP: /         /' || true
     printf '%s\n' "$vm_out" | grep '^LOG: ' | sed 's/^LOG: /         /' || true
   else
@@ -2267,18 +2256,10 @@ if code == 200 and isinstance(rel, dict):
         emit("PASS", f"GitHub Release '{tag}' published ({len(rel.get('assets', []))} assets)")
     for a in rel.get("assets", []):
         assets[a["name"]] = (int(a.get("size", 0)), a.get("browser_download_url", ""))
-    std_zips = sorted(n for n in assets if n.endswith(".zip") and "debloat" not in n.lower() and "adbkey" not in n.lower())
     deb_zips = sorted(n for n in assets if n.endswith(".zip") and "debloat" in n.lower() and "adbkey" not in n.lower())
-    latest_std = std_zips[-1] if std_zips else ""
+    van_zips = sorted(n for n in assets if n.endswith(".zip") and "vanilla" in n.lower() and "adbkey" not in n.lower())
     latest_deb = deb_zips[-1] if deb_zips else ""
-    if latest_std:
-        sz = assets[latest_std][0]
-        if sz >= 500 * 1024 * 1024:
-            emit("PASS", f"Standard zip: {latest_std} ({sz / (1024*1024):.1f} MiB)")
-        else:
-            emit("FAIL", f"Standard zip too small: {latest_std} ({sz / (1024*1024):.1f} MiB)")
-    else:
-        emit("FAIL", f"Standard zip missing from release '{tag}'")
+    latest_van = van_zips[-1] if van_zips else ""
     if latest_deb:
         sz = assets[latest_deb][0]
         if sz >= 400 * 1024 * 1024:
@@ -2287,12 +2268,20 @@ if code == 200 and isinstance(rel, dict):
             emit("FAIL", f"Debloat zip too small: {latest_deb} ({sz / (1024*1024):.1f} MiB)")
     else:
         emit("FAIL", f"Debloat zip missing from release '{tag}'")
+    if latest_van:
+        sz = assets[latest_van][0]
+        if sz >= 400 * 1024 * 1024:
+            emit("PASS", f"Vanilla zip:  {latest_van} ({sz / (1024*1024):.1f} MiB)")
+        else:
+            emit("FAIL", f"Vanilla zip too small: {latest_van} ({sz / (1024*1024):.1f} MiB)")
+    else:
+        emit("FAIL", f"Vanilla zip missing from release '{tag}'")
     for img in ("boot", "dtbo", "vbmeta"):
         candidates = []
-        if latest_std:
-            candidates.append(f"{latest_std[:-4]}-{img}.img")
         if latest_deb:
             candidates.append(f"{latest_deb[:-4]}-{img}.img")
+        if latest_van:
+            candidates.append(f"{latest_van[:-4]}-{img}.img")
         candidates.append(f"{img}.img")
         matched = [c for c in candidates if c in assets and assets[c][0] > 0]
         if not matched:
@@ -2309,7 +2298,7 @@ else:
 
 print("")
 print("3. OTA Feeds (GitHub " + branch + ")")
-for ch in (("standard", "debloat", "vanilla") if branch == "erofs" else ("standard", "debloat")):
+for ch in ("debloat", "vanilla"):
     c2, obj = gh_get(f"https://api.github.com/repos/{repo}/contents/ota/{ch}/doha.json?ref={branch}")
     if c2 != 200 or not isinstance(obj, dict) or "content" not in obj:
         emit("FAIL", f"ota/{ch}/doha.json missing on {branch} (HTTP {c2})")

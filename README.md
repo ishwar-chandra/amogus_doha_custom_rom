@@ -15,7 +15,7 @@ The device tree and vendor blobs come from the community `doha` port (Aldair402 
 | `tools/gcp-build.sh` | GCP VM lifecycle, single/dual builds, unattended VM-side `tmux` `pipeline`, clean/raw log streaming, GitHub Release & OTA |
 | `tools/drive-backup.sh` | Incremental Google Drive `restic` backup/restore/reset of `.repo` + `ccache` + encrypted passphrase recovery |
 | `tools/perf-audit.sh`, `tools/bugreport-scan.py` | On-device ADB performance/hardening audit and automated bugreport analyzer |
-| `ota/` | In-repo OTA JSON feeds and changelogs (`ota/test/`, `ota/standard/`, `ota/debloat/`) |
+| `ota/` | In-repo OTA JSON feeds and changelogs (`ota/test/`, `ota/debloat/`, `ota/vanilla/`) |
 | `docs/` | Step-by-step guide, optimization spec, bugreport tracker, open TODOs, and XDA post template |
 
 ## Quick start
@@ -36,7 +36,7 @@ tools/gcp-build.sh create && tools/gcp-build.sh setup
 tools/drive-backup.sh restore
 
 # 3. Run the 100% unattended VM-side full pipeline in tmux 'pipeline'
-#    (Standard + Debloat user builds -> GitHub Release -> both OTAs -> Drive backup -> auto VM delete)
+#    (Debloat + Vanilla EROFS user builds -> GitHub Release -> both OTAs -> Drive backup -> auto VM delete)
 #    Safe to close your laptop right after it starts.
 tools/gcp-build.sh pipeline
 
@@ -51,7 +51,7 @@ For local Docker/native builds, flashing steps, GApps, Magisk, and troubleshooti
 ## Current status
 
 - **Base**: crDroid 13.2 (`17.0` / Android 17), kernel `4.14.357-openela+` ([`ishwar-chandra/android_kernel_motorola_msm-4.14`](https://github.com/ishwar-chandra/android_kernel_motorola_msm-4.14), branch `beta`).
-- **Working**: Boots clean, RIL/calls/VoLTE/mobile data, Wi-Fi, Bluetooth/A2DP, NFC, fingerprint (`ets`/`fpc`), camera, sensors, Dolby Atmos, USB/MTP, Play Integrity spoofing, in-repo OTA (`standard` / `debloat` / `test`).
+- **Working**: Boots clean, RIL/calls/VoLTE/mobile data, Wi-Fi, Bluetooth/A2DP, NFC, fingerprint (`ets`/`fpc`), camera, sensors, Dolby Atmos, USB/MTP, Play Integrity spoofing, in-repo OTA (`debloat` / `vanilla` / `test`).
 - **Key fixes in `patches/` (32 patches)**:
   - **Kernel 4.14 compatibility**: `dumpstate` `pidfd_open(2)` `ENOSYS` `waitpid` fallback, kernel IPA SSR `BUG()` panic guards (`ipa.c` & `ipa_nat.c`) with `vendor.ipacm` kept active for internet/hotspot/USB tethering, BPF/PSI/cgroup-freezer/zram/connmark/SYN-cookies config.
   - **Performance, memory & hardening**: `45°C` thermal skin ceiling, `lmkd` PSI (`70`/`700` ms) + heaviest-task kill, app freezer enabled, `zram0` lz4 with `page-cluster=0` and `min_free_kbytes=16384`, `ro.adb.secure=1`, `perfetto_boottrace=false`, `0.5x` default animations.

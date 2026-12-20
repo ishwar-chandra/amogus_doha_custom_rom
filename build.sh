@@ -20,9 +20,9 @@
 #   CCACHE_SIZE   ccache size limit (default: 50G)
 #   SKIN_THROTTLE_C  skin temperature (°C) at which the thermal HAL reports
 #                 throttling (default: 45)
-#   OTA_CHANNEL   Updater feed baked into the build: standard (default),
-#                 debloat or test. The test feed is the maintainer-only one
-#                 used before an artifact is promoted to standard; a build
+#   OTA_CHANNEL   Updater feed baked into the build: debloat (default),
+#                 vanilla or test. The test feed is the maintainer-only one
+#                 used before an artifact is promoted to debloat; a build
 #                 must be installed once before it can follow that feed.
 #   ZIP_DIR       where finished builds are copied (default: zips/ next to
 #                 SOURCE_DIR)
@@ -88,40 +88,39 @@ SKIN_THROTTLE_C=${SKIN_THROTTLE_C:-$DEFAULT_SKIN_THROTTLE_C}
 # published or fed to the Updater.
 DEV_BUILD=${DEV_BUILD:-0}
 case $DEV_BUILD in 0|1) ;; *) echo "DEV_BUILD must be 0 or 1" >&2; exit 1 ;; esac
-# Variant axes (EROFS branch):
+# Variant axes (EROFS branch — 2 variants: debloat & vanilla):
+#   debloat:  WITH_GAPPS=1, DEBLOAT=1 (default; official crDroid NikGapps baked in, bloat removed)
 #   vanilla:  WITH_GAPPS=0, DEBLOAT=0 (no GApps, full crDroid features)
-#   standard: WITH_GAPPS=1, DEBLOAT=0 (official crDroid NikGapps baked in)
-#   debloat:  WITH_GAPPS=1, DEBLOAT=1 (official crDroid NikGapps baked in, bloat removed)
 VANILLA=${VANILLA:-0}
 case $VANILLA in 0|1) ;; *) echo "VANILLA must be 0 or 1" >&2; exit 1 ;; esac
-DEBLOAT=${DEBLOAT:-0}
-case $DEBLOAT in 0|1) ;; *) echo "DEBLOAT must be 0 or 1" >&2; exit 1 ;; esac
-if [ "$VANILLA" = 1 ] || [ "${OTA_CHANNEL:-}" = vanilla ]; then
+if [ "$VANILLA" = 1 ] || [ "${OTA_CHANNEL:-}" = vanilla ] || [ "${WITH_GAPPS:-}" = 0 ]; then
   WITH_GAPPS=${WITH_GAPPS:-0}
+  DEBLOAT=${DEBLOAT:-0}
 else
   WITH_GAPPS=${WITH_GAPPS:-1}
+  DEBLOAT=${DEBLOAT:-1}
 fi
+case $DEBLOAT in 0|1) ;; *) echo "DEBLOAT must be 0 or 1" >&2; exit 1 ;; esac
 case $WITH_GAPPS in 0|1) ;; *) echo "WITH_GAPPS must be 0 or 1" >&2; exit 1 ;; esac
 if [ "$WITH_GAPPS" = 0 ] && [ "$DEBLOAT" = 1 ]; then
   echo "WITH_GAPPS=0 (vanilla) cannot be combined with DEBLOAT=1" >&2; exit 1
 fi
+if [ "$WITH_GAPPS" = 1 ] && [ "$DEBLOAT" = 0 ]; then
+  echo "Standard build removed; use DEBLOAT=1 WITH_GAPPS=1 (debloat) or VANILLA=1 (vanilla)" >&2; exit 1
+fi
 if [ "$WITH_GAPPS" = 0 ]; then
   UPDATER_CHANNEL=vanilla
-elif [ "$DEBLOAT" = 1 ]; then
-  UPDATER_CHANNEL=debloat
 else
-  UPDATER_CHANNEL=standard
+  UPDATER_CHANNEL=debloat
 fi
 case ${OTA_CHANNEL:-} in
   '')      ;;
   vanilla) UPDATER_CHANNEL=vanilla
            [ "$WITH_GAPPS" = 0 ] && [ "$DEBLOAT" = 0 ] || { echo "OTA_CHANNEL=vanilla needs WITH_GAPPS=0 DEBLOAT=0" >&2; exit 1; } ;;
-  debloat) UPDATER_CHANNEL=debloat
-           [ "$DEBLOAT" = 1 ] && [ "$WITH_GAPPS" = 1 ] || { echo "OTA_CHANNEL=debloat needs DEBLOAT=1 WITH_GAPPS=1" >&2; exit 1; } ;;
-  standard|test)
+  debloat|test)
            UPDATER_CHANNEL=$OTA_CHANNEL
-           [ "$DEBLOAT" = 0 ] && [ "$WITH_GAPPS" = 1 ] || { echo "OTA_CHANNEL=$OTA_CHANNEL needs DEBLOAT=0 WITH_GAPPS=1" >&2; exit 1; } ;;
-  *)       echo "OTA_CHANNEL must be vanilla, standard, debloat or test" >&2; exit 1 ;;
+           [ "$DEBLOAT" = 1 ] && [ "$WITH_GAPPS" = 1 ] || { echo "OTA_CHANNEL=$OTA_CHANNEL needs DEBLOAT=1 WITH_GAPPS=1" >&2; exit 1; } ;;
+  *)       echo "OTA_CHANNEL must be debloat, vanilla or test" >&2; exit 1 ;;
 esac
 resolve_build_variant
 # Runtime read_ahead_kb applied to mmcblk0 and dm-*. device/qcom/common's
@@ -294,7 +293,7 @@ mv "$STAMP.new" "$STAMP"
 # and crDroid/LineageOS userdebug builds set ro.debuggable=0.
 product=$SRC/out/target/product/$DEVICE
 key_files=("$product/recovery/root/system/product/etc/security/adb_keys" "$product/product/etc/security/adb_keys")
-# Bake official crDroid NikGapps into vendor/nikgapps/ for Standard & Debloat EROFS builds.
+# Bake official crDroid NikGapps into vendor/nikgapps/ for Debloat EROFS builds.
 if [ "$WITH_GAPPS" = 1 ]; then
   nikgapps_cache=${NIKGAPPS_CACHE_DIR:-$(dirname "$SRC")/cache/nikgapps}
   python3 "$HERE/tools/studio.py" --extract-nikgapps "$SRC/vendor/nikgapps" --cache-dir "$nikgapps_cache"
@@ -432,7 +431,7 @@ suffix=""
 name=crDroid-doha-$date${suffix}${ADB_KEY:+-adbkey}
 mkdir -p "$dest"
 cp --reflink=auto "$zip" "$dest/$name.zip"
-# Name the images after their zip, not plainly: a standard and a debloat build
+# Name the images after their zip, not plainly: debloat and vanilla builds
 # keep different boot images (the product package list is compiled into the
 # ramdisk), and both variants share ZIP_DIR, so plain boot.img/... would let
 # one variant's images overwrite the other's. flash.sh reads the names out of

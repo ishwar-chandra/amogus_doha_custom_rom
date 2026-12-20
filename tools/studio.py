@@ -63,21 +63,21 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\r")
 PROFILES = [
     {
         "name": "Test",
-        "detail": "userdebug · ota/test · DEBLOAT=0",
+        "detail": "userdebug · ota/test · DEBLOAT=1",
         "flag": "--test",
-        "env": {"OTA_CHANNEL": "test", "DEBLOAT": "0"},
-    },
-    {
-        "name": "Release Std",
-        "detail": "user · ota/standard · DEBLOAT=0",
-        "flag": "--release",
-        "env": {"OTA_CHANNEL": "standard", "DEBLOAT": "0"},
+        "env": {"OTA_CHANNEL": "test", "DEBLOAT": "1"},
     },
     {
         "name": "Release Debloat",
-        "detail": "user · ota/debloat · DEBLOAT=1",
+        "detail": "user · ota/debloat · DEBLOAT=1 · NikGapps",
         "flag": "--release",
         "env": {"OTA_CHANNEL": "debloat", "DEBLOAT": "1"},
+    },
+    {
+        "name": "Release Vanilla",
+        "detail": "user · ota/vanilla · No GApps",
+        "flag": "--release",
+        "env": {"OTA_CHANNEL": "vanilla", "VANILLA": "1", "DEBLOAT": "0"},
     },
 ]
 
@@ -1072,7 +1072,7 @@ def prompt_ota(st: State) -> None:
 
 def prompt_promote(st: State) -> None:
     try:
-        tag = input(f"\n\033[38;5;209m❯\033[0m Tag to promote (ota/test → ota/standard) \033[38;5;250m[{st.tag}]\033[0m: ").strip() or st.tag
+        tag = input(f"\n\033[38;5;209m❯\033[0m Tag to promote (ota/test → ota/debloat) \033[38;5;250m[{st.tag}]\033[0m: ").strip() or st.tag
         dry = input("\033[38;5;209m❯\033[0m Dry run first? \033[38;5;250m[Y/n]\033[0m: ").strip().lower()
     except (KeyboardInterrupt, EOFError):
         return
@@ -1352,7 +1352,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cat": "PIPELINE",
             "step": "pipeline",
             "label": "6. Full Pipeline",
-            "desc": "100% unattended VM-side tmux pipeline: builds Standard + Debloat (user release), verifies both, publishes GitHub Release + both OTA feeds, runs incremental Google Drive restic backup, and self-deletes the VM (unless NO_DELETE=1).",
+            "desc": "100% unattended VM-side tmux pipeline: builds Debloat (NikGapps) + Vanilla (no GApps) EROFS user releases, verifies both, publishes GitHub Release + both OTA feeds, runs incremental Google Drive restic backup, and self-deletes the VM (unless NO_DELETE=1).",
             "tip": "Launches inline right inside TUI! Toggle [d] NO_DELETE or [t] TAG first.",
             "cmd": fmt_cmd(["tools/cloud.sh", "pipeline"], p_env),
             "danger": True,
@@ -1404,7 +1404,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "type": "ACTION",
             "cat": "PIPELINE",
             "label": "Validate Pipeline",
-            "desc": "End-to-end verification scorecard: checks VM/tmux status, GitHub Release assets & sizes (Standard + Debloat + boot/dtbo/vbmeta), cross-validates both OTA JSON feeds against release bytes, and verifies the latest Google Drive restic snapshot.",
+            "desc": "End-to-end verification scorecard: checks VM/tmux status, GitHub Release assets & sizes (Debloat + Vanilla + boot/dtbo/vbmeta), cross-validates both OTA JSON feeds against release bytes, and verifies the latest Google Drive restic snapshot.",
             "tip": "Works even after the VM auto-deletes! Streams full PASS/WARN/FAIL report inline.",
             "cmd": fmt_cmd(["tools/cloud.sh", "validate"], {"TAG": st.tag}),
             "danger": False,
@@ -1537,7 +1537,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "type": "ACTION",
             "cat": "PIPELINE",
             "label": "Promote Test→Std",
-            "desc": "Copies the tested ota/test/doha.json entry into ota/standard/doha.json without rebuilding.",
+            "desc": "Copies the tested ota/test/doha.json entry into ota/debloat/doha.json without rebuilding.",
             "tip": "Remove --dry-run to push to GitHub. Streams inline.",
             "cmd": f"tools/cloud.sh promote {shlex.quote(st.tag)} [--dry-run]",
             "danger": False,
@@ -2644,7 +2644,7 @@ def tui_main(stdscr) -> None:
             elif key in (ord("b"), ord("B")):
                 st.branch = "erofs"
             elif key in (ord("w"), ord("W")):
-                opts = ("", "standard", "debloat", "vanilla") if st.branch == "erofs" else ("", "standard", "debloat")
+                opts = ("", "debloat", "vanilla")
                 idx = opts.index(st.only_variant) if st.only_variant in opts else 0
                 st.only_variant = opts[(idx + 1) % len(opts)]
             elif key in (ord("p"), ord("P")):
