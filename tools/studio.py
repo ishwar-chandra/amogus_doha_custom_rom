@@ -215,6 +215,7 @@ TABLE_BORDERS = {
     "heavy":   ("┏", "┳", "┓", "┃", "┣", "╋", "┫", "┗", "┻", "┛", "━"),
 }
 _RE_NINJA_PCT = re.compile(r"\[\s*(\d{1,3})%\s+(\d+/\d+)(?:\s+[^\]]*)?\]")
+_RE_RESTIC_PCT = re.compile(r"\[\s*(backup|restore)\s+(\d{1,3}(?:\.\d+)?)%\s*\]\s*(.*)", re.I)
 _RE_STAGE     = re.compile(r">>>\s*\[(\d+/\d+)\]\s*(.+)")
 _RE_GEN_PCT   = re.compile(r"(?:Fetching|Checking out|Receiving objects|Resolving deltas|Compressing|Transferred|files|MiB|GiB|ETA).*?(\d{1,3}(?:\.\d+)?)%", re.I)
 
@@ -561,14 +562,20 @@ class LogStreamer:
             self.progress_pct = min(100.0, float(m_ninja.group(1)))
             self.progress_label = m_ninja.group(2)
         else:
-            m_stage = _RE_STAGE.search(line)
-            if m_stage:
-                self.stage_label = f"Stage {m_stage.group(1)}: {m_stage.group(2).strip()[:36]}"
+            m_restic = _RE_RESTIC_PCT.search(line)
+            if m_restic:
+                self.progress_pct = min(100.0, float(m_restic.group(2)))
+                self.stage_label = f"Drive {m_restic.group(1).capitalize()}"
+                self.progress_label = m_restic.group(3).strip()[:44]
             else:
-                m_pct = _RE_GEN_PCT.search(line)
-                if m_pct:
-                    self.progress_pct = min(100.0, float(m_pct.group(1)))
-                    self.progress_label = ""
+                m_stage = _RE_STAGE.search(line)
+                if m_stage:
+                    self.stage_label = f"Stage {m_stage.group(1)}: {m_stage.group(2).strip()[:36]}"
+                else:
+                    m_pct = _RE_GEN_PCT.search(line)
+                    if m_pct:
+                        self.progress_pct = min(100.0, float(m_pct.group(1)))
+                        self.progress_label = ""
         self._seq += 1
         self._ver += 1
 
@@ -1271,14 +1278,14 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cat": "BACKUP",
             "step": "restore",
             "label": "5. Restore Drive",
-            "desc": "Auto-recovers ~/.restic-pass from Drive if missing and restores .repo + ccache onto a fresh VM in tmux 'restore'.",
-            "tip": "Run right after 4. Setup VM on a new VM to skip the 9-hour cold sync.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "restore"]),
+            "desc": "Auto-recovers ~/.restic-pass from Drive if missing, restores .repo + ccache in tmux 'restore', and streams live exact % progress.",
+            "tip": "Run right after 4. Setup VM. Safe to close TUI — restore keeps running in tmux on the VM.",
+            "cmd": fmt_cmd(["env", "WATCH=1", "tools/cloud.sh", "restore"]),
             "danger": False,
             "inline": True,
             "fn": lambda: streamer.start(
                 "Restore from Drive",
-                ["tools/cloud.sh", "restore"],
+                ["env", "WATCH=1", "tools/cloud.sh", "restore"],
                 on_success=lambda: st.mark_done("restore"),
             ),
         },
@@ -1286,19 +1293,30 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "type": "ACTION",
             "cat": "BACKUP",
             "label": "Backup to Drive",
-            "desc": "Creates a deduplicated restic snapshot of .repo + ccache in tmux 'backup' on the VM and uploads ~/.restic-pass to Drive.",
-            "tip": "Incremental after first backup (uploads only changed chunks). Safe to close PC.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "backup"]),
+            "desc": "Creates a deduplicated restic snapshot of .repo + ccache in tmux 'backup' on the VM and streams live exact % progress.",
+            "tip": "Incremental after first backup. Safe to close TUI/PC — backup keeps running in tmux.",
+            "cmd": fmt_cmd(["env", "WATCH=1", "tools/cloud.sh", "backup"]),
             "danger": False,
             "inline": True,
-            "fn": lambda: streamer.start("Backup to Drive", ["tools/cloud.sh", "backup"]),
+            "fn": lambda: streamer.start("Backup to Drive", ["env", "WATCH=1", "tools/cloud.sh", "backup"]),
+        },
+        {
+            "type": "ACTION",
+            "cat": "BACKUP",
+            "label": "Watch Backup/Restore",
+            "desc": "Re-attaches to an active VM backup or restore job and streams exact live percentage, bytes, files, and ETA in the progress bar.",
+            "tip": "Works even if you closed the TUI mid-transfer (including live disk-poll % for older runs).",
+            "cmd": fmt_cmd(["tools/cloud.sh", "backup-watch"]),
+            "danger": False,
+            "inline": True,
+            "fn": lambda: streamer.start("Watch Drive Transfer", ["tools/cloud.sh", "backup-watch"]),
         },
         {
             "type": "ACTION",
             "cat": "BACKUP",
             "label": "Backup Status",
-            "desc": "Shows active backup/restore tmux sessions, latest log lines, restic snapshots, and VM NVMe disk usage.",
-            "tip": "Streams directly in the right pane.",
+            "desc": "Shows active backup/restore tmux sessions, exit codes, latest log lines, restic snapshots (--no-lock), and VM NVMe disk usage.",
+            "tip": "Non-blocking snapshot check in the right pane.",
             "cmd": fmt_cmd(["tools/cloud.sh", "backup-status"]),
             "danger": False,
             "inline": True,

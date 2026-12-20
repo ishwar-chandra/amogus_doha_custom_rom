@@ -513,6 +513,7 @@ cmd_drive_backup() (
 #   FULL_TREE=1  tools/cloud.sh backup    # also snapshot the worktrees
 #   tools/cloud.sh restore           # latest Drive snapshot -> a fresh VM
 #   tools/cloud.sh backup-status            # snapshots on Drive / is a job running
+#   tools/cloud.sh backup-watch             # live % progress stream for active backup/restore
 #   tools/cloud.sh backup-reset             # purge old restic repo, generate & upload new pass
 #
 # The work runs inside tmux on the VM, so a dropped laptop connection cannot
@@ -635,6 +636,95 @@ push_restic_pass() {
   fi
 }
 
+watch_drive_job() {
+  local mode="${1:-auto}"
+  gcloud_ compute ssh "$NAME" --command "bash -s -- '$mode' '$RESTIC_REPO'" <<'WATCH_SH'
+set -u
+MODE=$1 REPO=$2
+export RESTIC_REPOSITORY="$REPO"
+export RESTIC_PASSWORD_FILE="$HOME/.restic-pass"
+
+pick_job() {
+  if [ "$MODE" = restore ] || [ "$MODE" = backup ]; then
+    echo "$MODE"; return
+  fi
+  if tmux has-session -t restore 2>/dev/null; then
+    echo restore
+  elif tmux has-session -t backup 2>/dev/null; then
+    echo backup
+  elif [ -f "$HOME/restore.log" ] && { [ ! -f "$HOME/backup.log" ] || [ "$HOME/restore.log" -nt "$HOME/backup.log" ]; }; then
+    echo restore
+  elif [ -f "$HOME/backup.log" ]; then
+    echo backup
+  else
+    echo none
+  fi
+}
+
+JOB=$(pick_job)
+if [ "$JOB" = none ]; then
+  echo "no active or recent backup/restore job found on this VM"
+  exit 0
+fi
+
+LOG="$HOME/${JOB}.log"
+EXITF="$HOME/${JOB}.exit"
+
+if ! tmux has-session -t "$JOB" 2>/dev/null; then
+  echo "=== ${JOB} is not currently running (latest log tail) ==="
+  tail -n 20 "$LOG" 2>/dev/null || echo "no ${JOB}.log"
+  if [ -f "$EXITF" ]; then
+    rc=$(cat "$EXITF" 2>/dev/null || echo 1)
+    echo "=== ${JOB} exit=${rc} ==="
+    exit "$rc"
+  fi
+  exit 0
+fi
+
+echo "=== watching live ${JOB} (tmux '${JOB}'; safe to detach anytime) ==="
+tail -n 30 "$LOG" 2>/dev/null || true
+
+# Fallback exact % estimator if the job was started without --json progress lines
+EST_TOTAL=0
+if [ "$JOB" = restore ] && ! grep -q '^\[restore ' "$LOG" 2>/dev/null; then
+  snap=$(sed -n 's/^restoring snapshot \([0-9a-f]\+\)\.\.\./\1/p' "$LOG" 2>/dev/null | tail -1)
+  if [ -n "$snap" ]; then
+    EST_TOTAL=$(timeout 25 restic stats "$snap" --mode restore-size --no-lock --json 2>/dev/null \
+      | python3 -c 'import sys,json; print(int(json.load(sys.stdin).get("total_size",0)))' 2>/dev/null || echo 0)
+  fi
+fi
+
+tail -n 0 -F "$LOG" 2>/dev/null &
+TAIL_PID=$!
+trap 'kill "$TAIL_PID" 2>/dev/null || true' EXIT INT TERM
+
+while tmux has-session -t "$JOB" 2>/dev/null; do
+  if [ "$JOB" = restore ] && [ "${EST_TOTAL:-0}" -gt 0 ] && ! grep -q '^\[restore ' "$LOG" 2>/dev/null; then
+    cur=$(du -sb /mnt/build/src/.repo /mnt/cache/ccache 2>/dev/null | awk '{s+=$1} END {printf "%.0f\n", s+0}')
+    python3 - "$cur" "$EST_TOTAL" <<'PY'
+import sys
+cur, tot = float(sys.argv[1]), float(sys.argv[2])
+pct = min(99.9, (cur * 100.0 / tot)) if tot > 0 else 0.0
+fmt = lambda b: f"{b/(1024**3):.1f} GiB" if b >= 1024**3 else f"{b/(1024**2):.1f} MiB"
+print(f"[restore {pct:5.1f}%] {fmt(cur)} / {fmt(tot)} (live disk poll)", flush=True)
+PY
+  fi
+  sleep 2
+done
+
+sleep 1
+kill "$TAIL_PID" 2>/dev/null || true
+wait "$TAIL_PID" 2>/dev/null || true
+
+rc=$(cat "$EXITF" 2>/dev/null || echo 0)
+if [ "$rc" = 0 ]; then
+  echo "[${JOB} 100.0%] done"
+fi
+echo "=== ${JOB} finished (exit=${rc}) ==="
+exit "$rc"
+WATCH_SH
+}
+
 case "${1:-}" in
 auth)
   # Google has deprecated rclone's built-in client ID, so the remote must be
@@ -711,8 +801,65 @@ if [ "$FULL_TREE" = 1 ]; then
 else
   paths=("$BUILD/src/.repo" "$CACHE/ccache")
 fi
-restic backup --tag doha --one-file-system "${paths[@]}" || fail "restic backup failed"
-restic snapshots --tag doha --compact | tail -5
+RESTIC_PROGRESS_FPS=0.5 restic backup --json --tag doha --one-file-system "${paths[@]}" 2>&1 \
+  | python3 -u -c '
+import json, sys, time
+def fmt_b(b):
+    b = float(b or 0)
+    for u in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if b < 1024 or u == "TiB":
+            return f"{b:.1f} {u}" if u != "B" else f"{int(b)} B"
+        b /= 1024.0
+def fmt_s(s):
+    s = int(max(0, s or 0))
+    h, r = divmod(s, 3600); m, sc = divmod(r, 60)
+    return f"{h}h{m:02d}m" if h else (f"{m}m{sc:02d}s" if m else f"{sc}s")
+last_t, last_p = 0.0, -1.0
+for raw in sys.stdin:
+    s = raw.strip()
+    if not s:
+        continue
+    if not s.startswith("{"):
+        print(s, flush=True)
+        continue
+    try:
+        d = json.loads(s)
+    except Exception:
+        print(s, flush=True)
+        continue
+    mt = d.get("message_type")
+    if mt == "status":
+        pct = min(100.0, float(d.get("percent_done", 0.0)) * 100.0)
+        now = time.monotonic()
+        if (now - last_t) < 1.5 and abs(pct - last_p) < 0.2 and pct < 100.0:
+            continue
+        last_t, last_p = now, pct
+        bd, tb = fmt_b(d.get("bytes_done")), fmt_b(d.get("total_bytes"))
+        parts = [f"{bd} / {tb}"]
+        tf = d.get("total_files")
+        if tf:
+            fd = d.get("files_done", 0)
+            parts.append(f"{fd}/{tf} files")
+        rem = d.get("seconds_remaining")
+        if rem and rem > 0:
+            parts.append(f"ETA {fmt_s(rem)}")
+        print(f"[backup {pct:5.1f}%] " + " · ".join(parts), flush=True)
+    elif mt == "summary":
+        sid = str(d.get("snapshot_id", ""))[:8]
+        proc = fmt_b(d.get("total_bytes_processed"))
+        added = fmt_b(d.get("data_added"))
+        parts = [f"{proc} processed (+{added} added)"]
+        tfp = d.get("total_files_processed")
+        if tfp:
+            parts.append(f"{tfp} files")
+        if sid:
+            parts.append(f"snap {sid}")
+        print("[backup 100.0%] done · " + " · ".join(parts), flush=True)
+    elif mt == "error":
+        err = d.get("error", d)
+        print(f"restic error: {err}", flush=True)
+' || fail "restic backup failed"
+restic snapshots --no-lock --tag doha --compact | tail -5
 echo 0 > "$HOME/backup.exit"
 echo "=== backup done $(date -u) ==="
 BACKUP_SH
@@ -724,8 +871,12 @@ BACKUP_SH
     tmux new-session -d -s backup \"RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass FULL_TREE='$FULL_TREE' BACKUP_WAIT='$BACKUP_WAIT' SESS='$SESSION' \$HOME/doha-backup.sh\"
     sleep 2; tmux ls; tail -n 3 \$HOME/backup.log 2>/dev/null || true"
   echo "backup: snapshotting .repo + ccache to $RESTIC_REPO in tmux 'backup' on $NAME"
-  echo "watch:  gcloud compute ssh $NAME --zone $ZONE --command 'tail -f ~/backup.log'"
-  echo "result: gcloud compute ssh $NAME --zone $ZONE --command 'cat ~/backup.exit'  (0 = ok)" ;;
+  if [ "${WATCH:-0}" = 1 ]; then
+    watch_drive_job backup
+  else
+    echo "watch:  tools/cloud.sh backup-watch backup"
+    echo "result: gcloud compute ssh $NAME --zone $ZONE --command 'cat ~/backup.exit'  (0 = ok)"
+  fi ;;
 
 restore)
   need_vm restore
@@ -746,14 +897,71 @@ restic snapshots --tag doha --latest 1 >/dev/null 2>&1 || fail "no doha snapshot
 snap=$(restic snapshots --tag doha --latest 1 --json | sed -n 's/.*"short_id":"\([0-9a-f]*\)".*/\1/p' | tail -1)
 [ -n "$snap" ] || fail "could not read the latest snapshot id"
 echo "restoring snapshot $snap..."
-restic restore "$snap" --target / || fail "restic restore failed"
+RESTIC_JSON=""
+restic restore --help 2>&1 | grep -q -- '--json' && RESTIC_JSON="--json"
+RESTIC_PROGRESS_FPS=0.5 restic restore "$snap" --target / $RESTIC_JSON 2>&1 \
+  | python3 -u -c '
+import json, sys, time
+def fmt_b(b):
+    b = float(b or 0)
+    for u in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if b < 1024 or u == "TiB":
+            return f"{b:.1f} {u}" if u != "B" else f"{int(b)} B"
+        b /= 1024.0
+def fmt_s(s):
+    s = int(max(0, s or 0))
+    h, r = divmod(s, 3600); m, sc = divmod(r, 60)
+    return f"{h}h{m:02d}m" if h else (f"{m}m{sc:02d}s" if m else f"{sc}s")
+last_t, last_p = 0.0, -1.0
+for raw in sys.stdin:
+    s = raw.strip()
+    if not s:
+        continue
+    if not s.startswith("{"):
+        print(s, flush=True)
+        continue
+    try:
+        d = json.loads(s)
+    except Exception:
+        print(s, flush=True)
+        continue
+    mt = d.get("message_type")
+    if mt == "status":
+        pct = min(100.0, float(d.get("percent_done", 0.0)) * 100.0)
+        now = time.monotonic()
+        if (now - last_t) < 1.5 and abs(pct - last_p) < 0.2 and pct < 100.0:
+            continue
+        last_t, last_p = now, pct
+        bd = fmt_b(d.get("bytes_restored", d.get("bytes_done", 0)))
+        tb = fmt_b(d.get("total_bytes", 0))
+        parts = [f"{bd} / {tb}"]
+        tf = d.get("total_files")
+        if tf:
+            fd = d.get("files_restored", d.get("files_done", 0))
+            parts.append(f"{fd}/{tf} files")
+        rem = d.get("seconds_remaining")
+        if rem and rem > 0:
+            parts.append(f"ETA {fmt_s(rem)}")
+        print(f"[restore {pct:5.1f}%] " + " · ".join(parts), flush=True)
+    elif mt == "summary":
+        bd = fmt_b(d.get("bytes_restored", d.get("total_bytes", 0)))
+        tb = fmt_b(d.get("total_bytes", d.get("bytes_restored", 0)))
+        tf = d.get("total_files", d.get("files_restored", 0))
+        parts = [f"{bd} / {tb}"]
+        if tf:
+            parts.append(f"{tf} files")
+        print("[restore 100.0%] done · " + " · ".join(parts), flush=True)
+    elif mt == "error":
+        err = d.get("error", d)
+        print(f"restic error: {err}", flush=True)
+' || fail "restic restore failed"
 
 df -h "$BUILD" "$CACHE"
 echo 0 > "$HOME/restore.exit"
 echo "=== restore done $(date -u) ==="
 RESTORE_SH
   push_prereqs
-  gcloud_ compute ssh "$NAME" --command "RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass restic snapshots --tag doha --latest 1 >/dev/null" \
+  gcloud_ compute ssh "$NAME" --command "RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass restic snapshots --no-lock --tag doha --latest 1 >/dev/null" \
     || { echo "restore: no doha snapshot on $RESTIC_REPO" >&2; exit 1; }
   gcloud_ compute scp --quiet "$tmpd/doha-restore.sh" "$NAME:doha-restore.sh" >/dev/null
   gcloud_ compute ssh "$NAME" --command "
@@ -762,20 +970,28 @@ RESTORE_SH
     tmux new-session -d -s restore \"RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass \$HOME/doha-restore.sh\"
     sleep 2; tmux ls; tail -n 3 \$HOME/restore.log 2>/dev/null || true"
   echo "restore: pulling $RESTIC_REPO in tmux 'restore' on $NAME"
-  echo "watch:  gcloud compute ssh $NAME --zone $ZONE --command 'tail -f ~/restore.log'"
-  echo "result: gcloud compute ssh $NAME --zone $ZONE --command 'cat ~/restore.exit'  (0 = ok)"
-  echo "next:   tools/cloud.sh build   (repo sync refills the worktrees, then increments)" ;;
+  if [ "${WATCH:-0}" = 1 ]; then
+    watch_drive_job restore
+  else
+    echo "watch:  tools/cloud.sh backup-watch restore"
+    echo "result: gcloud compute ssh $NAME --zone $ZONE --command 'cat ~/restore.exit'  (0 = ok)"
+    echo "next:   tools/cloud.sh build   (repo sync refills the worktrees, then increments)"
+  fi ;;
 
 status)
   need_vm status
   gcloud_ compute ssh "$NAME" --command "
-    echo '--- tmux ---'; tmux ls 2>&1
-    echo '--- backup ---'; tail -n 3 ~/backup.log 2>/dev/null || echo 'no backup.log'
-    echo '--- restore ---'; tail -n 3 ~/restore.log 2>/dev/null || echo 'no restore.log'
+    echo '--- tmux ---'; tmux ls 2>&1 || true
+    echo '--- backup ---'; [ -f ~/backup.exit ] && echo exit=\$(cat ~/backup.exit); tail -n 3 ~/backup.log 2>/dev/null || echo 'no backup.log'
+    echo '--- restore ---'; [ -f ~/restore.exit ] && echo exit=\$(cat ~/restore.exit); tail -n 3 ~/restore.log 2>/dev/null || echo 'no restore.log'
     echo '--- snapshots ---'
     RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass \
-      restic snapshots --tag doha --compact 2>&1 | tail -5
+      timeout 12 restic snapshots --no-lock --tag doha --compact 2>&1 | tail -5 || echo '(snapshot query timed out while Drive is busy)'
     df -h /mnt/build /mnt/cache | tail -2" ;;
+
+watch)
+  need_vm watch
+  watch_drive_job "${1:-auto}" ;;
 
 reset)
   [ -s "$RCLONE_CONF" ] || { echo "reset: missing rclone config: $RCLONE_CONF" >&2; exit 1; }
@@ -1277,7 +1493,7 @@ REMOTE
 case "${1:-}" in
   setup|build|state|stop|verify|release|ota|att|logs|ssh|ssh-warm|fetch|finish|auto-finish|delete|pipeline|pipeline-logs|pipeline-stop)
     resolve_instance; resolve_vuser ;;
-  create|build-both|validate|backup-auth|backup|restore|backup-status|backup-reset|-h|--help|help|'')
+  create|build-both|validate|backup-auth|backup|restore|backup-status|backup-watch|backup-reset|-h|--help|help|'')
     # create/build-both may run on a fresh project, so default name and zone.
     NAME=${NAME:-crdroid-build}
     ZONE=${ZONE:-asia-south1-a} ;;
@@ -1829,7 +2045,49 @@ if [ "$DO_BACKUP" = 1 ]; then
   esac
   [ -d "$HOME/.cache/restic" ] && sudo chown -R "$(id -un):$(id -gn)" "$HOME/.cache/restic" 2>/dev/null || true
   restic snapshots --no-lock >/dev/null 2>&1 || restic init || fail "restic init failed"
-  restic backup --tag doha --one-file-system "$BUILD/src/.repo" "$CACHE/ccache" || fail "restic backup failed"
+  RESTIC_PROGRESS_FPS=0.5 restic backup --json --tag doha --one-file-system "$BUILD/src/.repo" "$CACHE/ccache" 2>&1 \
+    | python3 -u -c '
+import json, sys, time
+def fmt_b(b):
+    b = float(b or 0)
+    for u in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if b < 1024 or u == "TiB":
+            return f"{b:.1f} {u}" if u != "B" else f"{int(b)} B"
+        b /= 1024.0
+def fmt_s(s):
+    s = int(max(0, s or 0))
+    h, r = divmod(s, 3600); m, sc = divmod(r, 60)
+    return f"{h}h{m:02d}m" if h else (f"{m}m{sc:02d}s" if m else f"{sc}s")
+last_t, last_p = 0.0, -1.0
+for raw in sys.stdin:
+    s = raw.strip()
+    if not s: continue
+    if not s.startswith("{"): print(s, flush=True); continue
+    try: d = json.loads(s)
+    except Exception: print(s, flush=True); continue
+    mt = d.get("message_type")
+    if mt == "status":
+        pct = min(100.0, float(d.get("percent_done", 0.0)) * 100.0)
+        now = time.monotonic()
+        if (now - last_t) < 2.0 and abs(pct - last_p) < 0.5 and pct < 100.0: continue
+        last_t, last_p = now, pct
+        bd, tb = fmt_b(d.get("bytes_done")), fmt_b(d.get("total_bytes"))
+        parts = [f"{bd} / {tb}"]
+        tf = d.get("total_files")
+        if tf:
+            fd = d.get("files_done", 0)
+            parts.append(f"{fd}/{tf} files")
+        rem = d.get("seconds_remaining")
+        if rem and rem > 0:
+            parts.append(f"ETA {fmt_s(rem)}")
+        print(f"[backup {pct:5.1f}%] " + " · ".join(parts), flush=True)
+    elif mt == "summary":
+        proc, added = fmt_b(d.get("total_bytes_processed")), fmt_b(d.get("data_added"))
+        print(f"[backup 100.0%] done · {proc} processed (+{added} added)", flush=True)
+    elif mt == "error":
+        err = d.get("error", d)
+        print(f"restic error: {err}", flush=True)
+' || fail "restic backup failed"
   restic forget --tag doha --keep-latest 1 --prune || echo "warning: restic prune returned non-zero"
   rclone copyto "$HOME/.restic-pass" "$PASS_REMOTE" 2>/dev/null || true
   restic snapshots --tag doha --compact | tail -5
@@ -2138,13 +2396,14 @@ backup-auth)   shift; cmd_drive_backup auth "$@" ;;
 backup)        shift; cmd_drive_backup backup "$@" ;;
 restore)       shift; cmd_drive_backup restore "$@" ;;
 backup-status) shift; cmd_drive_backup status "$@" ;;
+backup-watch)  shift; cmd_drive_backup watch "$@" ;;
 backup-reset)  shift; cmd_drive_backup reset "$@" ;;
 -h|--help|help|'')
   echo "Usage: tools/cloud.sh <command> [args...]"
   echo "  VM:      create | setup | ssh | att | stop | delete"
   echo "  Build:   build | pipeline | logs [--full] | pipeline-logs | state | verify | fetch | validate"
   echo "  GitHub:  gh-check | gh-set | release | ota | promote"
-  echo "  Drive:   backup-auth | backup | restore | backup-status | backup-reset"
+  echo "  Drive:   backup-auth | backup | restore | backup-watch | backup-status | backup-reset"
   exit 0 ;;
 *)      sed -n '2,26p' "$0"; exit 1 ;;
 esac
