@@ -1751,7 +1751,7 @@ def draw_log_pane(
     """Render live inline log output (Clean or Full Raw) with clickable header controls."""
     log_y = y + 4
     log_h = max(1, h - 4)
-    text_w = max(12, w - 2)
+    text_w = max(12, w - 1)
     (
         slice_lines, n_raw, total_v, max_sb,
         running, stopped, rc, title, cmd_str,
@@ -1823,7 +1823,7 @@ def draw_log_pane(
     safe_put(win, y + 1, x + w - disp_width(sub_r), sub_r, disp_width(sub_r), curses.color_pair(sub_col))
 
     # Row 2: Live progress bar (determinate % or animated pulse while running)
-    bar_w = max(10, min(26, w // 3))
+    bar_w = max(12, min(40, w // 3))
     if prog_pct is not None:
         filled = max(0, min(bar_w, int(round(bar_w * prog_pct / 100.0))))
         bar_str = "▰" * filled + "▱" * (bar_w - filled)
@@ -2199,7 +2199,7 @@ def tui_main(stdscr) -> None:
                 sel_r = (drag_start, drag_end) if (drag_start is not None and drag_end is not None) else None
                 log_meta = draw_log_pane(stdscr, right_y, right_x, right_h, right_w, streamer, zoomed=zoomed, sel_range=sel_r)
             elif cur_item is not None:
-                gw = max(16, right_w - 2)
+                gw = max(16, right_w - 1)
                 cur_step = cur_item.get("step")
                 if cur_step and cur_step in st.done_steps:
                     tag_right, tag_col = "✓ done", C_GREEN
@@ -2216,11 +2216,11 @@ def tui_main(stdscr) -> None:
                 g_rows.append(("─" * gw, curses.color_pair(C_LINE)))
                 g_rows.append(("", 0))
 
-                for line in textwrap.wrap(cur_item["desc"], width=min(gw, 78)):
+                for line in textwrap.wrap(cur_item["desc"], width=gw):
                     g_rows.append((line, curses.color_pair(C_SUB)))
 
                 g_rows.append(("", 0))
-                for idx_l, line in enumerate(textwrap.wrap(cur_item["tip"], width=min(max(12, gw - 2), 76))):
+                for idx_l, line in enumerate(textwrap.wrap(cur_item["tip"], width=max(12, gw - 2))):
                     prefix = "└ " if idx_l == 0 else "  "
                     g_rows.append((prefix + line, curses.color_pair(C_MUTED)))
 
@@ -2233,7 +2233,7 @@ def tui_main(stdscr) -> None:
                 g_rows.append(("", 0))
 
                 # Rounded Command Code shell card
-                box_w = min(gw, 82)
+                box_w = gw
                 inner_w = max(10, box_w - 4)
                 top_lbl = "─ shell "
                 g_rows.append(("╭" + top_lbl + "─" * max(0, box_w - 2 - len(top_lbl)) + "╮", curses.color_pair(C_LINE)))
@@ -2285,11 +2285,12 @@ def tui_main(stdscr) -> None:
                     ["Release Tag", st.tag, "[t] edit Release & OTA tag"],
                     ["Sync", "SKIP_SYNC=1" if st.skip_sync else f"SYNC_JOBS={st.sync_jobs}", "[s] skip · [n] jobs"],
                     ["VM Policy", "Keep (NO_DELETE=1)" if st.no_delete else "Auto-delete after pipeline", "[d] toggle NO_DELETE"],
-                    ["Variants", st.only_variant or ("all (std/deb/van)" if st.branch == "erofs" else "all (std/deb)"), "[w] cycle single-variant test"],
+                    ["Variants", st.only_variant or "all (debloat + vanilla)", "[w] cycle single-variant test"],
+                    ["Rclone / Drive", "configured (gdrive:)" if st.rclone_state == "ok" else ("installed, not configured" if st.rclone_state == "unconfigured" else "not installed"), "click ● rclone or run Rclone & Drive Status"],
                     ["Theme / Layout", f"{st.theme_name} · {st.layout_label}", "[g] theme · [v] layout"],
                     ["Pipeline Steps", f"{st.core_done_count()}/6 complete", "Next: " + (STEP_LABELS[st.next_step()] if st.next_step() else "All done")],
                 ]
-                g_rows.extend(build_table_rows("Active Configuration", ["Setting", "Value", "Notes"], cfg_rows, min(gw, 82), style=t_style))
+                g_rows.extend(build_table_rows("Active Configuration", ["Setting", "Value", "Notes"], cfg_rows, gw, style=t_style))
 
                 max_gs = max(0, len(g_rows) - right_h)
                 guide_scroll = max(0, min(guide_scroll, max_gs))
