@@ -1,8 +1,242 @@
 # Changelog
 
-Unofficial crDroid 13.1 (Android 17) for the Motorola Moto G8 Plus (`doha`,
-in-tree device `amogus_doha`). One section per build; the date in the heading is
-what `tools/gcp-build.sh release` matches to fill the GitHub release notes.
+Unofficial crDroid 13.2 (Android 17) for the Motorola Moto G8 Plus (`doha`,
+in-tree device `amogus_doha`), maintained by **Ishwar Chandra**
+([@ishwar-chandra](https://github.com/ishwar-chandra)). One section per build;
+the date in the heading is what `tools/gcp-build.sh release` matches to fill the
+GitHub release notes.
+
+## 2026-12-19
+
+Fixes from the 2026-12-18 build bugreport (`bugreport-doha-CP2A.260605.016-2026-12-19-03-26-34.zip`).
+
+- **Internet, Hotspot, USB Tethering, VPN & Settings ANRs (`init.amogus.rc`).** Removed
+  the `stop vendor.ipacm` and `stop vendor.ipacm-diag` triggers (which deadlocked
+  `OffloadHalHidlImpl` and `"android.tethering"`, breaking Hotspot/USB tethering
+  and causing 3x Settings ANRs) and removed `net.ipv4.conf.all.rp_filter=1`
+  (which broke Android multi-table policy routing for VPNs and tethering). Kernel
+  IPA SSR guards in `ipa.c` and `ipa_nat.c` remain active.
+- **UI responsiveness & memory pressure (`init.amogus.rc`, `amogus_defconfig`).**
+  Reverted `vm.min_free_kbytes` from `32768` back to `16384`, removed the
+  `schedutil` rate-limit overrides, and dropped `CONFIG_SLAB_FREELIST_RANDOM`,
+  `CONFIG_SLAB_FREELIST_HARDENED`, and `CONFIG_HARDENED_USERCOPY` to eliminate
+  `kswapd0` thrashing and LMKD kills while keeping zero-overhead hardening and
+  `page-cluster=0`.
+- **Dolby Atmos in-app power button & live icon repaint (`dolby/DaxUI.apk`).**
+  Replaced the old 1-instruction NOP workaround with a proper 4-part smali fix:
+  restored `MainActivity.dsPowerChanged()` OFF branch so the power icon repaints
+  live, moved `mPowerOffLayout` into `R.id.containerView` (below the toolbar),
+  raised `MainActivity` `DolbyAudioEffect` priority to `1` so Quick Settings
+  tile usage no longer locks out `hasControl()`, and made `FragPower.onClick()`
+  update the UI immediately after `setDsOn()`.
+- **Device maintainer name in About Phone (`crDroidSettings.patch`).** Set
+  `build_maintainer_unofficial` to `Ishwar Chandra (@ishwar-chandra)` so About
+  Phone displays the maintainer name on unofficial builds.
+- **Dolby Atmos HAL crash loop (`sepolicy/vendor/dolby.te`).** Added missing
+  reverse `binder_call(hal_dms_default, platform_app)` and
+  `binder_call(hal_dms_default, platform_app_36)` rules to stop `dms@2.0-service`
+  `SIGABRT` crashes.
+- **SELinux & `vendor_init` cleanup (`doha_fixes.te`, `init.amogus.rc`).**
+  Silenced `vendor_ims`, `vendor_sensors_qti`, and `vendor_hal_rcsservice`
+  `vendor_diag_device` audit spam via `dontaudit`, and removed 4 Treble-denied
+  `vendor_init` sysctl writes already handled by AOSP `init.rc`.
+- **Build tooling (`tools/gcp-build.sh`).** Fixed misplaced `validate)` case arm
+  so `setup`/`build`/`pipeline` dispatch properly.
+
+## 2026-12-18
+
+Fixes from the 2026-12-18 bugreport (`bugreport-doha-CP2A.260605.016-2026-12-18-00-34-52.zip`,
+captured on the 2026-12-09 build after a `kernel_panic` reboot during USB tethering).
+
+- **Kernel IPA SSR `BUG()` guard (`ipa.c`).** Replaced both `BUG()` calls in
+  `ipa3_q6_pre_shutdown_cleanup()` (`drivers/platform/msm/ipa/ipa_v3/ipa.c` in
+  `patches/kernel/motorola/msm-4.14.patch`) with `WARN_ON_ONCE(1)`,
+  `IPA_ACTIVE_CLIENTS_DEC_SIMPLE()`, and an early `return` so a stalled Q6/IPA
+  never hard-panics the kernel. Also stopped orphaned `vendor.ipacm-diag`
+  alongside `vendor.ipacm`.
+- **`dumpstate` kernel-4.14 `pidfd_open` `ENOSYS` fallback.** Added
+  `patches/frameworks/native.patch` (`cmds/dumpstate/DumpstateUtil.cpp`) so
+  `waitpid_with_timeout()` falls back to `waitpid(..., WNOHANG)` polling when
+  `pidfd_open(2)` returns `ENOSYS`, eliminating bugreport `could not kill command
+  ... even with SIGKILL` failures.
+- **Post-boot `schedutil` & `init.aospa.perf.common.sh` fixes.** Moved
+  `schedutil` rate-limit writes in `init.amogus.rc` from `sys.boot_completed=1`
+  to `vendor.post_boot.parsed=1` so `init.qcom.post_boot.sh` no longer resets
+  `up_rate_limit_us` back to `0`. Fixed `write_irq_affinity()` in
+  `device/qcom/common/vendor/init/init.aospa.perf.common.sh` so missing legacy
+  `MDSS` IRQs on `doha` don't cause the script to exit `1`.
+- **Interactive Terminal UI (`tools/tui.py`).** Added a zero-dependency
+  `curses` TUI covering all 27 VM, build, release/OTA, Google Drive restic
+  backup, ADB audit, bugreport scan, and Git actions in a 20/80 split layout
+  with semantic color-coding, live `/` filtering, inline right-pane command
+  and log streaming (`Start Build`, `Watch Build Logs`, `Backup/Restore`,
+  `Status`, etc.), right-pane-only mouse drag-select copy, and clickable
+  `[ Copy All ]` / `[ Full Raw | Clean ]` / `[ Zoom ]` / `[ ✕ ]` controls.
+- **Unattended VM-side `pipeline` (`tools/gcp-build.sh pipeline`).** Runs
+  both Standard + Debloat `user` builds, GitHub Release, both OTA feeds,
+  incremental Google Drive `restic` backup, and optional VM self-delete
+  inside VM `tmux 'pipeline'` without requiring the workstation to stay on.
+- **Manifest & build-kit updates.** Tracked `crdroidandroid/android_system_security`
+  and `crdroidandroid/android_external_rust_crates_openssl` in `default.xml` and
+  `snippets/crdroid.xml`; added clang prebuilts sync auto-heal in `build.sh`;
+  added `--test`/`--release`/`stop` and `SYNC_JOBS=4` default in
+  `tools/gcp-build.sh`; added Drive passphrase backup/auto-recovery, `reset`,
+  and `--latest 1` in `tools/drive-backup.sh`.
+- **Legacy IPA hardware tether offload disabled (`vendor.ipacm`).** Active
+  HIDL 1.0 tether offload (`tetheroffload.control@1.0`) under Android 17
+  triggered modem IPA asserts (`ipa_hal.c:2393`, `IRQ_STTS: 0x01812080`)
+  followed by a kernel panic in `ipa3_q6_pre_shutdown_cleanup`. Stopped
+  `vendor.ipacm` via `init.amogus.rc` (`patches/device/motorola/amogus.patch`)
+  so tethering falls back cleanly to software forwarding.
+- **Dolby Atmos (`daxService`) SELinux fixed for Android 17 `platform_app_36`.**
+  Because `DaxUI-patched` and `daxService` are re-signed with the platform key
+  and target SDK ≤ 36, Android 17 runs them in `platform_app_36` rather than
+  `priv_app_36`, causing 101 `hal_dms_hwservice` `find` denials and
+  `NoSuchElementException`. Added `device/motorola/amogus_doha/sepolicy/vendor/dolby.te`
+  via `patches/device/motorola/amogus_doha.patch` granting `platform_app` and
+  `platform_app_36` access to `hal_dms_hwservice` and `binder_call` to
+  `hal_dms_default`.
+- **Netfilter `CONNMARK` enabled in kernel defconfig.** `iptables`/`ip6tables`
+  logged `Extension CONNMARK is not supported` on every tethering/netd rule
+  update. Enabled `CONFIG_NETFILTER_XT_CONNMARK`,
+  `CONFIG_NETFILTER_XT_TARGET_CONNMARK`, and `CONFIG_NETFILTER_XT_MATCH_CONNMARK`
+  in `patches/kernel/motorola/msm-4.14.patch`.
+- **Location daemon (`vendor_location`) sensor service access restored.**
+  Removing `location_slim_daemon.te` from `device/qcom/common` left
+  `vendor_location` denied `find` on `fwk_sensor_service`. Added
+  `sepolicy/vendor/vendor_location.te` in `patches/device/motorola/amogus_doha.patch`.
+- **Persist partition block device labeled and SELinux noise cleaned up.**
+  Labeled `/dev/block/platform/soc/4744000.sdhci/by-name/persist` as
+  `persist_block_device` (`patches/device/motorola/amogus.patch`) so `e2fsck`
+  on `/mnt/product/persist` succeeds. Added `set_prop(vendor_init, vendor_cnd_prop)`
+  (`patches/device/qcom/common.patch`), `vendor_hw_touch_prop` + `proc_cmdline`
+  read for `vendor_moto_init_shell`, `vendor_soc_name_prop` read for
+  `hal_health_default`, and `dontaudit` rules for harmless `installd`,
+  `dumpstate`, and `gpuservice` (`fs_bpf`) probes
+  (`patches/device/motorola/amogus_doha.patch`, `patches/system/sepolicy.patch`).
+
+- **Thermal skin throttling threshold raised from 40 °C to 45 °C.**
+  `dumpsys thermalservice` in Capture K showed `skin` (`xo_therm`) hitting
+  46.34 °C (`Thermal Status: 3`, `SEVERE`) while battery was 38.5 °C. Raised
+  the default `SKIN_THROTTLE_C` in `build.sh` from `40` to `45`.
+- **Build kit efficiency & hygiene improvements.** `build.sh` now checks
+  `snippets/` alongside `default.xml` for uncommitted changes, caches
+  per-project patch hashes and `worktree_id` trees to avoid hashing/scanning
+  unchanged repos twice, sets `ccache` `hash_dir=false` for cross-path cache
+  hits, auto-runs `mka installclean` when `DEBLOAT` flips, and uses
+  `cp --reflink=auto` for artifact copies. Fixed a stray trailing-space line
+  in `patches/vendor/qcom/opensource/media/sm8150.patch` (`media_codecs.xml`
+  hunk count) and added `diagnostics` detectors (`Thermal Status >= 2`,
+  `vendor_init` prop rejections, `dumpstate` `SIGKILL` failures) to
+  `tools/bugreport-scan.py`.
+
+- **DRY script consolidation (`tools/lib.sh`, `gcp-build.sh build-both`).**
+  Extracted duplicated tuning defaults (`DEFAULT_SKIN_THROTTLE_C=45`,
+  `DEFAULT_READAHEAD_KB=128`, `DEFAULT_ZRAM_MB=4096`), ANSI colors,
+  `pass`/`warn`/`fail`/`skip`/`info`/`head2` check reporters, `die`, ADB
+  helpers, and `gcloud_`/`instance_status` into one shared Bash library
+  (`tools/lib.sh`) sourced by `build.sh` and `tools/*.sh`—fixing a silent
+  `SKIN_THROTTLE_C` default drift between `build.sh` and `tools/perf-audit.sh`.
+  Folded the redundant `tools/gcp-build-both.sh` wrapper into
+  `tools/gcp-build.sh build-both` and disabled Python bytecode emission
+  (`sys.dont_write_bytecode = True`) in `bugreport-scan.py`/`logfmt.py`.
+
+- **Release/test variant defaults (`--release` / `--test`).** Added shared
+  `resolve_build_variant()` in `tools/lib.sh` used by both `build.sh` and
+  `tools/gcp-build.sh`: `--release` / `RELEASE=1` (and `gcp-build.sh build-both`)
+  always builds `VARIANT=user` and rejects `DEV_BUILD=1`/`ADB_KEY`; `--test` /
+  `TEST=1` / `OTA_CHANNEL=test` defaults to `VARIANT=userdebug`.
+- **Responsiveness, memory & GrapheneOS-inspired privacy hardening.** Set
+  `vm.page-cluster=0`, `schedutil` rate limits (`500`/`10000` µs), `lmkd` PSI
+  thresholds (`70`/`700` ms, `kill_heaviest_task=true`), and `cached_apps_freezer`
+  (`patches/device/motorola/amogus.patch`, `amogus_doha.patch`). Added 4.14
+  kernel hardening (`SLAB_FREELIST_RANDOM`, `SLAB_FREELIST_HARDENED`,
+  `HARDENED_USERCOPY`, `SECURITY_YAMA`, `SYN_COOKIES`), `sysctl` hardening
+  (`kptr_restrict=2`, `dmesg_restrict=1`, `perf_event_paranoid=2`,
+  `unprivileged_bpf_disabled=1`, `tcp_timestamps=0`, `rp_filter=1`,
+  `accept/send_redirects=0`, IPv6 `use_tempaddr=2`), and disabled boottrace /
+  auto crash-upload props.
+
+- **In-repo OTA feeds (`ota/`).** Merged the separate `doha-ota` repository
+  directly into `ota/{standard,debloat}/` inside `amogus_doha_custom_rom`.
+  `patches/packages/apps/Updater.patch` now renders `@OTA_BRANCH@/ota/@UPDATER_CHANNEL@/`,
+  and `tools/gcp-build.sh` defaults `OTA_REPO=$GH_REPO` / `OTA_BRANCH=$BRANCH`,
+  publishing both `ota/<channel>/doha.json` and `ota/<channel>/doha_changelog.txt`
+  directly to the same repository.
+
+Pending local-tree patches (see `docs/REMAINING_LOCAL_PATCHES.md`): replace
+`BUG()` in `ipa3_q6_pre_shutdown_cleanup` (`ipa.c:4117`), add a `pidfd_open`
+`ENOSYS` fallback in `frameworks/native/cmds/dumpstate/dumpstate.cpp`, move the
+remaining 6 rejected vendor properties to system/product props, and switch
+`config-doha` sensors from runtime bind-mount to build-time `PRODUCT_COPY_FILES`.
+All 2026-12-18 changes are code-fixed and pending on-device verification.
+
+## 2026-12-10 (released)
+
+Fixes from the 2026-12-10 bugreport (first capture on the 2026-12-09 build) and
+release housekeeping.
+
+- **Shorter artifact names.** `crDroidAndroid-17.0-<date>-amogus_doha-v13.2`
+  repeated the device and version in the zip, every image and the checksum
+  file. Artifacts are now `crDroid-doha-<date>[-debloat][-dev][-adbkey].zip`
+  with `-boot.img`, `-dtbo.img`, `-vbmeta.img` and `.sha256sum` beside them.
+  `build.sh` takes the date from crDroid's own zip name, so the artifact date
+  still matches the build date baked into the ROM.
+- **MotoActions no longer holds a partial wakelock while the screen is on.**
+  `MotoActionsService` acquired `MotoActions:WakeLock` on every
+  `ACTION_SCREEN_ON` and released it only on `ACTION_SCREEN_OFF`; the display
+  already keeps the device awake, so the lock bought nothing and a missed
+  screen-off broadcast could block suspend indefinitely. The capture showed it
+  held from boot. Removed in `patches/hardware/motorola/MotoActions.patch`,
+  which already carried the `libqsap_shim` disable.
+- **Moto extension telephony service reachable.** `vendor_qtelephony` (the
+  MotoExt app) was denied `find` on `motoexttelephony` and
+  `moto_ext_telephony.registry`, both unlabeled (`default_android_service`).
+  Logcat said `MotoExtTM: moto ext telephony registry not ready` and Settings →
+  About phone reported `getPrimaryImei` unsupported. One labeled allow in
+  `patches/device/qcom/sepolicy.patch`. Device-unverified.
+- **Release notes carry a change list.** `release_notes` now copies the
+  CHANGELOG section for the tag date into the GitHub release, and the notes name
+  the maintainer instead of calling the build "unofficial".
+
+Known issues: the two `gatekeeper@1.0` / `keymaster@4.1` SIGABRTs at shutdown
+are vendor HALs deleting their singleton from `sig_handler`; no source project
+in this manifest builds them. Shutdown spends the full 10 s budget
+(`powerctl_shutdown_time_ms:10040`), mostly `system_server`. P9 EEPROM reads,
+P11 Wi-Fi HAL channel query, P13 USB log noise, D6 attestation, D8 RTT, D9 IMEI
+and the vendor-only HAL blobs are unchanged. Dolby's DaxUI keeps probing
+`hal_dms_hwservice` and is denied by design; daxService drives the HAL.
+
+## 2026-12-08 (unreleased)
+
+Fixes from the 2026-12-04 and 2026-12-08 bugreports (same 2026-11-28 build).
+
+- **Modem SSR no longer stalls the IPA notifier.** A modem firmware assert left
+  `ipa3_q6_pre_shutdown_cleanup` waiting on a dead Q6 for the full 20 s and
+  beyond. The kernel patch skips those immediate commands while SSR is active,
+  and also guards `ipa3_table_dma_cmd`, so `ipacm` can exit. Hung-task and
+  workqueue watchdogs are enabled to capture any remaining shutdown blocker.
+- **Wi-Fi Display / prop typo restored.** `0061d76` fixed
+  `persist.debug.wfd.enable` and dropped `ro.product.bevice`, but `8ac868d`
+  regenerated the binary device patch and lost both hunks. Re-added and verified
+  with `git apply --check` against the pinned device tree.
+- **ADSP close wait bounded.** `fastrpc_file_free` now marks the file closing
+  before releasing the DSP process and waits at most 5 s for that kernel invoke;
+  a dead ADSP no longer holds shutdown until the reboot monitor. The context is
+  leaked rather than freed while the DSP may still own it. Device-unverified.
+- **Binder page reserve raised** from 16 MB to 32 MB after the 2026-12-08
+  capture still showed one order-0 failure; unverified until the camera+Chrome
+  replay is clean.
+- **Dolby AC-4/E-AC-3 decoders packaged.** The donor's `libstagefrightdolby`,
+  `libdeccfg`, `libstagefright_soft_{ac4,ddp}dec` and
+  `media_codecs_dolby_audio.xml` are copied, and the trinket `media_codecs.xml`
+  now includes the Dolby fragment. Device-unverified.
+
+Known issues: P9 EEPROM reads still return `-22` after retries (needs the
+failing slave identified); P11 Wi-Fi HAL channel query, P13 USB log noise,
+D6 attestation, D8 RTT, D9 IMEI and the vendor-only HAL blobs are unchanged.
+DaxService still logs a shutdown-time NPE in its prebuilt APK. The new 5 s
+ADSP close timeout and the IPA SSR guard are device-unverified.
 
 ## 2026-11-28 (released)
 

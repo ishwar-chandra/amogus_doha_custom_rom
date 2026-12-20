@@ -1,0 +1,17 @@
+diff --git a/generic/private/qtelephony.te b/generic/private/qtelephony.te
+index 9ef5d2e..42225a2 100644
+--- a/generic/private/qtelephony.te
++++ b/generic/private/qtelephony.te
+@@ -46,6 +46,12 @@ allow vendor_qtelephony { cameraserver_service mediaextractor_service mediaserve
+ allow vendor_qtelephony system_api_service:service_manager find;
+ allow vendor_qtelephony app_api_service:service_manager find;
+ 
++# The Moto extension telephony service is published without a service_contexts
++# entry, so it resolves to default_android_service and vendor_qtelephony cannot
++# find it: logcat says "MotoExtTM: moto ext telephony registry not ready" and
++# Settings reports getPrimaryImei unsupported.
++allow vendor_qtelephony default_android_service:service_manager find;
++
+ allow vendor_qtelephony vendor_dpmtcm_socket:sock_file write;
+ 
+ allow vendor_qtelephony vendor_dpmd:unix_stream_socket connectto;

@@ -1,0 +1,43 @@
+crDroid 13 (Android 17) for the Motorola Moto G8 Plus — device `doha`, tree `amogus_doha`.
+Maintained by **Ishwar Chandra** ([@ishwar-chandra](https://github.com/ishwar-chandra)).
+
+**Variants:** standard + debloat · **branch:** restructuring · **manifest:** c71133f
+
+## What's new
+
+See the repository CHANGELOG.md for this build.
+
+## Flash it
+
+The phone is A/B and recovery lives inside `boot`. Each zip has its own images, named after it:
+`crDroid-doha-*-boot.img` for the standard build, `crDroid-doha-*-debloat-boot.img` for the
+debloat build. Flash the images that match the zip you are going to sideload.
+
+1. Unlock the bootloader. From stock or another ROM, flash the images of this release:
+   ```
+   fastboot flash boot  crDroid-doha-*-boot.img
+   fastboot flash dtbo  crDroid-doha-*-dtbo.img
+   fastboot flash vbmeta crDroid-doha-*-vbmeta.img   # only if verification complains
+   ```
+2. Boot to recovery (power + volume down → Recovery).
+3. **Factory reset → Format data** when coming from another ROM or switching variants.
+4. **Apply update → Apply from ADB**, then `adb sideload crDroid-doha-*.zip`.
+5. Reboot. First boot takes several minutes; the second is normal.
+
+## Google apps (optional, not included)
+
+This build ships no Google apps. Flash crDroid's own NikGapps package for Android 17 / arm64 in
+the same recovery session, right after the ROM, answering **Yes** to "install additional packages":
+
+[NikGapps-crdroid-official-arm64-17](https://sourceforge.net/projects/crdroid/files/gapps/NikGapps-crdroid-official-arm64-17-20261021.zip/download) (486 MB)
+
+It lives in [crDroid's gapps folder](https://sourceforge.net/projects/crdroid/files/gapps/); take the newest
+arm64-17 official file there if that date has been superseded. MindTheGapps 17.0.0 arm64
+(https://github.com/MindTheGapps/17.0.0-arm64/releases) is the smaller tested alternative.
+
+## Checksums
+
+`sha256sum -c crDroid-doha-*.sha256sum`
+
+Tested items, known issues and the untested checklist: see the repository README ("Status") and
+docs/BUGREPORT.md. Do not flash a zip from a different variant over this one without wiping data.

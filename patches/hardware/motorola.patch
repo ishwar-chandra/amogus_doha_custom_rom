@@ -1,5 +1,46 @@
+diff --git a/MotoActions/src/org/lineageos/settings/device/MotoActionsService.java b/MotoActions/src/org/lineageos/settings/device/MotoActionsService.java
+index 9507387..5811013 100644
+--- a/MotoActions/src/org/lineageos/settings/device/MotoActionsService.java
++++ b/MotoActions/src/org/lineageos/settings/device/MotoActionsService.java
+@@ -48,7 +48,6 @@ public class MotoActionsService extends Service implements ScreenStateNotifier,
+     private final List<UpdatedStateNotifier> mUpdatedStateNotifiers = new LinkedList<>();
+ 
+     private PowerManager mPowerManager;
+-    private PowerManager.WakeLock mWakeLock;
+ 
+     public void onCreate() {
+         Log.d(TAG, "Starting");
+@@ -71,8 +70,6 @@ public class MotoActionsService extends Service implements ScreenStateNotifier,
+         mUpdatedStateNotifiers.add(new LiftToSilence(actionsSettings, this, sensorHelper));
+ 
+         mPowerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
+-        mWakeLock = mPowerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
+-                TAG + ":WakeLock");
+ 
+         IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_ON);
+         filter.addAction(Intent.ACTION_SCREEN_OFF);
+@@ -92,9 +89,6 @@ public class MotoActionsService extends Service implements ScreenStateNotifier,
+ 
+     @Override
+     public void screenTurnedOn() {
+-        if (!mWakeLock.isHeld()) {
+-            mWakeLock.acquire();
+-        }
+         for (ScreenStateNotifier screenStateNotifier : mScreenStateNotifiers) {
+             screenStateNotifier.screenTurnedOn();
+         }
+@@ -102,9 +96,6 @@ public class MotoActionsService extends Service implements ScreenStateNotifier,
+ 
+     @Override
+     public void screenTurnedOff() {
+-        if (mWakeLock.isHeld()) {
+-            mWakeLock.release();
+-        }
+         for (ScreenStateNotifier screenStateNotifier : mScreenStateNotifiers) {
+             screenStateNotifier.screenTurnedOff();
+         }
 diff --git a/libqsap_shim/Android.mk b/libqsap_shim/Android.mk
-index 17151bb..3638cee 100644
+index 17151bb..c55ccfe 100644
 --- a/libqsap_shim/Android.mk
 +++ b/libqsap_shim/Android.mk
 @@ -3,15 +3,9 @@

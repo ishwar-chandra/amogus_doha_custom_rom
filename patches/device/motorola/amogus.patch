@@ -208,15 +208,22 @@ index 879062c..68119e6 100644
  
  service vendor.amogus /vendor/bin/init.amogus.sh
      class core
-@@ -50,3 +49,8 @@
+@@ -50,3 +49,15 @@
  # DualSIM
  on property:ro.boot.dualsim=true
      setprop persist.radio.multisim.config dsds
 +
 +# Keep a page reserve so order-0 allocations on the binder copy-to-user path
-+# do not fail when the device is under memory pressure (2026-11-26 bugreport).
++# do not fail under memory pressure without causing kswapd0 thrashing on 3.5 GB RAM.
 +on init
 +    write /proc/sys/vm/min_free_kbytes 16384
++    # RAM-backed zram0 needs 1-page swap-in (avoid 32 KB readahead latency).
++    write /proc/sys/vm/page-cluster 0
++    # Network privacy/hardening (rp_filter omitted: breaks Android multi-table tethering).
++    write /proc/sys/net/ipv4/tcp_timestamps 0
++    write /proc/sys/net/ipv4/conf/all/accept_redirects 0
++    write /proc/sys/net/ipv4/conf/all/send_redirects 0
++    write /proc/sys/net/ipv6/conf/all/use_tempaddr 2
 diff --git a/sepolicy/file.te b/sepolicy/file.te
 index 4e0bc64..20473d5 100644
 --- a/sepolicy/file.te
@@ -228,7 +235,7 @@ diff --git a/sepolicy/file_contexts b/sepolicy/file_contexts
 index 03c9a0c..074e972 100644
 --- a/sepolicy/file_contexts
 +++ b/sepolicy/file_contexts
-@@ -18,3 +18,9 @@
+@@ -18,3 +18,12 @@
  
  # Sensors
  /vendor/etc/sensors(/.*)? u:object_r:vendor_sensor_data_file:s0
@@ -238,6 +245,9 @@ index 03c9a0c..074e972 100644
 +# older HIDL @2.0 QTI implementation instead, which falls through to
 +# the generic vendor_file label with no init->HAL domain transition.
 +/vendor/bin/hw/android\.hardware\.thermal@2\.0-service\.qti u:object_r:hal_thermal_default_exec:s0
++
++# Persist partition block device (e2fsck on /mnt/product/persist).
++/dev/block/platform/soc/4744000\.sdhci/by-name/persist u:object_r:persist_block_device:s0
 diff --git a/sepolicy/genfs_contexts b/sepolicy/genfs_contexts
 index 0c7be84..116cb09 100644
 --- a/sepolicy/genfs_contexts

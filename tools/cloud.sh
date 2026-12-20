@@ -1,0 +1,2150 @@
+#!/usr/bin/env bash
+# Build amogus_doha on a Google Cloud VM and publish the result as a GitHub
+# release. No Google Drive backup: the VM is disposable and every shipped
+# artifact is copied to the GitHub release (and the OTA feed) before deletion.
+#
+# Local commands (they drive gcloud/ssh; the work happens on the VM):
+#   create    the instance: MACHINE + two 375 GB local NVMe
+#   setup     build deps in the VM, clone the recipe
+#   build     start the build in a tmux session (sync, then compile)
+#   gh-check  preflight the GitHub token -- run this before a build
+#   finish    wait for the build, verify, release, update OTA, then delete
+#   auto-finish              build both variants, then publish them together in one
+#                            release; runs on the VM, nothing to babysit, no delete
+#   att|logs|state|stop|ssh|delete
+#   fetch                    copy zips/ into $OUT and retry until every file's
+#                            size matches the VM (scp truncates big files and
+#                            still exits 0)
+#   release                  publish zips/ as one GitHub release tag: every
+#                            variant in zips/ (standard + debloat), creating the
+#                            tag or adding to it if it already exists
+#   ota <tag> <owner/repo>   write <channel>/doha.json to the OTA feed repo
+#                            (--dry-run prints the JSON, publishes nothing)
+#   promote <tag>            copy the tested test/doha.json entry into
+#                            standard/doha.json -- same artifact, no rebuild
+#                            (--dry-run prints it, publishes nothing)
+#
+# Typical session:  create; setup; build; finish
+#
+# A successful build is released by `finish`: it verifies the artifacts, calls
+# `release`, writes the matching OTA channel, and only then deletes the VM. A
+# failed build keeps the VM and log for debugging.
+#
+# Sizing is one machine for the whole job. A repo sync is a download, so it
+# will not use all the cores -- that is inherent to fetching, not a
+# misconfiguration -- and the compile that follows is what drives them.
+# There is deliberately no stop/resize step: the working tree lives on the
+# boot disk; `delete` ends the billing and removes it.
+#
+# Environment (all optional):
+#   PROJECT, ZONE, NAME
+#   VUSER         VM account that owns the build state -- build.log,
+#                 build.exit, build.channel, the tmux socket and the gh
+#                 token all live in its $HOME (default: the account `setup`
+#                 recorded in instance metadata, else $USER)
+#   MACHINE       compile machine      (default: n2-custom-12-49152)
+#   SYNC_MACHINE  separate sync box    (default: MACHINE)
+#   DISK, DISK_TYPE                    boot disk (default: 50GB pd-standard)
+#   SSD_COUNT     local NVMe count     (default: 2; 2/4/8/16/24)
+#   SWAP_GB       swap on the NVMe     (default: 32)
+#   HOURS         hard stop            (default: 48; 0 disables)
+#   VARIANT       userdebug|user|eng   (default: userdebug)
+#   DEBLOAT       1 = same ROM without the optional crDroid extras; zip gets a
+#                 -debloat suffix and needs its own TAG/channel (default: 0)
+#   OTA_CHANNEL   standard|debloat|test: the feed baked into the build and
+#                 written by finish/ota (default: debloat when DEBLOAT=1, else
+#                 standard). test is the maintainer feed; promote moves a
+#                 tested test build into standard without rebuilding.
+#   ADB_KEY       path to an adb public key on this machine; `build` copies
+#                 it to the VM and bakes it in (build.sh's ADB_KEY), so adb
+#                 works from the phone's first boot. Test builds only: the
+#                 zip gets an -adbkey suffix and must never be distributed.
+#   JOBS          compile jobs         (default: MACHINE's vCPUs)
+#   SYNC_JOBS     repo sync jobs       (default: 4; avoids AOSP HTTP 429)
+#   REPO_DEPTH    shallow clone depth  (default: 1; empty = full history)
+#   REPO, OUT, GH_REPO, OTA_REPO, TAG
+#   BRANCH        branch to build (default: the branch checked out in this repo)
+#   NO_RELEASE=1 / NO_OTA=1 / NO_DELETE=1   for `finish`
+#   AUTO_FINISH=1                       `build` waits for success, releases,
+#                                       updates OTA and deletes in one command
+set -euo pipefail
+
+# Accept leading --release / --test flags before the subcommand (e.g.
+# `tools/cloud.sh --test build` or `tools/cloud.sh --release build`).
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --release) RELEASE=1; shift ;;
+    --test)    TEST=1; shift ;;
+    --)        shift; break ;;
+    *)         break ;;
+  esac
+done
+
+PROJECT=${PROJECT:-$(gcloud config get-value project 2>/dev/null)}
+ZONE=${ZONE:-}
+NAME=${NAME:-}
+HOURS=${HOURS:-48}
+# VARIANT resolved via resolve_build_variant after flags/OTA_CHANNEL are parsed.
+# Same axis as build.sh's DEBLOAT: 1 leaves the optional crDroid extras out
+# and produces a -debloat zip, which goes into the same release tag and has its
+# own OTA channel picked with OTA_CHANNEL. Development and testing default to
+# the smaller debloat build; `auto-finish` builds and publishes both variants.
+DEBLOAT=${DEBLOAT:-1}
+case $DEBLOAT in 0|1) ;; *) echo "DEBLOAT must be 0 or 1" >&2; exit 1 ;; esac
+# The channel is compiled into the Updater, so a build and its feed must agree;
+# test currently carries standard (DEBLOAT=0) artifacts only.
+case ${OTA_CHANNEL:-} in
+  '') ;;
+  standard|test)
+    [ "$DEBLOAT" = 0 ] || { echo "OTA_CHANNEL=$OTA_CHANNEL needs DEBLOAT=0" >&2; exit 1; } ;;
+  debloat)
+    [ "$DEBLOAT" = 1 ] || { echo "OTA_CHANNEL=debloat needs DEBLOAT=1" >&2; exit 1; } ;;
+  *) echo "OTA_CHANNEL must be standard, debloat or test" >&2; exit 1 ;;
+esac
+# 12 vCPU is the project's CPUS_ALL_REGIONS cap. 48 GB RAM + 32 GB swap
+# covers Soong's ~100 GB analysis peak; RAM is the expensive resource
+# ($0.005/GB/h), so the swap file covers the top of the peak. The single
+# 500 GB boot disk is >100 GB more than the shallow path needs.
+# CPUS_ALL_REGIONS is 12 on this project (the regional limit of 32 does not
+# help: the global cap is what a create trips over), so 12 vCPU is the widest
+# machine that can be created today. Raise the quota, then MACHINE=n2-custom-16-49152.
+MACHINE=${MACHINE:-n2-custom-12-49152}
+# Two 375 GB local NVMe devices (750 GB) are the build volume: the first
+# holds the tree/out, the second holds ccache and swap. GCP attaches local
+# SSDs in pairs, so 2 is the smallest usable count.
+SSD_COUNT=${SSD_COUNT:-2}
+# DISK_MODE=local : local NVMe (default).
+# DISK_MODE=pd    : optional separate 400 GB data disk at /mnt/build.
+DISK_MODE=${DISK_MODE:-local}
+DATA_DISK_GB=${DATA_DISK_GB:-400}
+DATA_DISK_TYPE=${DATA_DISK_TYPE:-pd-ssd}
+SYNC_MACHINE=${SYNC_MACHINE:-$MACHINE}
+DISK=${DISK:-50GB}
+DISK_TYPE=${DISK_TYPE:-pd-standard}
+SWAP_GB=${SWAP_GB:-32}
+SYNC_JOBS=${SYNC_JOBS:-4}
+REPO_DEPTH=${REPO_DEPTH-1}
+REPO=${REPO:-https://github.com/ishwar-chandra/amogus_doha_custom_rom.git}
+# Repo root, not $PWD: the script may be started from anywhere (tools/, or an
+# absolute path), and the defaults must still point at this checkout.
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# Build the branch that is checked out here. performance-tuning carries untested
+# work and crdroid-android-17 is the release line, so silently building the
+# other one is wrong in both directions. BRANCH is only for a detached checkout
+# or a deliberate override.
+if [ -z "${BRANCH:-}" ]; then
+  BRANCH=$(git -C "$ROOT" symbolic-ref -q --short HEAD || true)
+fi
+[ -n "$BRANCH" ] || {
+  echo "BRANCH is unset and $ROOT has a detached HEAD; set BRANCH=<branch>" >&2
+  exit 1
+}
+OUT=${OUT:-$ROOT/gcp-out}
+SESSION=doha
+GH_REPO=${GH_REPO:-ishwar-chandra/amogus_doha_custom_rom}
+OTA_REPO=${OTA_REPO:-$GH_REPO}
+OTA_BRANCH=${OTA_BRANCH:-$BRANCH}
+default_tag() {
+  local d; d=$(date -u +%Y%m%d)
+  [ "${BRANCH:-restructuring}" = "erofs" ] && echo "crdroid-${d}-erofs" || echo "crdroid-${d}"
+}
+TAG=${TAG:-$(default_tag)}
+TOKEN_FILE=${TOKEN_FILE:-$HOME/.config/crdroid-gh-token}
+# mka's -j comes from the build machine, not from nproc at launch time,
+# since build.sh would otherwise cache the core count of a smaller box.
+JOBS=${JOBS:-$(printf '%s' "$MACHINE" | sed -n 's/.*-custom-\([0-9]*\)-.*/\1/p;s/.*-\([0-9]*\)$/\1/p')}
+JOBS=${JOBS:-12}
+
+# --project/--zone must follow the subcommand. Commands taking a
+# `-- <cmd>` tail (ssh, scp) cannot use this and spell the flags out.
+die() {
+  printf '%s: %s\n' "${SCRIPT_NAME:-$(basename "$0" .sh)}" "$*" >&2
+  exit 1
+}
+
+SSH_MUX_DIR="${DOHA_SSH_MUX_DIR:-${XDG_RUNTIME_DIR:-/tmp}/doha-ssh-mux}"
+mkdir -p -m 700 "$SSH_MUX_DIR" 2>/dev/null || true
+SSH_MUX_SOCK="$SSH_MUX_DIR/master.sock"
+VM_CACHE="$SSH_MUX_DIR/vm.env"
+
+ssh_mux_close() {
+  if [ -S "$SSH_MUX_SOCK" ]; then
+    timeout 3 timeout 3 ssh -S "$SSH_MUX_SOCK" -O exit _ >/dev/null 2>&1 || true
+    rm -f "$SSH_MUX_SOCK" 2>/dev/null || true
+  fi
+  rm -f "$VM_CACHE" 2>/dev/null || true
+}
+
+guard_vm_idle() {
+  [ "${FORCE:-0}" = 1 ] && return 0
+  local mode=$1 busy
+  busy=$(gcloud_ compute ssh "$VM" --command '
+    s=$(tmux ls -F "#{session_name}" 2>/dev/null | grep -E "^(pipeline|'"$SESSION"'|backup)$" | paste -sd, - || true)
+    p=$(pgrep -fa "doha-pipeline\.sh|run-build\.sh|build\.sh|soong_ui|soong_build|ckati|siso|ninja|repo/main\.py|restic" 2>/dev/null | grep -v pgrep | head -1 | cut -c1-100 || true)
+    [ -n "$s" ] && echo "TMUX=$s"
+    [ -n "$p" ] && echo "PROC=$p"
+  ' 2>/dev/null || true)
+  if [ -n "$busy" ]; then
+    echo "ERROR: cannot start $mode — VM $NAME already has an active job:" >&2
+    printf '%s
+' "$busy" | sed 's/^/  /' >&2
+    echo "Refusing to launch a concurrent build (would corrupt out/ and .repo)." >&2
+    echo "Check Pipeline Logs / Build Logs, or run tools/cloud.sh stop first (FORCE=1 overrides)." >&2
+    exit 1
+  fi
+}
+
+gcloud_() {
+  if [ "${1:-}" = compute ] && [ "${2:-}" = ssh ]; then
+    shift 2
+    local target="" cmd="" has_dd=0
+    local extra_ssh=() tail_args=() orig_args=("$@")
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --command) cmd=${2:-}; shift 2 ;;
+        --command=*) cmd=${1#--command=}; shift ;;
+        --ssh-flag=*) extra_ssh+=("${1#--ssh-flag=}"); shift ;;
+        --ssh-flag) extra_ssh+=("${2:-}"); shift 2 ;;
+        --) has_dd=1; shift; tail_args=("$@"); break ;;
+        -*) shift ;;
+        *) [ -z "$target" ] && target=$1; shift ;;
+      esac
+    done
+    local mux_user="${VUSER:-$(id -un)}"
+    case "$target" in *@*) mux_user="${target%@*}" ;; esac
+    if [ -n "${VM_IP:-}" ] && [ -S "$SSH_MUX_SOCK" ] && ssh -S "$SSH_MUX_SOCK" -O check "${mux_user}@${VM_IP}" >/dev/null 2>&1; then
+      if [ "$has_dd" = 1 ]; then
+        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${mux_user}@${VM_IP}" "${tail_args[@]}"
+        return $?
+      elif [ -n "$cmd" ]; then
+        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${mux_user}@${VM_IP}" "$cmd"
+        return $?
+      else
+        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${mux_user}@${VM_IP}"
+        return $?
+      fi
+    fi
+    local pre=() post=() seen_dd=0 a
+    for a in "${orig_args[@]}"; do
+      if [ "$seen_dd" = 0 ] && [ "$a" = "--" ]; then
+        seen_dd=1; post+=("$a")
+      elif [ "$seen_dd" = 1 ]; then
+        post+=("$a")
+      else
+        pre+=("$a")
+      fi
+    done
+    gcloud compute ssh "${pre[@]}" --project "$PROJECT" --zone "$ZONE" \
+      --ssh-flag="-o ControlMaster=auto" \
+      --ssh-flag="-o ControlPersist=30m" \
+      --ssh-flag="-o ControlPath=$SSH_MUX_SOCK" \
+      --ssh-flag="-o ServerAliveInterval=30" \
+      --ssh-flag="-o ServerAliveCountMax=3" \
+      "${post[@]}"
+    return $?
+  elif [ "${1:-}" = compute ] && [ "${2:-}" = scp ]; then
+    shift 2
+    gcloud compute scp "$@" --project "$PROJECT" --zone "$ZONE" \
+      --scp-flag="-o ControlMaster=auto" \
+      --scp-flag="-o ControlPersist=30m" \
+      --scp-flag="-o ControlPath=$SSH_MUX_SOCK" \
+      --scp-flag="-o ServerAliveInterval=30" \
+      --scp-flag="-o ServerAliveCountMax=3"
+    return $?
+  fi
+  gcloud "$@" --project "$PROJECT" --zone "$ZONE"
+}
+
+instance_status() {
+  gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE" \
+    --format='value(status)' 2>/dev/null || echo MISSING
+}
+
+resolve_build_variant() {
+  RELEASE=${RELEASE:-0}
+  TEST=${TEST:-0}
+  case $RELEASE in 0|1) ;; *) die "RELEASE must be 0 or 1" ;; esac
+  case $TEST in 0|1) ;; *) die "TEST must be 0 or 1" ;; esac
+  if [ "$RELEASE" = 1 ] && [ "$TEST" = 1 ]; then
+    die "RELEASE=1 and TEST=1 are mutually exclusive"
+  fi
+  if [ "$RELEASE" = 1 ]; then
+    [ "${DEV_BUILD:-0}" = 0 ] || die "RELEASE=1 cannot be combined with DEV_BUILD=1"
+    [ -z "${ADB_KEY:-}" ] || die "RELEASE=1 cannot be combined with ADB_KEY"
+    VARIANT=user
+  elif [ "$TEST" = 1 ] || [ "${OTA_CHANNEL:-}" = test ] || [ "${DEV_BUILD:-0}" = 1 ] || [ -n "${ADB_KEY:-}" ]; then
+    VARIANT=${VARIANT:-userdebug}
+  else
+    VARIANT=${VARIANT:-user}
+  fi
+}
+resolve_build_variant
+
+# gcloud compute ssh logs in as the *local* username, but the whole build state
+# -- build.log, build.exit, build.channel, the tmux socket, ~/.gh_token -- lives
+# in that account's $HOME. When the local username differs from the one that ran
+# `setup` (new login, renamed account, a different terminal uid), `logs` tails a
+# build.log that is not there and `finish` polls a build.exit that will never
+# appear: an idle build and a dead one look the same. `setup` records the account
+# in the instance metadata, so resolve it once and address the VM as $VM.
+VUSER=${VUSER:-}
+VM=$NAME
+
+# Resolve the instance from the authenticated gcloud project instead of
+# hardcoding one machine. NAME/ZONE still win when set, so two running
+# builds can be addressed independently (`NAME=vm-a ...`, `NAME=vm-b ...`);
+# with neither set, a single running instance is used. Instances created by
+# this script carry labels.doha-build=1, which keeps the discovery stable
+# when unrelated VMs share the project.
+_load_vm_cache() {
+  [ -f "$VM_CACHE" ] || return 1
+  local now mtime
+  now=$(date +%s)
+  mtime=$(stat -c %Y "$VM_CACHE" 2>/dev/null || stat -f %m "$VM_CACHE" 2>/dev/null || echo 0)
+  [ $((now - mtime)) -lt 900 ] || return 1
+  local c_proj="" c_zone="" c_name="" c_vuser="" c_ip=""
+  # shellcheck disable=SC1090
+  source "$VM_CACHE" 2>/dev/null || return 1
+  [ -n "$c_proj" ] && [ -n "$c_zone" ] && [ -n "$c_name" ] && [ -n "$c_ip" ] || return 1
+  if [ -n "${NAME:-}" ] && [ "$NAME" != "$c_name" ]; then return 1; fi
+  if [ -n "${ZONE:-}" ] && [ "$ZONE" != "$c_zone" ]; then return 1; fi
+  PROJECT=${PROJECT:-$c_proj}
+  ZONE=${ZONE:-$c_zone}
+  NAME=${NAME:-$c_name}
+  VUSER=${VUSER:-$c_vuser}
+  VM_IP=$c_ip
+  return 0
+}
+
+_save_vm_cache() {
+  [ -n "${PROJECT:-}" ] && [ -n "${ZONE:-}" ] && [ -n "${NAME:-}" ] || return 0
+  if [ -z "${VM_IP:-}" ]; then
+    VM_IP=$(gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE" \
+      --format='value(networkInterfaces[0].accessConfigs[0].natIP)' 2>/dev/null | head -1 || true)
+  fi
+  [ -n "${VM_IP:-}" ] || return 0
+  umask 077
+  printf 'c_proj=%q\nc_zone=%q\nc_name=%q\nc_vuser=%q\nc_ip=%q\n' \
+    "$PROJECT" "$ZONE" "$NAME" "${VUSER:-}" "$VM_IP" > "$VM_CACHE" 2>/dev/null || true
+}
+
+resolve_instance() {
+  if _load_vm_cache; then return 0; fi
+  case ${PROJECT:-} in ''|'(unset)')
+    PROJECT=$(gcloud config get-value project 2>/dev/null) ;;
+  esac
+  case ${PROJECT:-} in ''|'(unset)')
+    echo "no gcloud project; run 'gcloud auth login' and 'gcloud config set project <id>', or set PROJECT=..." >&2
+    exit 1 ;;
+  esac
+  if [ -n "${NAME:-}" ]; then
+    if [ -z "${ZONE:-}" ]; then
+      ZONE=$(gcloud compute instances list --project "$PROJECT" \
+               --filter="name=${NAME}" --format='value(zone)' 2>/dev/null | head -1)
+      ZONE=${ZONE##*/}
+    fi
+    [ -n "${ZONE:-}" ] || {
+      echo "instance $NAME not found in project $PROJECT" >&2
+      exit 1
+    }
+    return 0
+  fi
+  local rows n
+  rows=$(gcloud compute instances list --project "$PROJECT" \
+           --filter='labels.doha-build=1 AND status=RUNNING' \
+           --format='value(name,zone)' 2>/dev/null)
+  [ -n "$rows" ] || rows=$(gcloud compute instances list --project "$PROJECT" \
+           --filter='status=RUNNING' --format='value(name,zone)' 2>/dev/null)
+  n=$(printf '%s\n' "$rows" | sed '/^$/d' | wc -l)
+  case $n in
+    0) echo "no running instance in $PROJECT; set NAME or create one" >&2; exit 1 ;;
+    1) ;;
+    *) echo "multiple running instances in $PROJECT; set NAME (and optionally ZONE) to choose one:" >&2
+       printf '%s\n' "$rows" | sed 's/^/  /' >&2
+       exit 1 ;;
+  esac
+  NAME=${rows%%$'\t'*}
+  ZONE=${rows##*$'\t'}
+  ZONE=${ZONE##*/}
+}
+
+resolve_vuser() {
+  if [ -z "$VUSER" ] || [ -z "${VM_IP:-}" ]; then
+    local desc
+    desc=$(gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE" \
+             --format='value(networkInterfaces[0].accessConfigs[0].natIP)' 2>/dev/null | head -1 || true)
+    [ -n "$desc" ] && VM_IP=$desc
+  fi
+  [ -n "$VUSER" ] ||
+    VUSER=$(gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE" \
+              --format='flattened(metadata.items)' 2>/dev/null |
+            awk -F': *' '$1 ~ /\.key$/ {k=$2; next}
+                         $1 ~ /\.value$/ && k=="doha-build-user" {print $2; exit}' || true)
+  case ${VUSER:-} in ''|*[!A-Za-z0-9._-]*) VUSER=$(id -un) ;; esac
+  VM=$VUSER@$NAME
+  _save_vm_cache
+}
+delete_instance() {
+  ssh_mux_close
+  [ "$(instance_status)" = MISSING ] || {
+    gcloud compute instances delete "$NAME" --project "$PROJECT" --zone "$ZONE" --quiet
+    echo "deleted $NAME"
+  }
+}
+
+# gcloud compute scp silently truncates large files and still exits 0 (seen
+# with the 1.1 GB OTA zip), so compare every downloaded file's byte count with
+# the VM's and re-copy the ones that do not match; zips also get a hash compare,
+# because a size match alone cannot rule out a corrupted transfer. The VM's own
+# .sha256sum is not a reference: it can be stale, so both sides are hashed now.
+fetch_artifacts() {
+  local tries=${FETCH_TRIES:-3} i listing size name lsize bad z remote_sha local_sha
+  mkdir -p "$OUT"
+  for i in $(seq "$tries"); do
+    gcloud_ compute scp --recurse --quiet "$VM:/mnt/build/zips/*" "$OUT/" >/dev/null || true
+    listing=$(gcloud_ compute ssh "$VM" --command \
+      "cd /mnt/build/zips && for f in *; do [ -f \"\$f\" ] && stat -c '%s %n' \"\$f\"; done" 2>/dev/null) || listing=
+    [ -n "$listing" ] || { echo "fetch: cannot list /mnt/build/zips on $VM" >&2; return 1; }
+    bad=
+    while read -r size name; do
+      [ -n "$name" ] || continue
+      lsize=$(stat -c %s "$OUT/$name" 2>/dev/null || echo -1)
+      [ "$lsize" = "$size" ] || bad="$bad $name"
+    done <<< "$listing"
+    [ -z "$bad" ] || { echo "fetch: incomplete after try $i:$bad" >&2; continue; }
+    for z in $(awk '$2 ~ /\.zip$/ { print $2 }' <<< "$listing"); do
+      remote_sha=$(gcloud_ compute ssh "$VM" --command "sha256sum '/mnt/build/zips/$z'" 2>/dev/null | cut -d' ' -f1)
+      local_sha=$(sha256sum "$OUT/$z" | cut -d' ' -f1)
+      if [ -n "$remote_sha" ] && [ "$remote_sha" != "$local_sha" ]; then
+        echo "fetch: hash mismatch on $z; re-copying" >&2
+        bad="$bad $z"
+      fi
+    done
+    [ -z "$bad" ] || { echo "fetch: bad after try $i:$bad" >&2; continue; }
+    printf 'fetched %s file(s) into %s (size and hash match the VM)\n' \
+      "$(wc -l <<< "$listing")" "$OUT"
+    return 0
+  done
+  echo "fetch: still incomplete after $tries tries; use the rclone/Drive path:" >&2
+  echo "  tools/cloud.sh backup   # then rclone copy on the VM, or the release asset" >&2
+  return 1
+}
+
+# One token, two sources: GH_TOKEN for a one-off, or the file so `finish`
+# works from any shell.
+resolve_token() {
+  [ -n "${GH_TOKEN:-}" ] && { printf '%s' "$GH_TOKEN"; return 0; }
+  [ -s "$TOKEN_FILE" ] && { tr -d '\n[:space:]' < "$TOKEN_FILE"; return 0; }
+  cat >&2 <<EOF
+No GitHub token (GH_TOKEN unset, $TOKEN_FILE missing).
+
+Create one: https://github.com/settings/tokens
+  fine-grained -> access: only $GH_REPO
+               -> permissions: Contents = Read and write
+  (a classic token with the 'repo' scope also works)
+Save it:  printf '%s' 'github_pat_...' > $TOKEN_FILE && chmod 600 $TOKEN_FILE
+Verify:   $0 gh-check
+EOF
+  return 1
+}
+
+ota_channel() {
+  if [ -n "${OTA_CHANNEL:-}" ]; then
+    printf '%s\n' "$OTA_CHANNEL"
+  elif [ "${DEBLOAT:-0}" = 1 ]; then
+    echo debloat
+  else
+    echo standard
+  fi
+}
+
+# The channel the running VM was actually built with. OTA_CHANNEL wins; else
+# the marker build wrote, so a manual `finish`/`ota` after a test build cannot
+# publish it to standard by omission.
+channel_for_vm() {
+  if [ -n "${OTA_CHANNEL:-}" ]; then printf '%s\n' "$OTA_CHANNEL"; return; fi
+  local ch
+  ch=$(gcloud_ compute ssh "$VM" --command 'cat $HOME/build.channel 2>/dev/null || true' 2>/dev/null |
+         grep -E '^(standard|debloat|test)$' | tail -1)
+  if [ -n "$ch" ]; then printf '%s\n' "$ch"; return; fi
+  ota_channel
+}
+
+# The VM gets the token, uses it, and deletes it again -- one place, so
+# `finish` and `release` cannot drift apart.
+
+# DRY persistent SSH log streamer (replaces 3 duplicated log loops)
+stream_remote_log() {
+  local rfile=$1 off=$2 fmt=${3:-0}
+  local first=1
+  while :; do
+    if [ "$fmt" = 1 ]; then
+      local skip=""
+      [ "$first" = 1 ] && [ "$off" -gt 0 ] && skip=--skip-first
+      gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
+        --command "tail -c +$((off + 1)) -F $rfile" 2>/dev/null \
+        | python3 -u "$LOGFMT" --logfmt --pending "$pending" --state "$state" --seen "$seen" --color "$log_color" $skip || true
+      first=0
+      off=$(gcloud_ compute ssh "$VM" --command "wc -c < $rfile 2>/dev/null || echo 0" 2>/dev/null | tr -d '[:space:]')
+      case ${off:-} in ''|*[!0-9]*) off=0 ;; esac
+    else
+      if [ "$first" = 1 ]; then
+        gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
+          --command "tail -c +$((off + 1)) -F $rfile" 2>/dev/null || true
+        first=0
+      else
+        gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
+          --command "tail -n 50 -F $rfile" 2>/dev/null || true
+      fi
+    fi
+    sleep 3
+  done
+}
+
+cmd_drive_backup() (
+# Keep the expensive part of the GCP build tree (the repo metadata and the
+# ccache) in personal Google Drive, so a fresh VM does not start from a
+# 9-hour cold build. Separate from tools/cloud.sh: nothing in the
+# build/release chain depends on Drive.
+#
+#   tools/cloud.sh backup-auth              # write the remote from your OAuth client
+#   tools/cloud.sh backup            # .repo + ccache -> Drive (restic)
+#   BACKUP_WAIT=1 tools/cloud.sh backup   # wait for an active build first
+#   FULL_TREE=1  tools/cloud.sh backup    # also snapshot the worktrees
+#   tools/cloud.sh restore           # latest Drive snapshot -> a fresh VM
+#   tools/cloud.sh backup-status            # snapshots on Drive / is a job running
+#   tools/cloud.sh backup-reset             # purge old restic repo, generate & upload new pass
+#
+# The work runs inside tmux on the VM, so a dropped laptop connection cannot
+# interrupt it. restic on top of rclone chunks and deduplicates, so a later
+# backup uploads only what changed and Drive holds one history, not one blob
+# per run.
+#
+# Why the worktree is not in the snapshot by default: src/ is millions of small
+# files that `repo sync` re-creates from the network in 10-25 minutes, while
+# src/.repo (33G) is the part that costs a full re-download. ccache (12G) is
+# what makes the build incremental. Together ~45G raw. FULL_TREE=1 adds the
+# worktrees, which only saves the sync when the network is the bottleneck.
+#
+#   RCLONE_CONF      local rclone.conf          (default: ~/.config/rclone/rclone.conf)
+#   BACKUP_REMOTE    rclone directory           (default: gdrive:doha-backup/crdroid-17.0)
+#   RESTIC_REPOSITORY                    (default: rclone:$BACKUP_REMOTE/restic)
+#   RESTIC_PASSWORD / RESTIC_PASSWORD_FILE
+#                    the repository passphrase; the file (default ~/.restic-pass)
+#                    is pushed to the VM, so both backup and restore work on a
+#                    VM that has never seen it. Without it snapshots are
+#                    unrecoverable -- keep a copy off the VM.
+#   RCLONE_CLIENT_ID / RCLONE_CLIENT_SECRET / RCLONE_TOKEN
+#                    `auth` only: your own Google OAuth client and the JSON from
+#                    `rclone authorize "drive" "$RCLONE_CLIENT_ID" "$RCLONE_CLIENT_SECRET"`
+#                    (rclone's built-in client is deprecated)
+#   BACKUP_WAIT=1    wait for tmux doha/publish to finish cleanly before uploading
+#   FULL_TREE=1      snapshot all of src/, not only src/.repo
+#   NAME/PROJECT/ZONE  VM to use (default: crdroid-build / customrom-514215 / asia-south1-a)
+#
+# Restoring needs the VM created and set up first:
+#   tools/cloud.sh create && tools/cloud.sh setup
+#   tools/cloud.sh restore
+set -euo pipefail
+
+PROJECT=${PROJECT:-customrom-514215}
+ZONE=${ZONE:-asia-south1-a}
+NAME=${NAME:-crdroid-build}
+SESSION=doha
+RCLONE_CONF=${RCLONE_CONF:-$HOME/.config/rclone/rclone.conf}
+BACKUP_REMOTE=${BACKUP_REMOTE:-gdrive:doha-backup/crdroid-17.0}
+RESTIC_REPO=${RESTIC_REPOSITORY:-rclone:$BACKUP_REMOTE/restic}
+RESTIC_PASS_FILE=${RESTIC_PASSWORD_FILE:-$HOME/.restic-pass}
+PASS_REMOTE=${PASS_REMOTE:-$BACKUP_REMOTE/restic-pass.txt}
+UPLOAD_PASS=${UPLOAD_PASS:-1}
+BACKUP_WAIT=${BACKUP_WAIT:-0}
+FULL_TREE=${FULL_TREE:-0}
+
+
+need_vm() {
+  local s; s=$(instance_status)
+  [ "$s" = RUNNING ] || { echo "$1: $NAME is $s" >&2; exit 1; }
+  [ -s "$RCLONE_CONF" ] || { echo "$1: missing rclone config: $RCLONE_CONF" >&2; exit 1; }
+  case $BACKUP_WAIT in 0|1) ;; *) echo "BACKUP_WAIT must be 0 or 1" >&2; exit 1 ;; esac
+  case $FULL_TREE in 0|1) ;; *) echo "FULL_TREE must be 0 or 1" >&2; exit 1 ;; esac
+}
+
+# Install rclone/restic and the rclone config on the VM. The config holds an
+# OAuth token, so it is mode 600.
+push_prereqs() {
+  gcloud_ compute scp --quiet "$RCLONE_CONF" "$NAME:.rclone.conf.tmp" >/dev/null
+  gcloud_ compute ssh "$NAME" --command "
+    set -e
+    mkdir -p ~/.config/rclone && mv ~/.rclone.conf.tmp ~/.config/rclone/rclone.conf
+    chmod 600 ~/.config/rclone/rclone.conf
+    if ! command -v rclone >/dev/null || ! command -v restic >/dev/null; then
+      sudo apt-get -o DPkg::Lock::Timeout=900 update -qq
+      sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq rclone restic
+    fi
+    rclone lsd '${BACKUP_REMOTE%%:*}:' >/dev/null
+  " || { echo "prereqs failed: is the Drive remote authorised? try: rclone config reconnect ${BACKUP_REMOTE%%:*}" >&2; exit 1; }
+}
+
+# restic cannot read the repository without the passphrase, and a fresh VM has
+# never seen it. Push RESTIC_PASSWORD or the file it names, always to the fixed
+# VM path the tmux jobs expect.
+# Try to recover the passphrase from Drive if the local file is missing.
+fetch_pass_from_drive() {
+  command -v rclone >/dev/null || return 1
+  [ -s "$RCLONE_CONF" ] || return 1
+  local tmp; tmp=$(mktemp)
+  if rclone --config "$RCLONE_CONF" copyto "$PASS_REMOTE" "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+    umask 077
+    mkdir -p "$(dirname "$RESTIC_PASS_FILE")"
+    mv "$tmp" "$RESTIC_PASS_FILE"
+    chmod 600 "$RESTIC_PASS_FILE"
+    echo "pass: recovered $RESTIC_PASS_FILE from $PASS_REMOTE"
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+upload_pass_to_drive() {
+  [ "$UPLOAD_PASS" = 1 ] || return 0
+  command -v rclone >/dev/null || return 0
+  [ -s "$RCLONE_CONF" ] || return 0
+  if [ -n "${RESTIC_PASSWORD:-}" ]; then
+    printf '%s\n' "$RESTIC_PASSWORD" | rclone --config "$RCLONE_CONF" rcat "$PASS_REMOTE" \
+      && echo "pass: uploaded passphrase copy to $PASS_REMOTE"
+  elif [ -s "$RESTIC_PASS_FILE" ]; then
+    rclone --config "$RCLONE_CONF" copyto "$RESTIC_PASS_FILE" "$PASS_REMOTE" \
+      && echo "pass: uploaded passphrase copy to $PASS_REMOTE"
+  fi
+}
+
+push_restic_pass() {
+  if [ -z "${RESTIC_PASSWORD:-}" ] && [ ! -s "$RESTIC_PASS_FILE" ]; then
+    fetch_pass_from_drive || true
+  fi
+  if [ -n "${RESTIC_PASSWORD:-}" ]; then
+    printf '%s\n' "$RESTIC_PASSWORD" \
+      | gcloud_ compute ssh "$NAME" --command 'umask 077; cat > ~/.restic-pass' \
+      || { echo "pass: could not write ~/.restic-pass" >&2; exit 1; }
+  elif [ -s "$RESTIC_PASS_FILE" ]; then
+    gcloud_ compute scp --quiet "$RESTIC_PASS_FILE" "$NAME:.restic-pass.tmp" >/dev/null
+    gcloud_ compute ssh "$NAME" --command 'mv ~/.restic-pass.tmp ~/.restic-pass; chmod 600 ~/.restic-pass'
+  else
+    echo "missing restic passphrase: set RESTIC_PASSWORD or RESTIC_PASSWORD_FILE (default $RESTIC_PASS_FILE)" >&2
+    exit 1
+  fi
+}
+
+case "${1:-}" in
+auth)
+  # Google has deprecated rclone's built-in client ID, so the remote must be
+  # created from your own OAuth client. Non-interactive: the token comes from
+  # `rclone authorize "drive" "$RCLONE_CLIENT_ID" "$RCLONE_CLIENT_SECRET"`,
+  # which prints a JSON object to paste into RCLONE_TOKEN.
+  # Anything not in the environment is asked for here, without echo, so the
+  # values are pasted into a prompt instead of sitting in shell history.
+  if [ -z "${RCLONE_CLIENT_ID:-}" ]; then
+    read -r -p 'Google OAuth client ID: ' RCLONE_CLIENT_ID
+  fi
+  if [ -z "${RCLONE_CLIENT_SECRET:-}" ]; then
+    read -rs -p 'Google OAuth client secret (hidden): ' RCLONE_CLIENT_SECRET; echo
+  fi
+  if [ -z "${RCLONE_TOKEN:-}" ]; then
+    read -rs -p 'Token JSON from rclone authorize (hidden): ' RCLONE_TOKEN; echo
+  fi
+  [ -n "$RCLONE_CLIENT_ID" ] || { echo "auth: client ID is empty" >&2; exit 1; }
+  [ -n "$RCLONE_CLIENT_SECRET" ] || { echo "auth: client secret is empty" >&2; exit 1; }
+  [ -n "$RCLONE_TOKEN" ] || { echo "auth: token is empty" >&2; exit 1; }
+  command -v rclone >/dev/null || { echo "auth: rclone is not installed" >&2; exit 1; }
+  remote=${BACKUP_REMOTE%%:*}
+  case $remote in ''|*[!A-Za-z0-9_-]*) echo "auth: bad remote in BACKUP_REMOTE: $BACKUP_REMOTE" >&2; exit 1 ;; esac
+  mkdir -p "$(dirname "$RCLONE_CONF")"
+  if [ -s "$RCLONE_CONF" ]; then
+    cp -p "$RCLONE_CONF" "$RCLONE_CONF.bak.$(date +%Y%m%d%H%M%S)" &&
+      echo "auth: kept the previous config as $RCLONE_CONF.bak.*"
+  fi
+  rclone --config "$RCLONE_CONF" config create "$remote" drive \
+    client_id "$RCLONE_CLIENT_ID" client_secret "$RCLONE_CLIENT_SECRET" \
+    scope drive token "$RCLONE_TOKEN" || { echo "auth: rclone config create failed" >&2; exit 1; }
+  rclone --config "$RCLONE_CONF" lsd "$remote:" >/dev/null \
+    || { echo "auth: the token cannot list $remote: (revoked or wrong account?)" >&2; exit 1; }
+  echo "auth: $remote configured in $RCLONE_CONF"
+  rclone --config "$RCLONE_CONF" mkdir "${RESTIC_REPO#rclone:}" &&
+    echo "auth: restic repository path ready: $RESTIC_REPO" ;;
+
+backup)
+  need_vm backup
+  push_restic_pass
+  upload_pass_to_drive
+  tmpd=$(mktemp -d); trap 'rm -rf "$tmpd"' EXIT
+  cat > "$tmpd/doha-backup.sh" <<'BACKUP_SH'
+set -uo pipefail
+exec >>"$HOME/backup.log" 2>&1
+BUILD=/mnt/build
+CACHE=$([ -b /dev/nvme0n2 ] && echo /mnt/cache || echo "$BUILD/cache")
+FULL_TREE=${FULL_TREE:-0}
+BACKUP_WAIT=${BACKUP_WAIT:-0}
+SESS=${SESS:-doha}
+rm -f "$HOME/backup.exit"
+fail() { echo "backup FAILED: $*"; echo 1 > "$HOME/backup.exit"; exit 1; }
+
+echo "=== backup start $(date -u) repo=$RESTIC_REPOSITORY tree=$FULL_TREE wait=$BACKUP_WAIT ==="
+if tmux has-session -t "$SESS" 2>/dev/null || tmux has-session -t publish 2>/dev/null; then
+  [ "$BACKUP_WAIT" = 1 ] ||
+    fail "a build/publish tmux session is active; finish first or use BACKUP_WAIT=1"
+  echo "waiting for active build/publish sessions to end..."
+  while tmux has-session -t "$SESS" 2>/dev/null || tmux has-session -t publish 2>/dev/null; do
+    sleep 60
+  done
+  if [ -f "$HOME/build.exit" ] && [ "$(cat "$HOME/build.exit")" != 0 ]; then
+    fail "build exited $(cat "$HOME/build.exit"); refusing to back up a broken tree"
+  fi
+  echo "sessions finished $(date -u), starting backup"
+fi
+
+case $RESTIC_REPOSITORY in
+  rclone:*) rclone mkdir "${RESTIC_REPOSITORY#rclone:}" || fail "rclone mkdir failed" ;;
+esac
+restic snapshots --no-lock >/dev/null 2>&1 || restic init || fail "restic init failed"
+if [ "$FULL_TREE" = 1 ]; then
+  paths=("$BUILD/src" "$CACHE/ccache")
+else
+  paths=("$BUILD/src/.repo" "$CACHE/ccache")
+fi
+restic backup --tag doha --one-file-system "${paths[@]}" || fail "restic backup failed"
+restic snapshots --tag doha --compact | tail -5
+echo 0 > "$HOME/backup.exit"
+echo "=== backup done $(date -u) ==="
+BACKUP_SH
+  push_prereqs
+  gcloud_ compute scp --quiet "$tmpd/doha-backup.sh" "$NAME:doha-backup.sh" >/dev/null
+  gcloud_ compute ssh "$NAME" --command "
+    chmod +x \$HOME/doha-backup.sh
+    tmux kill-session -t backup 2>/dev/null || true
+    tmux new-session -d -s backup \"RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass FULL_TREE='$FULL_TREE' BACKUP_WAIT='$BACKUP_WAIT' SESS='$SESSION' \$HOME/doha-backup.sh\"
+    sleep 2; tmux ls; tail -n 3 \$HOME/backup.log 2>/dev/null || true"
+  echo "backup: snapshotting .repo + ccache to $RESTIC_REPO in tmux 'backup' on $NAME"
+  echo "watch:  gcloud compute ssh $NAME --zone $ZONE --command 'tail -f ~/backup.log'"
+  echo "result: gcloud compute ssh $NAME --zone $ZONE --command 'cat ~/backup.exit'  (0 = ok)" ;;
+
+restore)
+  need_vm restore
+  push_restic_pass
+  tmpd=$(mktemp -d); trap 'rm -rf "$tmpd"' EXIT
+  cat > "$tmpd/doha-restore.sh" <<'RESTORE_SH'
+set -uo pipefail
+exec >>"$HOME/restore.log" 2>&1
+BUILD=/mnt/build
+CACHE=$([ -b /dev/nvme0n2 ] && echo /mnt/cache || echo "$BUILD/cache")
+rm -f "$HOME/restore.exit"
+fail() { echo "restore FAILED: $*"; echo 1 > "$HOME/restore.exit"; exit 1; }
+
+echo "=== restore start $(date -u) repo=$RESTIC_REPOSITORY ==="
+mkdir -p "$BUILD" "$CACHE"
+restic snapshots --tag doha --latest 1 >/dev/null 2>&1 || fail "no doha snapshot on $RESTIC_REPOSITORY"
+
+snap=$(restic snapshots --tag doha --latest 1 --json | sed -n 's/.*"short_id":"\([0-9a-f]*\)".*/\1/p' | tail -1)
+[ -n "$snap" ] || fail "could not read the latest snapshot id"
+echo "restoring snapshot $snap..."
+restic restore "$snap" --target / || fail "restic restore failed"
+
+df -h "$BUILD" "$CACHE"
+echo 0 > "$HOME/restore.exit"
+echo "=== restore done $(date -u) ==="
+RESTORE_SH
+  push_prereqs
+  gcloud_ compute ssh "$NAME" --command "RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass restic snapshots --tag doha --latest 1 >/dev/null" \
+    || { echo "restore: no doha snapshot on $RESTIC_REPO" >&2; exit 1; }
+  gcloud_ compute scp --quiet "$tmpd/doha-restore.sh" "$NAME:doha-restore.sh" >/dev/null
+  gcloud_ compute ssh "$NAME" --command "
+    chmod +x \$HOME/doha-restore.sh
+    tmux kill-session -t restore 2>/dev/null || true
+    tmux new-session -d -s restore \"RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass \$HOME/doha-restore.sh\"
+    sleep 2; tmux ls; tail -n 3 \$HOME/restore.log 2>/dev/null || true"
+  echo "restore: pulling $RESTIC_REPO in tmux 'restore' on $NAME"
+  echo "watch:  gcloud compute ssh $NAME --zone $ZONE --command 'tail -f ~/restore.log'"
+  echo "result: gcloud compute ssh $NAME --zone $ZONE --command 'cat ~/restore.exit'  (0 = ok)"
+  echo "next:   tools/cloud.sh build   (repo sync refills the worktrees, then increments)" ;;
+
+status)
+  need_vm status
+  gcloud_ compute ssh "$NAME" --command "
+    echo '--- tmux ---'; tmux ls 2>&1
+    echo '--- backup ---'; tail -n 3 ~/backup.log 2>/dev/null || echo 'no backup.log'
+    echo '--- restore ---'; tail -n 3 ~/restore.log 2>/dev/null || echo 'no restore.log'
+    echo '--- snapshots ---'
+    RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass \
+      restic snapshots --tag doha --compact 2>&1 | tail -5
+    df -h /mnt/build /mnt/cache | tail -2" ;;
+
+reset)
+  [ -s "$RCLONE_CONF" ] || { echo "reset: missing rclone config: $RCLONE_CONF" >&2; exit 1; }
+  command -v rclone >/dev/null || { echo "reset: rclone is not installed" >&2; exit 1; }
+  rclone --config "$RCLONE_CONF" purge "${RESTIC_REPO#rclone:}" 2>/dev/null || true
+  umask 077
+  mkdir -p "$(dirname "$RESTIC_PASS_FILE")"
+  openssl rand -base64 32 > "$RESTIC_PASS_FILE"
+  chmod 600 "$RESTIC_PASS_FILE"
+  echo "reset: wrote fresh passphrase to $RESTIC_PASS_FILE"
+  UPLOAD_PASS=1 upload_pass_to_drive ;;
+
+*)
+  awk 'NR>1 { if (/^set /) exit; sub(/^# ?/, ""); print }' "$0"
+  exit 1 ;;
+esac
+)
+
+publish_release() {
+  printf '%s' "$(resolve_token)" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.gh_token'
+  remote_exec release "$TAG" "$GH_REPO"
+}
+
+# Run a mode-specific script inside the VM. The mode is $1; the rest are
+# settings, passed as arguments because the heredoc is quoted.
+remote_exec() {
+  # Positionals 1-10 are the fixed settings; the mode's own arguments (a tag,
+  # a repo, a dry-run flag) follow them, so `release`/`ota` can see them
+  # without re-parsing the shared block above.
+  local mode=$1 extra="" a
+  shift
+  for a in "$@"; do extra+=" '$a'"; done
+  gcloud_ compute ssh "$VM" --command \
+    "bash -s -- '$mode' '$REPO' '$BRANCH' '$VARIANT' '$SESSION' '$SYNC_JOBS' '$SWAP_GB' '$JOBS' '$REPO_DEPTH' '$DEBLOAT'$extra" \
+    <<'REMOTE'
+set -euo pipefail
+MODE=$1 REPO=$2 BRANCH=$3
+VARIANT=$4 SESSION=$5 SYNC_JOBS=$6 SWAP_GB=$7
+# The heredoc is quoted, so $JOBS_BUILD/$REPO_DEPTH below are expanded by
+# this remote shell: they have to arrive as arguments, not from the caller.
+JOBS_BUILD=${8} REPO_DEPTH=${9} DEBLOAT_BUILD=${10:-0}
+shift 10
+
+BUILD=/mnt/build
+# One disk holds the tree, out/, ccache and swap.
+CACHE=$([ -b /dev/nvme0n2 ] && echo /mnt/cache || echo "$BUILD/cache")
+SRC=$BUILD/src MANIFEST=$BUILD/manifest ZIPS=$BUILD/zips CCACHE=$CACHE/ccache
+LOG=$HOME/build.log EXIT=$HOME/build.exit
+
+# DISK_MODE=local with SSD_COUNT=0: /mnt/build is a directory on the boot
+# disk. With local NVMe, the first device is /mnt/build and the second
+# /mnt/cache; DISK_MODE=pd uses /dev/disk/by-id/google-data.
+mount_ssds() {
+  local n=0 dev mnt
+  # DISK_MODE=pd: no local SSD; the tree lives on a persistent data disk that
+  # appears as /dev/disk/by-id/google-data.
+  if [ ! -e /dev/nvme0n1 ]; then
+    if [ -b /dev/disk/by-id/google-data ]; then
+      mnt=$BUILD
+      if ! mountpoint -q "$mnt"; then
+        sudo mkdir -p "$mnt"
+        [ -n "$(sudo blkid -o value -s TYPE /dev/disk/by-id/google-data 2>/dev/null)" ] ||
+          sudo mkfs.ext4 -F -m 0 /dev/disk/by-id/google-data >/dev/null
+        sudo mount /dev/disk/by-id/google-data "$mnt"
+        sudo chown "$(id -u):$(id -g)" "$mnt"
+      fi
+    else
+      # Default single-disk setup: /mnt/build is a directory on the 500 GB
+      # boot disk. Create and own it here so setup can write as the user.
+      sudo mkdir -p "$BUILD"
+      sudo chown "$(id -u):$(id -g)" "$BUILD"
+      echo "using $BUILD on the boot disk (no local SSD)"
+    fi
+    return 0
+  fi
+  for dev in /dev/nvme0n1 /dev/nvme0n2; do
+    n=$((n + 1)); mnt=$([ $n = 1 ] && echo "$BUILD" || echo "$CACHE")
+    [ -e "$dev" ] || continue
+    mountpoint -q "$mnt" && continue
+    sudo mkdir -p "$mnt"
+    # Ask about *this* device: plain `blkid $dev` succeeds whenever any
+    # device has a signature (the loop mounts, the boot disk), which would
+    # skip the format and then fail the mount on a bare disk.
+    [ -n "$(sudo blkid -o value -s TYPE "$dev" 2>/dev/null)" ] ||
+      sudo mkfs.ext4 -F -m 0 "$dev" >/dev/null
+    sudo mount "$dev" "$mnt"
+    sudo chown "$(id -u):$(id -g)" "$mnt"
+  done
+}
+mount_ssds
+
+# A custom boot disk can be much larger than the 10 GB image. Google's Ubuntu
+# image normally grows the root partition at first boot; do it again here in
+# case the image did not, so /mnt/build sees the full 500 GB.
+grow_root() {
+  local src disk part
+  src=$(findmnt -n -o SOURCE / 2>/dev/null) || return 0
+  case $src in /dev/*) ;; *) return 0 ;; esac
+  disk=${src%[0-9]*}
+  part=${src##*[!0-9]}
+  [ -b "$disk" ] || return 0
+  command -v growpart >/dev/null || return 0
+  sudo growpart "$disk" "$part" >/dev/null 2>&1 || true
+  sudo resize2fs "$src" >/dev/null 2>&1 || true
+}
+
+ensure_swap() {
+  local f=$CACHE/swap
+  mkdir -p "$CACHE"
+  if [ ! -e "$f" ]; then
+    fallocate -l "${SWAP_GB}G" "$f" 2>/dev/null ||
+      dd if=/dev/zero of="$f" bs=1M count=$((SWAP_GB * 1024)) status=none
+    chmod 600 "$f"; sudo chown 0:0 "$f"   # mkswap refuses a user-owned file
+    sudo mkswap "$f" >/dev/null
+  fi
+  swapon --show=NAME --noheadings | grep -qx "$f" || sudo swapon "$f" 2>/dev/null || true
+}
+
+install_deps() {
+  [ -x "$HOME/.deps-installed" ] && return
+  # A fresh image runs unattended-upgrades at boot and holds the dpkg lock.
+  sudo apt-get -o DPkg::Lock::Timeout=900 update
+  sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y \
+    bc bison build-essential ccache curl flex g++-multilib gcc-multilib git \
+    git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32z1-dev libelf-dev \
+    liblz4-tool libssl-dev libxml2 libxml2-utils lzop rsync schedtool \
+    squashfs-tools xsltproc zip zlib1g-dev tmux openjdk-21-jdk-headless python3
+  mkdir -p "$HOME/bin"
+  curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+  chmod +x "$HOME/bin/repo"
+  grep -q 'HOME/bin' "$HOME/.profile" || echo 'export PATH="$HOME/bin:$PATH"' >> "$HOME/.profile"
+  touch "$HOME/.deps-installed"
+}
+
+# out/ is 135 GB (112 GB of it Soong intermediates) and the tree plus .repo is
+# another 230 GB: on one 369 GB disk a clean build dies at 93% with "No space
+# left on device" while add_img_to_target_files stages target_files. Keep out/
+# on the second device. The move itself is a one-off (mv + bind mount); this
+# only re-establishes the mount, because a reboot drops it while the data stays
+# on the cache disk.
+ensure_out_on_cache() {
+  local out=$SRC/out cache_out=$CACHE/out
+  [ "$CACHE" = "$BUILD/cache" ] && return 0     # no second disk to move onto
+  mountpoint -q "$CACHE" || return 0
+  [ -d "$cache_out" ] || return 0                # nothing migrated yet
+  mountpoint -q "$out" && return 0               # already bound
+  if [ -d "$out" ] && [ -n "$(ls -A "$out" 2>/dev/null)" ]; then
+    echo "WARN: $out is not empty and $cache_out exists; leaving it alone" >&2
+    return 0
+  fi
+  sudo mkdir -p "$out"
+  sudo mount --bind "$cache_out" "$out"
+  echo "out/ on $CACHE ($(df -h --output=avail "$out" | tail -1 | tr -d ' ') free) -- one disk cannot hold tree + out/"
+}
+
+# One place for both tools: install on first use, no-op afterwards.
+install_gh() {
+  command -v gh >/dev/null && return
+  if ! sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 \
+       install -y gh >/dev/null 2>&1; then
+    local v; v=$(curl -fsSL https://api.github.com/repos/cli/cli/releases/latest |
+      sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p')
+    ( cd /tmp && curl -fsSL -o gh.tgz \
+        "https://github.com/cli/cli/releases/download/v$v/gh_${v}_linux_amd64.tar.gz" &&
+      tar xzf gh.tgz && sudo install -m755 gh_*/bin/gh /usr/local/bin/gh )
+  fi
+}
+
+release_notes() {
+  # Auto-detect every variant actually present in $ZIPS, version/patch metadata
+  # from build.prop, and changelog (tag date -> zip date -> latest section -> git log).
+  local vlist=() variants="" changes="" prop="" ver="13.2" android_rel="17" sec_patch=""
+  ls "$ZIPS"/crDroid-doha-*.zip 2>/dev/null | grep -v -- -debloat | grep -v -- -vanilla | grep -vq -- -adbkey && vlist+=(standard)
+  ls "$ZIPS"/*-debloat.zip 2>/dev/null | grep -vq -- -adbkey && vlist+=(debloat)
+  ls "$ZIPS"/*-vanilla.zip 2>/dev/null | grep -vq -- -adbkey && vlist+=(vanilla)
+  [ ${#vlist[@]} -gt 0 ] && variants=$(IFS=' + '; echo "${vlist[*]}") || variants="standard"
+  for c in "$HOME/build.prop.standard" "$HOME/build.prop.debloat" "$HOME/build.prop.vanilla"            "$SRC/out/target/product/amogus_doha/system/build.prop"; do
+    [ -s "$c" ] && prop=$c && break
+  done
+  if [ -n "$prop" ]; then
+    ver=$(sed -n 's/^ro.crdroid.version=//p; s/^ro.cm.version=//p' "$prop" | head -1)
+    android_rel=$(sed -n 's/^ro.build.version.release=//p' "$prop" | head -1)
+    sec_patch=$(sed -n 's/^ro.build.version.security_patch=//p' "$prop" | head -1)
+    ver=${ver:-13.2}; android_rel=${android_rel:-17}
+  fi
+  local day=${TAG#crdroid-} zip_day=""
+  day=${day:0:4}-${day:4:2}-${day:6:2}
+  zip_day=$(ls "$ZIPS"/crDroid-doha-*.zip 2>/dev/null | sed -n 's/.*crDroid-doha-\([0-9]\{8\}\).*/\1/p' | sort -u | tail -1)
+  [ -n "$zip_day" ] && zip_day=${zip_day:0:4}-${zip_day:4:2}-${zip_day:6:2}
+  if [ -f "$MANIFEST/CHANGELOG.md" ]; then
+    for try_day in "$day" "$zip_day"; do
+      [ -n "$try_day" ] || continue
+      changes=$(awk -v h="## $try_day" '
+        $0 ~ "^"h"( |$)" { f=1; next }
+        f && /^## / { exit }
+        f { print }
+      ' "$MANIFEST/CHANGELOG.md")
+      [ -n "$changes" ] && break
+    done
+    # Fallback: pick the newest (top) ## YYYY-MM-DD section if date drifted
+    if [ -z "$changes" ]; then
+      changes=$(awk '
+        /^## [0-9]{4}-[0-9]{2}-[0-9]{2}/ { if (f) exit; f=1; next }
+        f && /^## / { exit }
+        f { print }
+      ' "$MANIFEST/CHANGELOG.md")
+    fi
+  fi
+  if [ -z "$changes" ]; then
+    changes=$(git -C "$MANIFEST" log -n 10 --pretty='- %s (`%h`)' 2>/dev/null || true)
+  fi
+  local meta_line="**Variants:** $variants · **branch:** $BRANCH · **manifest:** $(git -C "$MANIFEST" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  [ -n "$sec_patch" ] && meta_line="$meta_line · **security patch:** $sec_patch"
+  local fs_note gapps_note
+  if [ "$BRANCH" = "erofs" ]; then
+    local ng_name
+    ng_name=$(sed -n 's/.*from \(NikGapps-[^ ]*\.zip\).*/\1/p' "$SRC/vendor/nikgapps/nikgapps.mk" 2>/dev/null | head -1)
+    fs_note="All 3 variants use **EROFS** for \`/system\` and \`/vendor\`: Standard (baked NikGapps), Debloat (baked NikGapps), and Vanilla (no GApps)."
+    gapps_note="**Standard** and **Debloat** already include official crDroid NikGapps (\`${ng_name:-NikGapps-crdroid-official-arm64}\`) baked into EROFS \`/system\`—do **not** sideload GApps on top. **Vanilla** ships no Google apps."
+  else
+    fs_note="Each zip has its own images (\`crDroid-doha-*-boot.img\` for Standard, \`crDroid-doha-*-debloat-boot.img\` for Debloat)."
+    gapps_note="No Google apps included. Sideload crDroid's official Android 17 NikGapps (or MindTheGapps 17.0.0 arm64) right after the ROM in the same recovery session."
+  fi
+  cat <<EOF
+crDroid $ver (Android $android_rel) for the Motorola Moto G8 Plus — device \`doha\`, tree \`amogus_doha\`.
+Maintained by **Ishwar Chandra** ([@ishwar-chandra](https://github.com/ishwar-chandra)).
+
+$meta_line
+
+## What's new
+
+${changes:-See the repository CHANGELOG.md for this build.}
+
+## Flash it
+
+The phone is A/B and recovery lives inside \`boot\`. $fs_note
+
+1. Unlock the bootloader. From stock or another ROM, flash the images of this release:
+   \`\`\`
+   fastboot flash boot  crDroid-doha-*-boot.img
+   fastboot flash dtbo  crDroid-doha-*-dtbo.img
+   fastboot flash vbmeta crDroid-doha-*-vbmeta.img   # only if verification complains
+   \`\`\`
+2. Boot to recovery (power + volume down → Recovery).
+3. **Factory reset → Format data** when coming from another ROM or switching variants.
+4. **Apply update → Apply from ADB**, then \`adb sideload crDroid-doha-*.zip\`.
+5. Reboot. First boot takes several minutes; the second is normal.
+
+## Google apps
+
+$gapps_note
+
+## Checksums
+
+\`sha256sum -c crDroid-doha-*.sha256sum\`
+
+Tested items, known issues and the untested checklist: see the repository README ("Status") and
+docs/BUGREPORT.md. Do not flash a zip from a different variant over this one without wiping data.
+EOF
+}
+
+# Only this variant's artifacts, and never a test build: a release must not
+# contain an -adbkey zip (it trusts the builder's key) or the other variant.
+release_assets() {
+  local f base
+  for f in "$ZIPS"/*; do
+    [ -e "$f" ] || continue
+    base=${f##*/}
+    # One release holds every variant built into ZIP_DIR (standard and
+    # -debloat), each with its own zip, images and sha256sum. Test builds are
+    # still excluded: they trust the builder's adb key.
+    case $base in *-adbkey*) continue ;; esac
+    echo "$f"
+  done
+}
+
+case "$MODE" in
+
+setup)  install_deps
+        grow_root
+        mkdir -p "$SRC" "$ZIPS" "$CCACHE"
+        ensure_swap
+        ensure_out_on_cache
+        [ -d "$MANIFEST/.git" ] || git clone -b "$BRANCH" "$REPO" "$MANIFEST"
+        echo "setup done: $(nproc) cpus, $(free -g | awk 'NR==2{print $2}') GiB RAM, swap $(swapon --show=SIZE --noheadings | tr -d ' ')" ;;
+
+build)
+        ADB_KEY_BUILD=${1:-0}
+        # Feed baked into this build (build.sh's OTA_CHANNEL): handed in by a
+        # normal `build`, derived from the variant when auto-finish starts it.
+        CHANNEL=${2:-}
+        SKIP_SYNC_BUILD=${3:-${SKIP_SYNC:-0}}
+        [ -n "$CHANNEL" ] || {
+          if [ "$DEBLOAT_BUILD" = 1 ]; then CHANNEL=debloat; else CHANNEL=standard; fi
+        }
+        case $CHANNEL in vanilla|standard|debloat|test) ;;
+          *) echo "bad OTA channel: $CHANNEL" >&2; exit 1 ;; esac
+        WITH_GAPPS_BUILD=$([ "$CHANNEL" = vanilla ] && echo 0 || echo 1)
+        # `finish`/`ota` default to this, so a manual run cannot publish a test
+        # build into standard just because it did not repeat OTA_CHANNEL.
+        printf '%s\n' "$CHANNEL" > "$HOME/build.channel"
+        ensure_out_on_cache
+        # The VM builds from its own clone of this recipe, so a change that was
+        # not pushed never reaches it. Pull the branch first and say which
+        # commit is being built; the caller checks for uncommitted work.
+        if [ -d "$MANIFEST/.git" ]; then
+          if git -C "$MANIFEST" fetch -q origin "$BRANCH" 2>/dev/null &&
+             git -C "$MANIFEST" checkout -q -B "$BRANCH" FETCH_HEAD 2>/dev/null; then
+            echo "manifest: $(git -C "$MANIFEST" log -1 --format='%h %s')"
+          else
+            echo "manifest: fetch/reset failed, building the clone as it is" >&2
+          fi
+        fi
+        cat > "$HOME/run-build.sh" <<'EOS'
+#!/bin/bash
+# Started by tools/cloud.sh inside tmux; records the exit code for
+# `finish`, whatever happens.
+set -o pipefail
+BUILD=/mnt/build
+# One disk holds the tree, out/, ccache and swap.
+CACHE=$([ -b /dev/nvme0n2 ] && echo /mnt/cache || echo "$BUILD/cache")
+export PATH="$HOME/bin:$PATH"
+export CCACHE_DIR="$CACHE/ccache" ZIP_DIR="$BUILD/zips" TMPDIR="$BUILD/tmp"
+mkdir -p "$TMPDIR"
+export JOBS=${JOBS:-$(nproc)} VARIANT=${VARIANT:-userdebug}
+export REPO_DEPTH="${REPO_DEPTH:-}"
+# SYNC_JOBS can arrive as the literal word "nproc", which repo -j rejects,
+# so resolve it here where nproc means this machine.
+case "${SYNC_JOBS:-nproc}" in nproc|"") SYNC_JOBS=$(nproc) ;; esac
+export SYNC_JOBS
+# The swap device does not survive a reboot even though the file does.
+swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$CACHE/swap" ||
+  sudo swapon "$CACHE/swap" 2>/dev/null || true
+if [ "${DOHA_LOCK_HELD:-0}" != 1 ]; then
+  exec 9>/tmp/doha-build.lock
+  if ! flock -n 9; then
+    echo "ERROR: another build or pipeline already holds /tmp/doha-build.lock" >&2
+    echo 99 > "$HOME/build.exit"
+    exit 99
+  fi
+fi
+cd "$BUILD/manifest" || exit 90
+rm -f "$HOME/build.exit"
+./build.sh "$BUILD/src"; code=$?
+echo "$code" > "$HOME/build.exit"
+echo "--- build.sh exited $code ---"
+EOS
+        chmod +x "$HOME/run-build.sh"
+        tmux kill-session -t "$SESSION" 2>/dev/null || true
+        # Killing the session is not always enough for repo, which keeps its
+        # own process tree; a leftover sync would fight the new one. repo
+        # resumes where it stopped.
+        pkill -f "repo/main.py" 2>/dev/null || true
+        sleep 2; rm -f "$EXIT"
+        # ADB_KEY builds need the public key on the VM; build.sh does the rest
+        # (vendor/extra/product.mk, adb_keys in recovery+product).
+        adb_env=
+        [ "$ADB_KEY_BUILD" = 1 ] && adb_env="ADB_KEY='$HOME/adbkey.pub' "
+        tmux new-session -d -s "$SESSION" \
+          "$adb_env DOHA_LOCK_HELD='${DOHA_LOCK_HELD:-0}' SKIP_SYNC='$SKIP_SYNC_BUILD' VARIANT='$VARIANT' DEBLOAT='$DEBLOAT_BUILD' WITH_GAPPS='$WITH_GAPPS_BUILD' OTA_CHANNEL='$CHANNEL' SYNC_JOBS='$SYNC_JOBS' JOBS='$JOBS_BUILD' REPO_DEPTH='$REPO_DEPTH' '$HOME/run-build.sh' 2>&1 | tee '$LOG'"
+        sleep 3; tmux ls
+        echo "started in tmux '$SESSION'; log: $LOG" ;;
+
+state)  [ -f "$EXIT" ] && echo "finished exit=$(cat "$EXIT")" || echo "no exit file yet"
+        tmux ls 2>/dev/null || echo "no tmux session"
+        tail -n 3 "$LOG" 2>/dev/null || true ;;
+
+verify) fail=0 newest="" latest_zip="" base=""
+        # Never verify a test build: an -adbkey zip trusts the builder's key.
+        latest_zip=$(ls -t "$ZIPS"/crDroid-doha-*.zip 2>/dev/null |
+                     grep -v -e '-adbkey' | head -1)
+        [ -n "$latest_zip" ] || { echo "no releaseable crDroid-doha-*.zip in $ZIPS"; fail=1; }
+        base=${latest_zip%.zip}
+        for f in boot dtbo vbmeta; do
+          [ -e "$base-$f.img" ] || [ -e "$ZIPS/$f.img" ] ||
+            { echo "missing $f.img for $(basename "${latest_zip:-zip}")"; fail=1; }
+        done
+        # Both variants share the image names, so an older sum can no longer
+        # match once the other variant is built into the same directory. Only
+        # the newest set (the one about to ship) decides pass/fail.
+        newest=$(ls -t "$ZIPS"/*.sha256sum 2>/dev/null | head -1)
+        for s in "$ZIPS"/*.sha256sum; do
+          [ -e "$s" ] || continue
+          if ( cd "$ZIPS" && sha256sum -c "$(basename "$s")" >/dev/null ); then
+            echo "checksums ok: $(basename "${s%.sha256sum}")"
+          elif [ "$s" = "$newest" ]; then
+            echo "FAIL: $(basename "$s") does not match its files" >&2
+            fail=1
+          else
+            echo "WARN: $(basename "$s") is superseded (images are shared between variants)" >&2
+          fi
+        done
+        [ "$fail" = 0 ] && echo "artifacts ok: $(ls "$ZIPS" | tr '\n' ' ')"
+        exit "$fail" ;;
+
+release) TAG=${1:?release needs a tag} GH_REPO=${2:?release needs owner/repo}
+         install_gh
+         [ -s "$HOME/.gh_token" ] || { echo "no ~/.gh_token on the VM" >&2; exit 1; }
+         export GH_TOKEN=$(cat "$HOME/.gh_token")
+         mapfile -t assets < <(release_assets)
+         [ ${#assets[@]} -gt 0 ] || { echo "no assets for $TAG in $ZIPS" >&2; exit 1; }
+         echo "assets: ${assets[*]}"
+         # One tag carries every variant, and the variants are built one after
+         # the other, so the second `release` for a date must add its files to
+         # the tag that the first one created instead of failing on it.
+         if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+           gh release upload "$TAG" "${assets[@]}" --clobber --repo "$GH_REPO"
+           gh release edit "$TAG" --notes "$(release_notes)" --repo "$GH_REPO"
+           echo "updated $TAG on $GH_REPO ($(ls "$ZIPS" | grep -c '\.zip$') zips)"
+         else
+           gh release create "$TAG" --repo "$GH_REPO" --target "$BRANCH" --title "$TAG" \
+              --notes "$(release_notes)" "${assets[@]}" && rm -f "$HOME/.gh_token"
+           echo "published $TAG to $GH_REPO"
+         fi ;;
+
+ota)  TAG=${1:?usage: ota <tag> <owner/repo> [--dry-run]}
+      OTA_REPO=${2:?usage: ota <tag> <owner/repo> [--dry-run]}
+      OTA_DRY=${3:-}
+      GH_REPO=${4:-}
+      # `finish` passes the variant explicitly. A manual `ota` call on a VM
+      # falls back to the DEBLOAT_BUILD fixed argument, then to standard.
+      channel=${5:-}
+      [ -n "$channel" ] || {
+        if [ "${DEBLOAT_BUILD:-0}" = 1 ]; then channel=debloat; else channel=standard; fi
+      }
+      case $channel in vanilla|standard|debloat|test) ;; *) echo "bad OTA channel: $channel" >&2; exit 1 ;; esac
+      # A run that publishes both variants at once builds them one after the other,
+      # so $SRC/out only holds the last variant's props. auto-finish saves each
+      # variant's build.prop as ~/build.prop.<channel> right after its build.
+      prop=""
+      for c in "$HOME/build.prop.$channel" \
+               "$SRC/out/target/product/amogus_doha/system/build.prop" \
+               "$SRC/out/target/product/amogus_doha/obj/ETC/system_build_prop_intermediates/build.prop"; do
+        [ -s "$c" ] && prop=$c && break
+      done
+      [ -n "$prop" ] || { echo "no build.prop yet: the build has not packaged" >&2; exit 1; }
+      if [ "$channel" = debloat ]; then
+        zip=$(ls "$ZIPS"/*-debloat.zip 2>/dev/null | grep -v -- -adbkey | head -1)
+      elif [ "$channel" = vanilla ]; then
+        zip=$(ls "$ZIPS"/*-vanilla.zip 2>/dev/null | grep -v -- -adbkey | head -1)
+      else
+        zip=$(ls "$ZIPS"/*.zip 2>/dev/null | grep -v -- -debloat | grep -v -- -vanilla | grep -v -- -adbkey | tail -1)
+      fi
+      [ -n "$zip" ] || { echo "no $channel zip in $ZIPS" >&2; exit 1; }
+      dt=$(sed -n 's/^ro.build.date.utc=//p' "$prop" | head -1)
+      rtype=$(sed -n 's/^ro.build.type=//p' "$prop" | head -1)
+      ver=$(sed -n 's/^ro.cm.version=//p' "$prop" | head -1)
+      [ -n "$ver" ] || ver=$(sed -n 's/^ro.crdroid.version=//p' "$prop" | head -1)
+      patch=$(sed -n 's/^ro.build.version.security_patch=//p' "$prop" | head -1)
+      sdk=$(sed -n 's/^ro.build.version.sdk=//p' "$prop" | head -1)
+      base=$(basename "$zip")
+      sha256=$(sha256sum "$zip" | cut -d' ' -f1)
+      size=$(stat -c %s "$zip")
+      # crDroid/Lineage 17 Updater schema: download/timestamp/sha256/buildtype/
+      # os_sdk_level. The old datetime/id/url/romtype shape fails JSON parsing.
+      body=$(printf '{\n  "response": [\n    {\n      "filename": "%s",\n      "download": "https://github.com/%s/releases/download/%s/%s",\n      "timestamp": %s,\n      "sha256": "%s",\n      "size": %s,\n      "version": "%s",\n      "buildtype": "%s",\n      "os_patch_level": "%s",\n      "os_sdk_level": %s\n    }\n  ]\n}\n' \
+             "$base" "$GH_REPO" "$TAG" "$base" "${dt:-0}" "$sha256" "$size" "${ver:-13.2}" \
+             "${rtype:-userdebug}" "${patch:-}" "${sdk:-37}")
+      if [ "$OTA_DRY" = --dry-run ]; then printf '%s\n' "$body"; exit 0; fi
+      [ -s "$HOME/.gh_token" ] || { echo "no ~/.gh_token on the VM" >&2; exit 1; }
+      token=$(cat "$HOME/.gh_token")
+      ota_branch=${6:-$BRANCH}
+      api="https://api.github.com/repos/$OTA_REPO/contents/ota/$channel/doha.json"
+      sha=$(curl -fsS -H "Authorization: Bearer $token" "$api?ref=$ota_branch" 2>/dev/null \
+              | sed -n 's/.*"sha": "\([^"]*\)".*/\1/p' | head -1)
+      curl -fsS -X PUT -H "Authorization: Bearer $token" \
+        -H "Accept: application/vnd.github+json" \
+        -d "$(python3 -c 'import base64,json,sys
+body,tag,sha,branch=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]
+d={"message":"ota: "+tag,"content":base64.b64encode(body.encode()).decode(),"branch":branch}
+if sha: d["sha"]=sha
+print(json.dumps(d))' "$body" "$TAG" "$sha" "$ota_branch")" \
+        "$api" >/dev/null
+      # Also publish ota/$channel/doha_changelog.txt from CHANGELOG.md when present.
+      cl_body=$(release_notes 2>/dev/null || true)
+      if [ -n "$cl_body" ]; then
+        cl_api="https://api.github.com/repos/$OTA_REPO/contents/ota/$channel/doha_changelog.txt"
+        cl_sha=$(curl -fsS -H "Authorization: Bearer $token" "$cl_api?ref=$ota_branch" 2>/dev/null \
+                   | sed -n 's/.*"sha": "\([^"]*\)".*/\1/p' | head -1)
+        curl -fsS -X PUT -H "Authorization: Bearer $token" \
+          -H "Accept: application/vnd.github+json" \
+          -d "$(python3 -c 'import base64,json,sys
+body,tag,sha,branch=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]
+d={"message":"ota: changelog "+tag,"content":base64.b64encode(body.encode()).decode(),"branch":branch}
+if sha: d["sha"]=sha
+print(json.dumps(d))' "$cl_body" "$TAG" "$cl_sha" "$ota_branch")" \
+          "$cl_api" >/dev/null || true
+      fi
+      rm -f "$HOME/.gh_token"
+      echo "published ota/$channel/doha.json to $OTA_REPO ($ota_branch)" ;;
+
+*) echo "unknown mode: $MODE" >&2; exit 1 ;;
+esac
+REMOTE
+}
+
+# create/delete never log in (and create is the first call on a fresh VM, so
+# there is no metadata to read yet); everything that talks to the VM does.
+case "${1:-}" in
+  setup|build|state|stop|verify|release|ota|att|logs|ssh|ssh-warm|fetch|finish|auto-finish|delete|pipeline|pipeline-logs|pipeline-stop)
+    resolve_instance; resolve_vuser ;;
+  create|build-both|validate|backup-auth|backup|restore|backup-status|backup-reset|-h|--help|help|'')
+    # create/build-both may run on a fresh project, so default name and zone.
+    NAME=${NAME:-crdroid-build}
+    ZONE=${ZONE:-asia-south1-a} ;;
+esac
+
+case "${1:-}" in
+create)
+  ssh_mux_close
+  extra=()
+  [ "$HOURS" != 0 ] && extra=(--max-run-duration="$((HOURS * 3600))s" --instance-termination-action=DELETE)
+  case "${SSD_COUNT:-0}" in
+    0|2|4|8|16|24) ;;
+    *) echo "SSD_COUNT=${SSD_COUNT:-0} is not allowed: GCP takes 0, 2, 4, 8, 16 or 24 local SSDs." >&2
+       exit 1 ;;
+  esac
+  ssd=()
+  if [ "$DISK_MODE" = local ]; then
+    for _ in $(seq 1 "${SSD_COUNT:-0}"); do ssd+=(--local-ssd interface=nvme,size=375gb); done
+  fi
+  # Fail before the create with a readable reason: a 16-vCPU machine on a
+  # 12-vCPU global quota costs nothing to attempt but confuses the log.
+  want=$(gcloud_ compute machine-types describe "$SYNC_MACHINE" --format='value(guestCpus)' 2>/dev/null || echo "")
+  have=$(gcloud_ compute project-info describe --format='value(quotas[metric=CPUS_ALL_REGIONS].limit)' 2>/dev/null || echo "")
+  echo "cpus: $SYNC_MACHINE wants ${want:-?}, project CPUS_ALL_REGIONS is ${have:-?}"
+  if [ -n "$want" ] && [ -n "$have" ] && awk "BEGIN{exit !($want > $have)}"; then
+    echo "refusing: $SYNC_MACHINE needs $want vCPUs but CPUS_ALL_REGIONS is $have." >&2
+    echo "Either request a quota increase, or MACHINE=n2-custom-${have%.*}-49152." >&2
+    exit 1
+  fi
+  case "$DISK_TYPE" in
+    pd-ssd|pd-balanced)
+      disk_gb=${DISK%GB}
+      case "$disk_gb" in
+        ''|*[!0-9]*) ;;
+        *)
+          ssd_have=$(gcloud compute regions describe "${ZONE%-*}" --project "$PROJECT" \
+            --format='value(quotas[metric=SSD_TOTAL_GB].limit)' 2>/dev/null || echo "")
+          echo "ssd: ${DISK} $DISK_TYPE wants ${disk_gb} GB, regional SSD_TOTAL_GB is ${ssd_have:-?}"
+          if [ -n "$ssd_have" ] && awk "BEGIN{exit !($disk_gb > $ssd_have)}"; then
+            echo "refusing: ${DISK} does not fit SSD_TOTAL_GB=${ssd_have}." >&2
+            echo "Use DISK_TYPE=pd-standard, a smaller DISK, or raise the SSD quota." >&2
+            exit 1
+          fi ;;
+      esac ;;
+  esac
+  gcloud_ compute instances create "$NAME" \
+    --machine-type "$SYNC_MACHINE" \
+    --labels=doha-build=1 \
+    --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud \
+    --boot-disk-size "$DISK" --boot-disk-type "$DISK_TYPE" \
+    "${ssd[@]}" \
+    --boot-disk-auto-delete \
+    "${extra[@]}" --scopes cloud-platform
+  if [ "$DISK_MODE" = pd ]; then
+    # A data disk has no pair rule: exactly the size asked for, and it can outlive
+    # the instance (DATA_DISK_KEEP=1) so a later VM resumes without a re-sync.
+    gcloud_ compute disks create "$NAME-data" --size "${DATA_DISK_GB}GB" --type "$DATA_DISK_TYPE"
+    gcloud_ compute instances attach-disk "$NAME" --disk "$NAME-data" \
+      --device-name data --mode rw
+    if [ "${DATA_DISK_KEEP:-0}" = 1 ]; then
+      gcloud_ compute instances set-disk-auto-delete "$NAME" --device-name data --no-auto-delete
+    else
+      gcloud_ compute instances set-disk-auto-delete "$NAME" --device-name data --auto-delete
+    fi
+    echo "Created $NAME ($SYNC_MACHINE, ${DATA_DISK_GB} GB $DATA_DISK_TYPE at /mnt/build). Next: setup, build, finish"
+  else
+    if [ "${SSD_COUNT:-0}" = 0 ]; then
+      echo "Created $NAME ($SYNC_MACHINE, one $DISK $DISK_TYPE disk). Next: setup, build, finish"
+    else
+      echo "Created $NAME ($SYNC_MACHINE, ${SSD_COUNT}x 375 GB NVMe). Next: setup, build, finish"
+    fi
+  fi ;;
+
+gh-check)
+  tok=$(resolve_token) || exit 1
+  echo "token: ${tok:0:6}...${tok: -4} (${#tok} chars)"
+  api=https://api.github.com
+  hdr=(-H "Authorization: Bearer $tok" -H "Accept: application/vnd.github+json")
+  body=$(mktemp); trap 'rm -f "$body"' EXIT
+  code=$(curl -sS -o "$body" -w '%{http_code}' "${hdr[@]}" "$api/repos/$GH_REPO")
+  [ "$code" = 200 ] || { echo "FAIL: GET /repos/$GH_REPO -> $code"; sed -n 's/.*"message": *"\([^"]*\)".*/  \1/p' "$body"; exit 1; }
+  python3 - "$body" "$GH_REPO" <<'PY' || { echo "FAIL: token needs Contents: Read and write"; exit 1; }
+import json, sys
+d = json.load(open(sys.argv[1])); p = d.get('permissions', {})
+print(f"repo: {sys.argv[2]} (default branch {d.get('default_branch')}, private={d.get('private')})")
+print(f"token permissions: push={p.get('push')} admin={p.get('admin')}")
+sys.exit(0 if p.get('push') else 1)
+PY
+  tcode=$(curl -sS -o /dev/null -w '%{http_code}' "${hdr[@]}" "$api/repos/$GH_REPO/releases/tags/$TAG")
+  case $tcode in
+    404) echo "ok: tag $TAG free" ;;
+    200) echo "NOTE: a release for $TAG exists -- set TAG=... for a new one" ;;
+    *)   echo "WARN: tag check returned $tcode" ;;
+  esac
+  echo "gh-check passed" ;;
+
+gh-set)
+  # Save a new GitHub PAT to $TOKEN_FILE (0600) and verify it via gh-check.
+  mkdir -p "$(dirname "$TOKEN_FILE")"
+  chmod 700 "$(dirname "$TOKEN_FILE")" 2>/dev/null || true
+  if [ -n "${1:-}" ] && [ "$1" = "gh-set" ] && [ -n "${2:-}" ]; then
+    tok=$2
+  else
+    read -rsp "Paste new GitHub PAT (input hidden): " tok; echo
+  fi
+  tok=$(printf '%s' "$tok" | tr -d '\n[:space:]')
+  [ -n "$tok" ] || { echo "gh-set: empty token, aborted" >&2; exit 1; }
+  umask 077
+  printf '%s' "$tok" > "$TOKEN_FILE"
+  chmod 600 "$TOKEN_FILE"
+  echo "Saved token to $TOKEN_FILE (0600). Verifying..."
+  exec "$0" gh-check ;;
+
+release)  publish_release ;;
+ota)
+  # Writes the feed entry, so the ROM's Updater finds this release. Runs after
+  # the release exists: the JSON points at its download URL.
+  printf '%s' "$(resolve_token)" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.gh_token'
+  remote_exec ota "${TAG:-}" "$OTA_REPO" "${OTA_DRY:-}" "$GH_REPO" "$(channel_for_vm)" "$OTA_BRANCH" ;;
+promote)
+  # Promote the artifact already tested on the test channel: the exact zip the
+  # test feed points at becomes the standard one, with no rebuild. Refuses a
+  # debloat/adbkey artifact, a tag mismatch, or a build that is not newer than
+  # what standard already advertises.
+  PTAG=${2:-${TAG:-}}
+  case $PTAG in -*|'') echo "usage: promote <tag> [--dry-run]" >&2; exit 1 ;; esac
+  PDRY=${3:-}
+  case $PDRY in ''|--dry-run) ;; *) echo "usage: promote <tag> [--dry-run]" >&2; exit 1 ;; esac
+  tok=$(resolve_token) || exit 1
+  api="https://api.github.com/repos/$OTA_REPO/contents/ota"
+  hdr=(-H "Authorization: Bearer $tok" -H "Accept: application/vnd.github+json")
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+  code=$(curl -sS -o "$tmp/test.json" -w '%{http_code}' "${hdr[@]}" "$api/test/doha.json?ref=$OTA_BRANCH")
+  [ "$code" = 200 ] || { echo "promote: no ota/test/doha.json in $OTA_REPO ($OTA_BRANCH, HTTP $code)" >&2; exit 1; }
+  scode=$(curl -sS -o "$tmp/std.json" -w '%{http_code}' "${hdr[@]}" "$api/standard/doha.json?ref=$OTA_BRANCH")
+  case $scode in
+    200) ;;
+    404) rm -f "$tmp/std.json" ;;
+    *) echo "promote: GET standard/doha.json -> $scode" >&2; exit 1 ;;
+  esac
+  python3 - "$tmp/test.json" "$tmp/std.json" "$PTAG" "$tmp/body.b64" "$tmp/meta" "$tmp/stdsha" <<'PY'
+import base64, json, sys
+testp, stdp, tag, body_out, meta_out, sha_out = sys.argv[1:7]
+d = json.load(open(testp))
+body = json.loads(base64.b64decode(d["content"]))
+u = body["response"][0]
+name, ts, url = u["filename"], int(u["timestamp"]), u["download"]
+if f"/download/{tag}/" not in url:
+    sys.exit(f"promote: test feed points at {url}, not tag {tag}")
+if "-debloat" in name or "-adbkey" in name:
+    sys.exit(f"promote: refusing {name}: not a standard artifact")
+stdsha = ""
+try:
+    s = json.load(open(stdp))
+except FileNotFoundError:
+    pass
+else:
+    old = json.loads(base64.b64decode(s["content"]))["response"][0]
+    ots = int(old["timestamp"])
+    if ots > ts:
+        sys.exit(f"promote: standard already offers a newer build ({old['filename']})")
+    if ots == ts:
+        if old["filename"] == name:
+            sys.exit(f"promote: {name} is already the standard build")
+        sys.exit(f"promote: standard already has a build with timestamp {ts}")
+    stdsha = s["sha"]
+open(body_out, "w").write(base64.b64encode(json.dumps(body).encode()).decode())
+open(meta_out, "w").write(f"{name} {ts}")
+open(sha_out, "w").write(stdsha)
+print(f"promote: {name} (timestamp {ts})")
+PY
+  if [ "$PDRY" = --dry-run ]; then
+    python3 -c 'import base64,sys; print(base64.b64decode(open(sys.argv[1]).read()).decode())' "$tmp/body.b64"
+    exit 0
+  fi
+  python3 - "$tmp/body.b64" "$PTAG" "$(cat "$tmp/stdsha")" "$OTA_BRANCH" > "$tmp/put.json" <<'PY'
+import json, sys
+b64, tag, sha, branch = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+d = {"message": f"ota: promote {tag} to standard", "content": open(b64).read().strip(), "branch": branch}
+if sha:
+    d["sha"] = sha
+print(json.dumps(d))
+PY
+  curl -fsS -X PUT "${hdr[@]}" -d @"$tmp/put.json" "$api/standard/doha.json" >/dev/null
+  echo "promoted $(cat "$tmp/meta") to ota/standard/doha.json ($OTA_BRANCH)" ;;
+finish)
+  echo "waiting for the build (hours; Ctrl-C is safe, the build keeps running)"
+  while [ -z "$(gcloud_ compute ssh "$VM" --command "cat \$HOME/build.exit 2>/dev/null || true" 2>/dev/null | tr -d '[:space:]')" ]; do
+    sleep 60
+  done
+  code=$(gcloud_ compute ssh "$VM" --command "cat \$HOME/build.exit" | tr -d '[:space:]')
+  echo "build.sh exited $code"
+  [ "$code" = 0 ] || { echo "build failed: VM kept, log at $VM:~/build.log" >&2; exit 1; }
+  remote_exec verify
+  [ "${NO_RELEASE:-0}" = 1 ] || publish_release
+  if [ "${NO_OTA:-0}" != 1 ] && [ "${NO_RELEASE:-0}" != 1 ]; then
+    # The feed entry points at the release URL, so it has to come after it.
+    printf '%s' "$(resolve_token)" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.gh_token'
+    if ! remote_exec ota "${TAG:-}" "$OTA_REPO" "" "$GH_REPO" "$(channel_for_vm)" "$OTA_BRANCH"; then
+      echo "OTA feed not updated: check $OTA_REPO and token write access." >&2
+      echo "VM kept: fix the feed/token and rerun 'tools/cloud.sh finish'." >&2
+      exit 1
+    fi
+  fi
+  # Snapshot the tree/out/ccache to Drive before the VM is deleted, so the
+  # next Spot VM restores instead of re-syncing. BACKUP=0 skips it; NO_DELETE
+  # already implies keeping the VM.
+  if [ "${NO_DELETE:-0}" != 1 ] && [ "${BACKUP:-1}" = 1 ]; then
+    echo "backing up the build tree to Drive before deleting $NAME"
+    BACKUP_WAIT=1 "$0" backup || {
+      echo "backup could not start; VM kept (set BACKUP=0 to delete anyway)" >&2
+      exit 1
+    }
+    while :; do
+      b=$(gcloud_ compute ssh "$VM" --command "cat \$HOME/backup.exit 2>/dev/null || true" 2>/dev/null | tr -d '[:space:]')
+      [ -n "$b" ] && break
+      sleep 60
+    done
+    [ "$b" = 0 ] || { echo "backup failed (backup.exit=$b); VM kept" >&2; exit 1; }
+    echo "backup complete"
+  fi
+  [ "${NO_DELETE:-0}" = 1 ] && echo "NO_DELETE=1: $NAME left running" || delete_instance ;;
+
+build)
+  guard_vm_idle build
+  # The VM builds from its own clone of this repo: anything uncommitted or
+  # unpushed simply will not be there, which has bitten this project before.
+  if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+    echo "WARN: $ROOT has uncommitted changes; the VM builds origin/$BRANCH only" >&2
+  fi
+  if [ -n "$(git -C "$ROOT" log --oneline "origin/$BRANCH..HEAD" 2>/dev/null)" ]; then
+    echo "WARN: local commits are not pushed to origin/$BRANCH; the VM will not see them" >&2
+  fi
+  # ADB_KEY is a path on *this* machine; the VM needs the key itself. Its
+  # content is validated here so a bad path fails before the build starts.
+  adb_arg=0
+  if [ -n "${ADB_KEY:-}" ]; then
+    [ -f "$ADB_KEY" ] || { echo "ADB_KEY: no such file: $ADB_KEY" >&2; exit 1; }
+    [ "$(head -c 5 "$ADB_KEY")" = QAAAA ] ||
+      { echo "ADB_KEY must be an adb public key (adbkey.pub): $ADB_KEY" >&2; exit 1; }
+    gcloud_ compute scp "$ADB_KEY" "$VM:adbkey.pub" >/dev/null
+    adb_arg=1
+    echo "ADB_KEY: copied $(basename "$ADB_KEY") to $NAME, build gets -adbkey suffix"
+  fi
+  remote_exec build "$adb_arg" "$(ota_channel)" "${SKIP_SYNC:-0}"
+  if [ "${AUTO_FINISH:-0}" = 1 ]; then
+    echo "AUTO_FINISH=1: waiting for the build and releasing it"
+    "$0" finish
+  fi ;;
+
+auto-finish)
+  exec "$0" pipeline ;;
+setup)
+  remote_exec setup
+  # Remember which account owns the build state: `logs`, `state` and `finish`
+  # then keep working after the local username changes (see resolve_vuser).
+  gcloud_ compute instances add-metadata "$NAME" --metadata=doha-build-user="$VUSER" >/dev/null
+  echo "build state owner: $VUSER (recorded in $NAME metadata; VUSER=... overrides)" ;;
+
+state|verify) remote_exec "$1" ;;
+
+att)    gcloud_ compute ssh "$VM" -- -t tmux attach -t "$SESSION" ;;
+ssh-warm) gcloud_ compute ssh "$VM" --command "true" >/dev/null 2>&1 || true ;;
+# Two traps here, both of which look like "the build died": a wrong account has
+# an empty home, so the file is simply not there; and ssh only flushes a remote
+# command's output when that command exits, so `tail -f` prints nothing while the
+# build runs. Read by byte offset with short-lived commands instead, and say
+# which account was tried when the log is missing.
+logs)
+  full=0
+  case ${2:-} in
+    --full|-f|--raw) full=1 ;;
+    '') ;;
+    *) echo "usage: $0 logs [--full]" >&2; exit 1 ;;
+  esac
+  tmp=$(mktemp)
+  size=$(gcloud_ compute ssh "$VM" --command 'wc -c < $HOME/build.log 2>/dev/null || echo x' 2>/dev/null | tr -d '[:space:]')
+  case ${size:-} in ''|*[!0-9]*)
+    rm -f "$tmp"
+    echo "no build.log in the home of $VUSER on $NAME: run with VUSER=<account that ran setup>" >&2
+    exit 1 ;;
+  esac
+  if [ "$full" = 1 ]; then
+    printf -- '-- full build log: %s (%s KiB), from the start --\n' "$NAME" "$((size / 1024))" >&2
+    trap 'rm -f "$tmp"' EXIT
+    stream_remote_log '"$HOME/build.log"' 0 0
+    exit 0
+  fi
+  pending=$(mktemp); state=$(mktemp); seen=$(mktemp)
+  LOGFMT="$ROOT/tools/studio.py"
+  case ${FORCE_COLOR:-0} in
+    1|true|yes|always) log_color=always ;;
+    *) if [ -t 1 ]; then log_color=auto; else log_color=never; fi ;;
+  esac
+  cleanup() {
+    python3 "$LOGFMT" --logfmt --flush --pending "$pending" --state "$state" --seen "$seen" \
+      --color "$log_color" 2>/dev/null || true
+    rm -f "$tmp" "$pending" "$state" "$seen"
+    printf '\n' >&2
+    exit 0
+  }
+  trap cleanup INT TERM
+  if [ "$log_color" = never ]; then
+    printf -- '-- build log: %s (%s KiB) --\n' "$NAME" "$((size / 1024))" >&2
+  else
+    printf '\033[2m┌─\033[0m \033[1;36mbuild log\033[0m \033[2m· %s · %s KiB\033[0m\n' "$NAME" "$((size / 1024))" >&2
+    printf '\033[2m│\033[0m \033[2m✖ error   ▲ warning   ▸ phase   ✔ success   ▰ progress\033[0m\n' >&2
+    printf '\033[2m└─\033[0m following; Ctrl-C stops this view, the build keeps running\n' >&2
+  fi
+  off=$(( size > 8192 ? size - 8192 : 0 ))
+  stream_remote_log '"$HOME/build.log"' "$off" 1 ;;
+stop|pipeline-stop)
+  echo "stopping build/pipeline on $NAME..."
+  stop_cmd=$(cat <<STOP_EOF
+for s in pipeline '$SESSION' backup; do
+  timeout 5 tmux kill-session -t "\$s" 2>/dev/null || true
+done
+PAT='[d]oha-pipeline\.sh|[r]un-build\.sh|[b]uild\.sh|[s]oong_ui|[s]oong_build|[c]kati|[s]iso|[n]inja|[r]epo/main\.py|[g]it-remote-https|[r]estic'
+pkill -TERM -f "\$PAT" 2>/dev/null || true
+sleep 1
+pkill -KILL -f "\$PAT" 2>/dev/null || true
+echo "stopped all build/pipeline processes on $NAME"
+timeout 5 tmux ls 2>/dev/null || echo "tmux: no active sessions"
+STOP_EOF
+)
+  if ! SSH_TIMEOUT=15 gcloud_ compute ssh "$VM" --command "$stop_cmd" </dev/null; then
+    echo "stop: SSH mux stalled or failed — resetting SSH connection and retrying..." >&2
+    ssh_mux_close
+    SSH_TIMEOUT=25 gcloud_ compute ssh "$VM" --command "$stop_cmd" </dev/null
+  fi ;;
+ssh)    gcloud_ compute ssh "$VM" ;;
+fetch)  fetch_artifacts ;;
+delete) delete_instance ;;
+pipeline)
+  # 100% unattended VM-side full pipeline in tmux 'pipeline':
+  # Builds Standard (DEBLOAT=0) + Debloat (DEBLOAT=1) user release zips,
+  # verifies both, publishes one GitHub Release + both OTA feeds, runs
+  # incremental Google Drive restic backup, and self-deletes the VM (unless
+  # NO_DELETE=1). Your workstation can shut down right after this returns.
+  export RELEASE=1 VARIANT=user
+  export TAG=${TAG:-$(default_tag)}
+  status=$(instance_status)
+  [ "$status" = RUNNING ] || { echo "pipeline: VM $NAME is $status (run create + setup first)" >&2; exit 1; }
+  guard_vm_idle pipeline
+  tok=$(resolve_token) || exit 1
+  if [ -z "${ONLY_VARIANT:-}" ]; then
+    "$0" gh-check || { echo "pipeline: gh-check failed — replace PAT (tools/cloud.sh gh-set) before starting build" >&2; exit 1; }
+  fi
+  NOTIFY_FILE=${NOTIFY_FILE:-$HOME/.config/crdroid-notify-url}
+  NOTIFY_URL_VAL=${NOTIFY_URL:-}
+  [ -z "$NOTIFY_URL_VAL" ] && [ -s "$NOTIFY_FILE" ] && NOTIFY_URL_VAL=$(tr -d '\n[:space:]' < "$NOTIFY_FILE")
+
+  RCLONE_CONF=${RCLONE_CONF:-$HOME/.config/rclone/rclone.conf}
+  RESTIC_PASS_FILE=${RESTIC_PASSWORD_FILE:-$HOME/.restic-pass}
+  BACKUP_REMOTE=${BACKUP_REMOTE:-gdrive:doha-backup/crdroid-17.0}
+  RESTIC_REPO=${RESTIC_REPOSITORY:-rclone:$BACKUP_REMOTE/restic}
+  PASS_REMOTE=${PASS_REMOTE:-$BACKUP_REMOTE/restic-pass.txt}
+  DO_BACKUP=${BACKUP:-1}
+  DO_DELETE=$(( ${NO_DELETE:-0} == 1 ? 0 : 1 ))
+
+  if [ "$DO_BACKUP" = 1 ]; then
+    [ -s "$RCLONE_CONF" ] || { echo "pipeline: missing $RCLONE_CONF (run tools/cloud.sh backup-auth, or set BACKUP=0)" >&2; exit 1; }
+    if [ -z "${RESTIC_PASSWORD:-}" ] && [ ! -s "$RESTIC_PASS_FILE" ]; then
+      echo "pipeline: missing $RESTIC_PASS_FILE — attempting recovery from $PASS_REMOTE..."
+      if command -v rclone >/dev/null && rclone --config "$RCLONE_CONF" copyto "$PASS_REMOTE" "$RESTIC_PASS_FILE" 2>/dev/null && [ -s "$RESTIC_PASS_FILE" ]; then
+        chmod 600 "$RESTIC_PASS_FILE"
+        echo "pipeline: recovered passphrase from Drive"
+      else
+        echo "pipeline: missing restic passphrase ($RESTIC_PASS_FILE); run tools/cloud.sh backup/backup-reset or set BACKUP=0" >&2
+        exit 1
+      fi
+    fi
+  fi
+
+  tmpd=$(mktemp -d); trap 'rm -rf "$tmpd"' EXIT
+  sed -n "/<<'REMOTE'\$/,/^REMOTE\$/p" "$0" | sed '1d;$d' > "$tmpd/doha-remote.sh"
+  grep -q '^MODE=' "$tmpd/doha-remote.sh" || { echo "pipeline: could not extract remote script" >&2; exit 1; }
+
+  {
+    printf '#!/bin/bash\n'
+    printf 'set -uo pipefail\n'
+    printf 'export REPO=%q BRANCH=%q VARIANT=%q SESS=%q SYNC=%q SWAP=%q JOBS_=%q DEPTH=%q\n'       "$REPO" "$BRANCH" "user" "$SESSION" "$SYNC_JOBS" "$SWAP_GB" "$JOBS" "${REPO_DEPTH:-}"
+    DO_SKIP_STD=$(( ${RESUME:-0} == 1 || ${SKIP_STD:-0} == 1 ? 1 : 0 ))
+    DO_SKIP_DEBLOAT=$(( ${RESUME:-0} == 1 || ${SKIP_DEBLOAT:-0} == 1 ? 1 : 0 ))
+    DO_SKIP_VANILLA=$(( ${RESUME:-0} == 1 || ${SKIP_VANILLA:-0} == 1 ? 1 : 0 ))
+    printf 'export TAG=%q GHR=%q OTAR=%q OTAB=%q SKIP_SYNC=%q SKIP_STD=%q SKIP_DEBLOAT=%q SKIP_VANILLA=%q\n' "$TAG" "$GH_REPO" "$OTA_REPO" "$OTA_BRANCH" "${SKIP_SYNC:-0}" "$DO_SKIP_STD" "$DO_SKIP_DEBLOAT" "$DO_SKIP_VANILLA"
+    printf 'export DO_BACKUP=%q DO_DELETE=%q RESTIC_REPO=%q PASS_REMOTE=%q\n'       "$DO_BACKUP" "$DO_DELETE" "$RESTIC_REPO" "$PASS_REMOTE"
+    printf 'export VM_NAME=%q VM_ZONE=%q VM_PROJECT=%q ONLY_VARIANT=%q RESUME_MODE=%q NOTIFY_URL=%q\n' "$NAME" "$ZONE" "$PROJECT" "${ONLY_VARIANT:-}" "${RESUME:-0}" "${NOTIFY_URL_VAL:-}"
+  } > "$tmpd/doha-pipeline.sh"
+  cat >> "$tmpd/doha-pipeline.sh" <<'PIPELINE_SH'
+export PATH="$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+R=$HOME/doha-remote.sh
+exec > >(tee -a "$HOME/doha-pipeline.log") 2>&1
+exec 9>/tmp/doha-build.lock
+if ! flock -n 9; then
+  echo "ERROR: another build or pipeline already holds /tmp/doha-build.lock — aborting" >&2
+  exit 99
+fi
+export DOHA_LOCK_HELD=1
+rm -f "$HOME/pipeline.exit"
+
+notify() {
+  [ -n "${NOTIFY_URL:-}" ] || return 0
+  curl -fsS -m 10 -H "Title: crDroid doha ($BRANCH / $TAG)" -d "$1" "$NOTIFY_URL" >/dev/null 2>&1 || true
+}
+
+variant_summary() {
+  local label=$1 t0=$2 pattern=$3
+  local elapsed=$(( $(date +%s) - t0 ))
+  local mins=$(( elapsed / 60 )) secs=$(( elapsed % 60 ))
+  local zf zsz cc_hit
+  zf=$(ls /mnt/build/zips/$pattern 2>/dev/null | head -1 || true)
+  zsz=$([ -n "$zf" ] && du -h "$zf" | cut -f1 || echo "?")
+  cc_hit=$(CCACHE_DIR=$([ -b /dev/nvme0n2 ] && echo /mnt/cache/ccache || echo /mnt/build/cache/ccache) ccache -s 2>/dev/null | awk '/Hits:/ {print $2, $3, $4; exit}' || true)
+  echo ">>> SUMMARY [$label]: ${mins}m${secs}s | zip=${zsz}${cc_hit:+ | ccache=${cc_hit}}"
+}
+
+fail() {
+  echo "=== PIPELINE FAILED ($(date -u)): $* ==="
+  local tail_err
+  tail_err=$(tail -n 5 "$HOME/build.log" 2>/dev/null || true)
+  notify "FAILED ($TAG): $*
+$tail_err"
+  shred -u "$HOME/.gh_token_master" 2>/dev/null || rm -f "$HOME/.gh_token_master"
+  rm -f "$HOME/.gh_token"
+  echo 1 > "$HOME/pipeline.exit"
+  exit 1
+}
+
+run() {
+  local mode=$1 deb=$2; shift 2
+  bash "$R" "$mode" "$REPO" "$BRANCH" "$VARIANT" "$SESS" "$SYNC"        "$SWAP" "$JOBS_" "$DEPTH" "$deb" "$@"
+}
+
+wait_build() {
+  while [ ! -f "$HOME/build.exit" ]; do sleep 30; done
+  local code
+  code=$(tr -d '[:space:]' < "$HOME/build.exit")
+  echo ">>> build.exit=$code ($(date -u +%H:%M))"
+  [ "$code" = 0 ]
+}
+
+token() { cp -f "$HOME/.gh_token_master" "$HOME/.gh_token" && chmod 600 "$HOME/.gh_token"; }
+
+save_prop() {
+  local ch=$1 c
+  for c in /mnt/build/src/out/target/product/amogus_doha/system/build.prop            /mnt/build/src/out/target/product/amogus_doha/obj/ETC/system_build_prop_intermediates/build.prop; do
+    [ -s "$c" ] && cp -f "$c" "$HOME/build.prop.$ch" && return 0
+  done
+  echo "warning: no build.prop found for $ch"
+  return 0
+}
+
+echo "============================================================"
+echo "=== PIPELINE START $(date -u) | tag=$TAG | branch=$BRANCH ==="
+echo "=== backup=$DO_BACKUP | auto_delete=$DO_DELETE | skip_sync=$SKIP_SYNC | only=${ONLY_VARIANT:-all} ==="
+echo "============================================================"
+if [ "${RESUME_MODE:-0}" != 1 ] && [ -z "${ONLY_VARIANT:-}" ]; then
+  echo ">>> Fresh pipeline run: clearing stale /mnt/build/zips and ~/build.prop.*"
+  rm -rf /mnt/build/zips/* "$HOME"/build.prop.* "$HOME"/stage.release.*.done 2>/dev/null || true
+fi
+
+# Stage 1: Standard (EROFS + NikGapps, DEBLOAT=0) user release build
+git -C /mnt/build/manifest fetch -q origin "$BRANCH" &&
+  git -C /mnt/build/manifest checkout -q -B "$BRANCH" FETCH_HEAD || fail "manifest git pull failed"
+echo ">>> manifest: $(git -C /mnt/build/manifest log -1 --format='%h %s')"
+# Branch-aware DRY variant pipeline (2 variants on restructuring, 3 on erofs)
+if [ "$BRANCH" = "erofs" ]; then
+  VARIANTS=(standard debloat vanilla)
+  TOTAL_STAGES=6
+else
+  VARIANTS=(standard debloat)
+  TOTAL_STAGES=5
+fi
+
+run_variant_stage() {
+  local idx=$1 ch=$2 deb=$3 sync_flag=$4 skip_var=$5 zip_glob=$6
+  if [ -n "${ONLY_VARIANT:-}" ] && [ "$ONLY_VARIANT" != "$ch" ]; then
+    echo ">>> [$idx/$TOTAL_STAGES] Skipping $ch (ONLY_VARIANT=$ONLY_VARIANT)"
+    return 0
+  fi
+  local has_zip=0
+  if [ "$ch" = "standard" ]; then
+    ls /mnt/build/zips/crDroid-doha-*.zip 2>/dev/null | grep -v -- -debloat | grep -vq -- -vanilla && has_zip=1 || true
+  else
+    ls /mnt/build/zips/$zip_glob 2>/dev/null | grep -q . && has_zip=1 || true
+  fi
+  if [ "${!skip_var:-0}" = 1 ] && [ -s "$HOME/build.prop.$ch" ] && [ "$has_zip" = 1 ]; then
+    echo ">>> [$idx/$TOTAL_STAGES] Resuming — reusing verified $ch build + build.prop.$ch"
+    run verify "$deb" || fail "Existing $ch verify failed"
+    return 0
+  fi
+  local _t0; _t0=$(date +%s)
+  echo ">>> [$idx/$TOTAL_STAGES] Building $ch variant (branch=$BRANCH, DEBLOAT=$deb, SKIP_SYNC=$sync_flag)..."
+  rm -f "$HOME/build.exit"
+  run build "$deb" 0 "$ch" "$sync_flag" || fail "$ch build failed to start"
+  wait_build || fail "$ch build failed (see ~/build.log)"
+  save_prop "$ch"
+  run verify "$deb" || fail "$ch verify failed"
+  variant_summary "$ch" "$_t0" "$zip_glob"
+}
+
+idx=1
+for ch in "${VARIANTS[@]}"; do
+  case $ch in
+    standard) run_variant_stage "$idx" standard 0 "$SKIP_SYNC" SKIP_STD     "crDroid-doha-*[0-9].zip" ;;
+    debloat)  run_variant_stage "$idx" debloat  1 1            SKIP_DEBLOAT "crDroid-doha-*-debloat.zip" ;;
+    vanilla)  run_variant_stage "$idx" vanilla  0 1            SKIP_VANILLA "crDroid-doha-*-vanilla.zip" ;;
+  esac
+  idx=$((idx + 1))
+done
+
+if [ -n "${ONLY_VARIANT:-}" ]; then
+  echo ">>> Single-variant test build ($ONLY_VARIANT) complete — skipping Release/Backup/Delete."
+  echo ">>> Fetch & test on hardware, then run RESUME=1 to build remaining variants & publish."
+  notify "Single-variant build ($ONLY_VARIANT) ready on $VM_NAME ($TAG)"
+  echo 0 > "$HOME/pipeline.exit"
+  exit 0
+fi
+
+# Publish GitHub Release + all branch OTA feeds
+REL_STAMP="$HOME/stage.release.${TAG}.done"
+if [ "${RESUME_MODE:-0}" = 1 ] && [ -f "$REL_STAMP" ]; then
+  echo ">>> [$idx/$TOTAL_STAGES] Resuming — Release & OTA already published ($TAG)"
+else
+  echo ">>> [$idx/$TOTAL_STAGES] Publishing GitHub Release ($TAG) + OTA feeds (${VARIANTS[*]})..."
+  token; run release 1 "$TAG" "$GHR" || fail "GitHub Release upload failed"
+  for ch in "${VARIANTS[@]}"; do
+    token; run ota 1 "$TAG" "$OTAR" "" "$GHR" "$ch" "$OTAB" || fail "$ch OTA update failed"
+  done
+  touch "$REL_STAMP"
+  echo ">>> Release & OTA feeds (${VARIANTS[*]}) published under $TAG!"
+fi
+shred -u "$HOME/.gh_token_master" 2>/dev/null || rm -f "$HOME/.gh_token_master"
+rm -f "$HOME/.gh_token"
+
+# Stage 4: Incremental Google Drive restic backup directly on VM
+if [ "$DO_BACKUP" = 1 ]; then
+  echo ">>> [$((TOTAL_STAGES-1))/$TOTAL_STAGES] Running incremental Google Drive backup (restic)..."
+  if ! command -v rclone >/dev/null || ! command -v restic >/dev/null; then
+    sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rclone restic || fail "failed to install rclone/restic"
+  fi
+  export RESTIC_REPOSITORY="$RESTIC_REPO"
+  export RESTIC_PASSWORD_FILE="$HOME/.restic-pass"
+  BUILD=/mnt/build
+  CACHE=$([ -b /dev/nvme0n2 ] && echo /mnt/cache || echo "$BUILD/cache")
+  case $RESTIC_REPOSITORY in
+    rclone:*) rclone mkdir "${RESTIC_REPOSITORY#rclone:}" || fail "rclone mkdir failed" ;;
+  esac
+  [ -d "$HOME/.cache/restic" ] && sudo chown -R "$(id -un):$(id -gn)" "$HOME/.cache/restic" 2>/dev/null || true
+  restic snapshots --no-lock >/dev/null 2>&1 || restic init || fail "restic init failed"
+  restic backup --tag doha --one-file-system "$BUILD/src/.repo" "$CACHE/ccache" || fail "restic backup failed"
+  restic forget --tag doha --keep-latest 1 --prune || echo "warning: restic prune returned non-zero"
+  rclone copyto "$HOME/.restic-pass" "$PASS_REMOTE" 2>/dev/null || true
+  restic snapshots --tag doha --compact | tail -5
+  echo ">>> Incremental Drive backup complete!"
+else
+  echo ">>> [$((TOTAL_STAGES-1))/$TOTAL_STAGES] Drive backup skipped (BACKUP=0)"
+fi
+
+echo 0 > "$HOME/pipeline.exit"
+echo "=== PIPELINE SUCCEEDED ($(date -u)) — tag=$TAG ==="
+notify "SUCCEEDED: https://github.com/$GHR/releases/tag/$TAG"
+
+# Stage 5: Self-delete GCP VM if requested
+if [ "$DO_DELETE" = 1 ]; then
+  echo ">>> [$TOTAL_STAGES/$TOTAL_STAGES] Self-deleting VM $VM_NAME in $VM_ZONE..."
+  gcloud compute instances delete "$VM_NAME" ${VM_PROJECT:+--project="$VM_PROJECT"} --zone="$VM_ZONE" --quiet || \
+    echo "warning: self-delete failed (delete manually with tools/cloud.sh delete)"
+else
+  echo ">>> [$TOTAL_STAGES/$TOTAL_STAGES] NO_DELETE=1: VM $VM_NAME kept running."
+fi
+PIPELINE_SH
+
+  gcloud_ compute scp --quiet "$tmpd/doha-remote.sh" "$VM:doha-remote.sh" >/dev/null
+  gcloud_ compute scp --quiet "$tmpd/doha-pipeline.sh" "$VM:doha-pipeline.sh" >/dev/null
+  printf '%s' "$tok" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.gh_token_master'
+  if [ "$DO_BACKUP" = 1 ]; then
+    gcloud_ compute scp --quiet "$RCLONE_CONF" "$VM:.rclone.conf.tmp" >/dev/null
+    gcloud_ compute ssh "$VM" --command 'mkdir -p ~/.config/rclone && mv ~/.rclone.conf.tmp ~/.config/rclone/rclone.conf && chmod 600 ~/.config/rclone/rclone.conf'
+    if [ -n "${RESTIC_PASSWORD:-}" ]; then
+      printf '%s\n' "$RESTIC_PASSWORD" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.restic-pass'
+    else
+      gcloud_ compute scp --quiet "$RESTIC_PASS_FILE" "$VM:.restic-pass.tmp" >/dev/null
+      gcloud_ compute ssh "$VM" --command 'mv ~/.restic-pass.tmp ~/.restic-pass && chmod 600 ~/.restic-pass'
+    fi
+  fi
+
+  gcloud_ compute ssh "$VM" --command 'chmod +x "$HOME/doha-pipeline.sh"; rm -f "$HOME/doha-pipeline.log" "$HOME/pipeline.exit"; tmux kill-session -t pipeline 2>/dev/null || true; tmux new-session -d -s pipeline "$HOME/doha-pipeline.sh"; sleep 2; tmux ls; tail -n 5 "$HOME/doha-pipeline.log" 2>/dev/null || true'
+  echo ""
+  echo "✓ Unattended VM pipeline started in tmux 'pipeline' on $NAME (tag: $TAG)."
+  echo "  Safe to close your laptop — everything runs on the VM (log: ~/doha-pipeline.log)." ;;
+
+pipeline-logs)
+  full=0
+  case ${2:-} in --full|-f|--raw) full=1 ;; '') ;; esac
+  tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT
+  size=$(gcloud_ compute ssh "$VM" --command 'wc -c < $HOME/doha-pipeline.log 2>/dev/null || echo x' 2>/dev/null | tr -d '[:space:]')
+  case ${size:-} in ''|*[!0-9]*)
+    echo "no doha-pipeline.log on $NAME yet (start 'pipeline' first)" >&2
+    exit 1 ;;
+  esac
+  printf -- '-- pipeline log: %s (%s KiB) --\n' "$NAME" "$((size / 1024))" >&2
+  off=0
+  [ "$full" = 0 ] && [ "$size" -gt 16384 ] && off=$((size - 16384))
+  stream_remote_log '"$HOME/doha-pipeline.log"' "$off" 0 ;;
+
+
+
+build-both)
+  export RELEASE=1 VARIANT=user
+  export MACHINE=${MACHINE:-n2-custom-12-49152}
+  export TAG=${TAG:-$(default_tag)}
+  echo "VM: $NAME | tag: $TAG | machine: $MACHINE"
+  if [ "$(instance_status)" = RUNNING ]; then
+    echo "VM $NAME is RUNNING: reusing it, skipping create/setup"
+  else
+    DEBLOAT=0 "$0" create
+    DEBLOAT=0 "$0" setup
+  fi
+  DEBLOAT=0 "$0" build
+  DEBLOAT=0 NO_DELETE=1 "$0" finish
+  DEBLOAT=1 "$0" build
+  DEBLOAT=1 "$0" finish
+  echo "both variants built from one VM, released under $TAG" ;;
+
+validate)
+  NAME=${NAME:-crdroid-build}
+  TAG=${TAG:-$(default_tag)}
+  OTA_REPO=${OTA_REPO:-ishwar-chandra/amogus_doha_custom_rom}
+  OTA_BRANCH=${OTA_BRANCH:-$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo restructuring)}
+  BACKUP_REMOTE=${BACKUP_REMOTE:-gdrive:doha-backup/crdroid-17.0}
+  RCLONE_CONF=${RCLONE_CONF:-$HOME/.config/rclone/rclone.conf}
+  TOK=$(read_token 2>/dev/null || true)
+
+  echo "============================================================"
+  echo "  PIPELINE VERIFICATION & VALIDATION"
+  echo "  Tag: $TAG  |  Repo: $OTA_REPO ($OTA_BRANCH)  |  VM: $NAME"
+  echo "============================================================"
+
+  pass=0; warn=0; fail=0; running=0
+  ok()   { pass=$((pass + 1)); printf '  [PASS] %s\n' "$1"; }
+  wrn()  { warn=$((warn + 1)); printf '  [WARN] %s\n' "$1"; }
+  bad()  { fail=$((fail + 1)); printf '  [FAIL] %s\n' "$1"; }
+
+  echo ""
+  echo "1. GCP VM & Pipeline State"
+  vm_st=$(instance_status 2>/dev/null || echo MISSING)
+  if [ "$vm_st" = RUNNING ]; then
+    resolve_vuser 2>/dev/null || true
+    VM="${VUSER:+$VUSER@}$NAME"
+    ok "VM '$NAME' is RUNNING ($ZONE)"
+    vm_out=$(gcloud_ compute ssh "$VM" --command '
+      echo "TMUX=$(tmux ls -F "#{session_name}" 2>/dev/null | tr "\n" "," | sed "s/,$//")"
+      [ -f "$HOME/pipeline.exit" ] && echo "PEXIT=$(cat "$HOME/pipeline.exit" 2>/dev/null)" || echo "PEXIT=none"
+      [ -f "$HOME/build.exit" ] && echo "BEXIT=$(cat "$HOME/build.exit" 2>/dev/null)" || echo "BEXIT=none"
+      [ -f "$HOME/build.prop.standard" ] && echo "STD_PROP=yes" || echo "STD_PROP=no"
+      [ -f "$HOME/build.prop.debloat" ] && echo "DEB_PROP=yes" || echo "DEB_PROP=no"
+      if [ -d /mnt/build/zips ]; then
+        ls -lh /mnt/build/zips 2>/dev/null | tail -n +2 | sed "s/^/ZIP: /"
+      fi
+      if [ -f "$HOME/doha-pipeline.log" ]; then
+        tail -n 3 "$HOME/doha-pipeline.log" | sed "s/^/LOG: /"
+      fi
+    ' 2>/dev/null || true)
+    tmux_s=$(printf '%s\n' "$vm_out" | sed -n 's/^TMUX=//p' | head -n 1)
+    pexit=$(printf '%s\n' "$vm_out" | sed -n 's/^PEXIT=//p' | head -n 1)
+    bexit=$(printf '%s\n' "$vm_out" | sed -n 's/^BEXIT=//p' | head -n 1)
+    std_p=$(printf '%s\n' "$vm_out" | sed -n 's/^STD_PROP=//p' | head -n 1)
+    deb_p=$(printf '%s\n' "$vm_out" | sed -n 's/^DEB_PROP=//p' | head -n 1)
+    if printf '%s' ",$tmux_s," | grep -Eq ',(pipeline|doha|backup),'; then
+      running=1
+      wrn "Active tmux session(s) still running: $tmux_s"
+    else
+      ok "No active pipeline/build tmux sessions (idle/finished)"
+    fi
+    case "$pexit" in
+      0) ok "pipeline.exit = 0 (succeeded)" ;;
+      none) [ "$running" = 1 ] && wrn "pipeline.exit not written yet (in progress)" || wrn "No ~/pipeline.exit found" ;;
+      *) bad "pipeline.exit = $pexit (pipeline failed)" ;;
+    esac
+    [ "$std_p" = yes ] && ok "Standard build.prop present on VM" || wrn "Standard build.prop missing on VM"
+    [ "$deb_p" = yes ] && ok "Debloat build.prop present on VM" || wrn "Debloat build.prop missing on VM"
+    printf '%s\n' "$vm_out" | grep '^ZIP: ' | sed 's/^ZIP: /         /' || true
+    printf '%s\n' "$vm_out" | grep '^LOG: ' | sed 's/^LOG: /         /' || true
+  else
+    ok "VM '$NAME' status: $vm_st (expected after Stage 5 auto-delete)"
+  fi
+
+  echo ""
+  echo "2. GitHub Release & OTA Cross-Validation"
+  py_res=$(TAG="$TAG" OTA_REPO="$OTA_REPO" OTA_BRANCH="$OTA_BRANCH" GH_TOK="$TOK" python3 - << 'PYEOF'
+import os, json, re, base64, urllib.request, urllib.error
+
+tag = os.environ["TAG"]
+repo = os.environ["OTA_REPO"]
+branch = os.environ["OTA_BRANCH"]
+tok = os.environ.get("GH_TOK", "").strip()
+
+headers = {"Accept": "application/vnd.github+json", "User-Agent": "doha-validator"}
+if tok:
+    headers["Authorization"] = f"Bearer {tok}"
+
+def gh_get(url):
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except Exception as e:
+        return -1, str(e)
+
+p = w = f = 0
+def emit(kind, msg):
+    global p, w, f
+    if kind == "PASS": p += 1
+    elif kind == "WARN": w += 1
+    else: f += 1
+    print(f"  [{kind}] {msg}")
+
+code, rel = gh_get(f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
+assets = {}
+if code == 200 and isinstance(rel, dict):
+    draft = rel.get("draft", False)
+    if draft:
+        emit("FAIL", f"GitHub Release '{tag}' is still a DRAFT")
+    else:
+        emit("PASS", f"GitHub Release '{tag}' published ({len(rel.get('assets', []))} assets)")
+    for a in rel.get("assets", []):
+        assets[a["name"]] = (int(a.get("size", 0)), a.get("browser_download_url", ""))
+    std_zips = sorted(n for n in assets if n.endswith(".zip") and "debloat" not in n.lower() and "adbkey" not in n.lower())
+    deb_zips = sorted(n for n in assets if n.endswith(".zip") and "debloat" in n.lower() and "adbkey" not in n.lower())
+    latest_std = std_zips[-1] if std_zips else ""
+    latest_deb = deb_zips[-1] if deb_zips else ""
+    if latest_std:
+        sz = assets[latest_std][0]
+        if sz >= 500 * 1024 * 1024:
+            emit("PASS", f"Standard zip: {latest_std} ({sz / (1024*1024):.1f} MiB)")
+        else:
+            emit("FAIL", f"Standard zip too small: {latest_std} ({sz / (1024*1024):.1f} MiB)")
+    else:
+        emit("FAIL", f"Standard zip missing from release '{tag}'")
+    if latest_deb:
+        sz = assets[latest_deb][0]
+        if sz >= 400 * 1024 * 1024:
+            emit("PASS", f"Debloat zip:  {latest_deb} ({sz / (1024*1024):.1f} MiB)")
+        else:
+            emit("FAIL", f"Debloat zip too small: {latest_deb} ({sz / (1024*1024):.1f} MiB)")
+    else:
+        emit("FAIL", f"Debloat zip missing from release '{tag}'")
+    for img in ("boot", "dtbo", "vbmeta"):
+        candidates = []
+        if latest_std:
+            candidates.append(f"{latest_std[:-4]}-{img}.img")
+        if latest_deb:
+            candidates.append(f"{latest_deb[:-4]}-{img}.img")
+        candidates.append(f"{img}.img")
+        matched = [c for c in candidates if c in assets and assets[c][0] > 0]
+        if not matched:
+            matched = sorted(n for n in assets if n.endswith(f"-{img}.img") and assets[n][0] > 0)
+        if matched:
+            best = matched[0]
+            emit("PASS", f"Image asset:  {best} ({assets[best][0] / (1024*1024):.2f} MiB)")
+        else:
+            emit("FAIL", f"Image asset missing or empty: {img}.img")
+elif code == 404:
+    emit("FAIL", f"GitHub Release '{tag}' not found in {repo}")
+else:
+    emit("FAIL", f"GitHub Release API check failed (HTTP {code})")
+
+print("")
+print("3. OTA Feeds (GitHub " + branch + ")")
+for ch in (("standard", "debloat", "vanilla") if branch == "erofs" else ("standard", "debloat")):
+    c2, obj = gh_get(f"https://api.github.com/repos/{repo}/contents/ota/{ch}/doha.json?ref={branch}")
+    if c2 != 200 or not isinstance(obj, dict) or "content" not in obj:
+        emit("FAIL", f"ota/{ch}/doha.json missing on {branch} (HTTP {c2})")
+        continue
+    try:
+        raw = base64.b64decode(obj["content"]).decode("utf-8")
+        data = json.loads(raw)
+        entry = data["response"][0] if isinstance(data.get("response"), list) and data["response"] else data
+    except Exception as exc:
+        emit("FAIL", f"ota/{ch}/doha.json invalid JSON: {exc}")
+        continue
+    fn = str(entry.get("filename", ""))
+    dl = str(entry.get("download", ""))
+    sha = str(entry.get("sha256") or entry.get("md5") or "")
+    sz = int(entry.get("size", 0) or 0)
+    ts = int(entry.get("timestamp", 0) or 0)
+    if not (fn and dl and sha and sz > 0 and ts > 0):
+        emit("FAIL", f"ota/{ch}/doha.json missing required fields (filename/download/hash/size/timestamp)")
+        continue
+    if tag not in dl:
+        emit("FAIL", f"ota/{ch}/doha.json download URL does not reference tag '{tag}'")
+    elif fn in assets and assets[fn][0] == sz:
+        emit("PASS", f"ota/{ch}/doha.json matches release asset '{fn}' ({sz} bytes, hash OK)")
+    elif fn in assets:
+        emit("FAIL", f"ota/{ch}/doha.json size mismatch: OTA={sz} vs Release={assets[fn][0]}")
+    else:
+        emit("FAIL", f"ota/{ch}/doha.json references '{fn}' not found in release '{tag}'")
+
+    c3, cl_obj = gh_get(f"https://api.github.com/repos/{repo}/contents/ota/{ch}/doha_changelog.txt?ref={branch}")
+    if c3 == 200 and isinstance(cl_obj, dict) and cl_obj.get("size", 0) > 0:
+        emit("PASS", f"ota/{ch}/doha_changelog.txt present ({cl_obj['size']} bytes)")
+    else:
+        emit("WARN", f"ota/{ch}/doha_changelog.txt missing or empty")
+
+print(f"__COUNTS__ {p} {w} {f}")
+PYEOF
+  )
+  printf '%s\n' "$py_res" | grep -v '^__COUNTS__'
+  counts=$(printf '%s\n' "$py_res" | sed -n 's/^__COUNTS__ //p' | tail -n 1)
+  if [ -n "$counts" ]; then
+    set -- $counts
+    pass=$((pass + ${1:-0}))
+    warn=$((warn + ${2:-0}))
+    fail=$((fail + ${3:-0}))
+  fi
+
+  echo ""
+  echo "4. Google Drive Restic Backup"
+  if command -v rclone >/dev/null 2>&1 && [ -f "$RCLONE_CONF" ]; then
+    if rclone --config "$RCLONE_CONF" lsf "$BACKUP_REMOTE/restic-pass.txt" >/dev/null 2>&1; then
+      ok "Drive passphrase backup present ($BACKUP_REMOTE/restic-pass.txt)"
+    else
+      wrn "restic-pass.txt not found at $BACKUP_REMOTE"
+    fi
+    snap_line=$(rclone --config "$RCLONE_CONF" lsl "$BACKUP_REMOTE/restic/snapshots" 2>/dev/null | sort -k2,3 | tail -n 1 || true)
+    if [ -n "$snap_line" ]; then
+      ok "Latest Drive restic snapshot: $(printf '%s' "$snap_line" | awk '{print $2, $3, substr($4,1,8)}')"
+    else
+      bad "No restic snapshots found under $BACKUP_REMOTE/restic/snapshots"
+    fi
+  else
+    wrn "Local rclone/config not found — skipped Drive snapshot check"
+  fi
+
+  echo ""
+  echo "============================================================"
+  echo "  SUMMARY: PASS=$pass  WARN=$warn  FAIL=$fail"
+  if [ "$running" = 1 ]; then
+    echo "  STATUS:  ✳ PIPELINE STILL IN PROGRESS (check Pipeline Logs)"
+    echo "============================================================"
+    exit 0
+  elif [ "$fail" -eq 0 ]; then
+    echo "  STATUS:  ✓ VERIFIED & VALIDATED — READY TO FLASH"
+    echo "============================================================"
+    exit 0
+  else
+    echo "  STATUS:  ✕ VALIDATION FAILED ($fail issue(s) need attention)"
+    echo "============================================================"
+    exit 1
+  fi ;;
+
+
+backup-auth)   shift; cmd_drive_backup auth "$@" ;;
+backup)        shift; cmd_drive_backup backup "$@" ;;
+restore)       shift; cmd_drive_backup restore "$@" ;;
+backup-status) shift; cmd_drive_backup status "$@" ;;
+backup-reset)  shift; cmd_drive_backup reset "$@" ;;
+-h|--help|help|'')
+  echo "Usage: tools/cloud.sh <command> [args...]"
+  echo "  VM:      create | setup | ssh | att | stop | delete"
+  echo "  Build:   build | pipeline | logs [--full] | pipeline-logs | state | verify | fetch | validate"
+  echo "  GitHub:  gh-check | gh-set | release | ota | promote"
+  echo "  Drive:   backup-auth | backup | restore | backup-status | backup-reset"
+  exit 0 ;;
+*)      sed -n '2,26p' "$0"; exit 1 ;;
+esac

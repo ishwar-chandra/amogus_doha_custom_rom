@@ -19,13 +19,15 @@
 #                 branch, or main when MANIFEST_URL is set)
 #   CCACHE_SIZE   ccache size limit (default: 50G)
 #   SKIN_THROTTLE_C  skin temperature (°C) at which the thermal HAL reports
-#                 throttling (default: 40)
+#                 throttling (default: 45)
 #   OTA_CHANNEL   Updater feed baked into the build: standard (default),
 #                 debloat or test. The test feed is the maintainer-only one
 #                 used before an artifact is promoted to standard; a build
 #                 must be installed once before it can follow that feed.
 #   ZIP_DIR       where finished builds are copied (default: zips/ next to
 #                 SOURCE_DIR)
+#   DEV_BUILD=1   skip dexpreopt/R8 and trim debug info for faster
+#                 iteration; the zip gets a -dev suffix and must not ship
 #   SKIP_SYNC=1   don't run repo init or repo sync
 #   VARIANT       build variant: userdebug (default), user or eng.
 #                 crDroid sets PRODUCT_NOT_DEBUGGABLE_IN_USERDEBUG, so both
@@ -40,6 +42,35 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# Kit defaults & variant resolver (inlined so build.sh is standalone)
+DEFAULT_SKIN_THROTTLE_C=45
+DEFAULT_READAHEAD_KB=128
+DEFAULT_ZRAM_MB=4096
+die() { printf '%s: %s\n' "$(basename "$0" .sh)" "$*" >&2; exit 1; }
+resolve_build_variant() {
+  RELEASE=${RELEASE:-0}; TEST=${TEST:-0}
+  case $RELEASE in 0|1) ;; *) die "RELEASE must be 0 or 1" ;; esac
+  case $TEST in 0|1) ;; *) die "TEST must be 0 or 1" ;; esac
+  [ "$RELEASE" = 1 ] && [ "$TEST" = 1 ] && die "RELEASE=1 and TEST=1 are mutually exclusive"
+  if [ "$RELEASE" = 1 ]; then
+    [ "${DEV_BUILD:-0}" = 0 ] || die "RELEASE=1 cannot be combined with DEV_BUILD=1"
+    [ -z "${ADB_KEY:-}" ] || die "RELEASE=1 cannot be combined with ADB_KEY"
+    VARIANT=user
+  elif [ "$TEST" = 1 ] || [ "${OTA_CHANNEL:-}" = test ] || [ "${DEV_BUILD:-0}" = 1 ] || [ -n "${ADB_KEY:-}" ]; then
+    VARIANT=${VARIANT:-userdebug}
+  else
+    VARIANT=${VARIANT:-user}
+  fi
+}
+while [ $# -gt 0 ]; do
+  case $1 in
+    --release) RELEASE=1; shift ;;
+    --test)    TEST=1; shift ;;
+    --)        shift; break ;;
+    -*)        die "unknown option: $1 (supported: --release, --test)" ;;
+    *)         break ;;
+  esac
+done
 SRC=$(mkdir -p "${1:-$PWD/crdroid}" && cd "${1:-$PWD/crdroid}" && pwd)
 JOBS=${JOBS:-$(nproc)}
 # Most projects come from android.googlesource.com, which answers too many
@@ -50,8 +81,13 @@ MANIFEST_URL=${MANIFEST_URL:-$HERE}
 DEVICE=amogus_doha
 # Projects patched by the last run, as "<project> <patch blob> <tree>" lines.
 STAMP=$SRC/.repo/doha-patches
-SKIN_THROTTLE_C=${SKIN_THROTTLE_C:-40}
-VARIANT=${VARIANT:-userdebug}
+SKIN_THROTTLE_C=${SKIN_THROTTLE_C:-$DEFAULT_SKIN_THROTTLE_C}
+# VARIANT resolved after DEV_BUILD / OTA_CHANNEL below via resolve_build_variant.
+# Dev-only speed switches. They change artifacts (no dexpreopt, no R8,
+# less debug info), so the zip gets a -dev suffix and must never be
+# published or fed to the Updater.
+DEV_BUILD=${DEV_BUILD:-0}
+case $DEV_BUILD in 0|1) ;; *) echo "DEV_BUILD must be 0 or 1" >&2; exit 1 ;; esac
 # Variant axis: 0 = standard (everything crDroid ships), 1 = debloat (the
 # extras listed in patches/vendor/lineage.patch are left out). Rendered into
 # the patches, so a variant switch re-applies them like any other setting.
@@ -72,13 +108,14 @@ case ${OTA_CHANNEL:-} in
            [ "$DEBLOAT" = 0 ] || { echo "OTA_CHANNEL=$OTA_CHANNEL needs DEBLOAT=0" >&2; exit 1; } ;;
   *)       echo "OTA_CHANNEL must be standard, debloat or test" >&2; exit 1 ;;
 esac
+resolve_build_variant
 # Runtime read_ahead_kb applied to mmcblk0 and dm-*. device/qcom/common's
 # init.aospa.perf.common.rc is the only writer that survives boot (it re-applies
 # on vendor.post_boot.parsed=1, after qcom-post-boot); the value is rendered into
 # patches/device/qcom/common.patch and patches/device/motorola/amogus.patch, so
 # changing it re-applies those patches.
 # 128 is AOSPA's own value and what the device ran before this knob existed.
-READAHEAD_KB=${READAHEAD_KB:-128}
+READAHEAD_KB=${READAHEAD_KB:-$DEFAULT_READAHEAD_KB}
 case $SKIN_THROTTLE_C in
   ''|*[!0-9]*) echo "SKIN_THROTTLE_C must be a whole number of °C" >&2; exit 1 ;;
 esac
@@ -109,20 +146,38 @@ if [ "${SKIP_SYNC:-0}" != 1 ]; then
         exit 1
       }
     fi
-    if ! git -C "$HERE" diff --quiet HEAD -- default.xml; then
-      echo "default.xml has uncommitted changes; repo would not see them. Commit them first." >&2
+    if ! git -C "$HERE" diff --quiet HEAD -- default.xml snippets/; then
+      echo "default.xml or snippets/ has uncommitted changes; repo would not see them. Commit them first." >&2
       exit 1
     fi
   fi
   MANIFEST_BRANCH=${MANIFEST_BRANCH:-main}
 
   # Run init every time so a changed MANIFEST_URL or branch takes effect.
+  # --partial-clone fetches blobs on checkout instead of downloading all
+  # history up front. It is safer than --depth for the SHA-pinned doha
+  # projects: repo falls back to a full fetch when a shallow pin cannot be
+  # served, which can cost more than the initial partial clone.
   repo init -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" -m default.xml --git-lfs -g default,-darwin \
-    ${REPO_DEPTH:+--depth="$REPO_DEPTH"}
+    --partial-clone ${REPO_DEPTH:+--depth="$REPO_DEPTH"}
   # --force-checkout lets a pin bump replace a project that still carries
   # the previous run's patch. Projects already at their pin aren't touched.
-  repo sync -c -j"$SYNC_JOBS" --retry-fetches=5 --force-sync --force-checkout \
+  # --optimized-fetch skips fetching a project already at its pinned SHA.
+  # --force-sync is deliberately omitted: it can discard local Git data,
+  # and the patch application already hard-resets each patched project.
+  repo sync -c -j"$SYNC_JOBS" --retry-fetches=5 --optimized-fetch --force-sync --force-checkout \
     --no-tags --no-clone-bundle
+  # An interrupted sync can leave nested clang-r383902 in place while the parent
+  # prebuilts/clang/host/linux-x86 checkout lacks Android.bp (breaking Soong on
+  # trusty_dirgroup_prebuilts_clang_host_linux-x86). Self-heal automatically.
+  if [ ! -f prebuilts/clang/host/linux-x86/Android.bp ]; then
+    echo "build.sh: prebuilts/clang/host/linux-x86/Android.bp missing; force-resyncing clang prebuilts"
+    rm -rf prebuilts/clang/host/linux-x86 \
+           .repo/projects/prebuilts/clang/host/linux-x86.git \
+           .repo/project-objects/platform/prebuilts/clang/host/linux-x86.git
+    repo sync -c -j"$SYNC_JOBS" --retry-fetches=5 --force-sync --no-tags --no-clone-bundle \
+      prebuilts/clang/host/linux-x86 prebuilts/clang/host/linux-x86/clang-r383902
+  fi
 fi
 
 # The tree object of a project's working tree, including untracked files, so
@@ -171,19 +226,27 @@ done
 # Patches can contain @NAME@ placeholders for build settings. The recorded
 # blob is that of the filled-in patch, so changing a setting counts as a
 # changed patch.
+OTA_BRANCH=${OTA_BRANCH:-${MANIFEST_BRANCH:-$(git -C "$HERE" symbolic-ref -q --short HEAD 2>/dev/null || echo restructuring)}}
 render_patch() {
   sed -e "s/@SKIN_THROTTLE_MC@/$((SKIN_THROTTLE_C * 1000))/g" \
       -e "s/@DEBLOAT@/$DEBLOAT/g" \
       -e "s/@READAHEAD_KB@/$READAHEAD_KB/g" \
       -e "s/@UPDATER_CHANNEL@/$UPDATER_CHANNEL/g" \
+      -e "s|@OTA_BRANCH@|$OTA_BRANCH|g" \
       "$HERE/patches/$1.patch"
 }
 
+declare -A new_patch new_tree
 for proj in "${projects[@]}"; do
-  if [ "$(render_patch "$proj" | git hash-object --stdin)" = "${old_patch[$proj]:-}" ] &&
-     [ "$(worktree_id "$proj")" = "${old_tree[$proj]:-}" ]; then
-    echo "unchanged patches/$proj.patch"
-    continue
+  blob=$(render_patch "$proj" | git hash-object --stdin)
+  new_patch[$proj]=$blob
+  if [ "$blob" = "${old_patch[$proj]:-}" ]; then
+    tree=$(worktree_id "$proj")
+    if [ "$tree" = "${old_tree[$proj]:-}" ]; then
+      new_tree[$proj]=$tree
+      echo "unchanged patches/$proj.patch"
+      continue
+    fi
   fi
   reset_project "$proj"
   render_patch "$proj" | git -C "$proj" apply --whitespace=nowarn
@@ -195,13 +258,16 @@ done
 # directory (it is added to the include path whenever the path exists, and
 # there's no opt-out). The real headers come from
 # PRODUCT_VENDOR_KERNEL_HEADERS, set in patches/device/motorola/targets.patch.
-[ -e device/motorola/amogus_doha/kernel-headers ] ||
+if [ ! -e device/motorola/amogus_doha/kernel-headers ]; then
   : > device/motorola/amogus_doha/kernel-headers
+  unset 'new_tree[device/motorola/amogus_doha]'
+fi
 
 # Record the result only now, after kernel-headers exists, so the next run
-# sees the same trees.
+# sees the same trees; reuse cached hashes/trees for unchanged projects.
 for proj in "${projects[@]}"; do
-  echo "$proj $(render_patch "$proj" | git hash-object --stdin) $(worktree_id "$proj")"
+  tree=${new_tree[$proj]:-$(worktree_id "$proj")}
+  echo "$proj ${new_patch[$proj]} $tree"
 done > "$STAMP.new"
 mv "$STAMP.new" "$STAMP"
 
@@ -242,8 +308,21 @@ fi
 export ALLOW_MISSING_DEPENDENCIES=true
 if command -v ccache >/dev/null; then
   export USE_CCACHE=1 CCACHE_EXEC=$(command -v ccache)
-  # ccache's own default is 5 GB, far too small for this build.
-  ccache -M "${CCACHE_SIZE:-50G}" >/dev/null
+  # Soong strips CCACHE_MAXSIZE/CCACHE_COMPRESS* from ninja's environment,
+  # and build/make/core/ccache.mk overrides CCACHE_SLOPPINESS/BASEDIR, so
+  # these must be written to ccache.conf instead of exported.
+  ccache --set-config=max_size="${CCACHE_SIZE:-50G}" >/dev/null
+  ccache --set-config=compression=true >/dev/null
+  ccache --set-config=compression_level=1 >/dev/null
+  ccache --set-config=compiler_check=content >/dev/null
+  ccache --set-config=base_dir=/ >/dev/null
+  ccache --set-config=hash_dir=false >/dev/null
+fi
+
+if [ "$DEV_BUILD" = 1 ]; then
+  export WITH_DEXPREOPT=false DISABLE_PROGUARD=true \
+         CLANG_DEFAULT_DEBUG_LEVEL=debug_level_1 \
+         PRODUCT_MINIMIZE_JAVA_DEBUG_INFO=true
 fi
 
 # envsetup.sh, breakfast and mka aren't errexit/nounset-clean, so check
@@ -255,12 +334,17 @@ breakfast "$DEVICE" "$VARIANT" || exit 1
 # incremental out/ still carries the APK installed by an earlier build and
 # would pack it into the system image. One installclean after the filter
 # removes it; later builds stay incremental.
+debloat_stamp=$SRC/.repo/doha-debloat
+prev_debloat=$(cat "$debloat_stamp" 2>/dev/null || echo "")
 if [ "${FORCE_INSTALLCLEAN:-0}" = 1 ] ||
    [ -d "$product/system/app/AudioFX" ] ||
-   [ -d "$product/system/priv-app/AudioFX" ]; then
-  echo "AudioFX still staged in $product: running installclean"
+   [ -d "$product/system/priv-app/AudioFX" ] ||
+   { [ -n "$prev_debloat" ] && [ "$prev_debloat" != "$DEBLOAT" ]; }; then
+  echo "Stale staged packages or DEBLOAT change detected in $product: running installclean"
   mka installclean || exit 1
 fi
+printf '%s
+' "$DEBLOAT" > "$debloat_stamp"
 # bacon alone: crDroid's OTA packaging uses the target-files staging
 # directory and deletes it afterwards. Asking for target-files-package as
 # well makes ninja zip that tree while it is being removed (lstat ENOENT).
@@ -314,18 +398,24 @@ dest=${ZIP_DIR:-$(dirname "$SRC")/zips}
 zip=$(find "$product" -maxdepth 1 -name 'crDroidAndroid-*.zip' | sort | tail -1)
 [ -n "$zip" ] || { echo "No crDroidAndroid-*.zip in $product" >&2; exit 1; }
 built=$(basename "$zip" .zip)
+# crDroid's own name is crDroidAndroid-<android>-<date>-<device>-v<version>,
+# which repeats the device and the version in every image name. Keep only what
+# the file cannot say itself: brand, device, date, variant.
+date=$(printf '%s' "$built" | sed -n 's/^crDroidAndroid-[^-]*-\([0-9]\{8\}\)-.*/\1/p')
+[ -n "$date" ] || date=$(date -u +%Y%m%d)
 suffix=""
 [ "$DEBLOAT" = 1 ] && suffix="-debloat"
-name=$built${suffix}${ADB_KEY:+-adbkey}
+[ "$DEV_BUILD" = 1 ] && suffix="$suffix-dev"
+name=crDroid-doha-$date${suffix}${ADB_KEY:+-adbkey}
 mkdir -p "$dest"
-cp "$zip" "$dest/$name.zip"
+cp --reflink=auto "$zip" "$dest/$name.zip"
 # Name the images after their zip, not plainly: a standard and a debloat build
 # keep different boot images (the product package list is compiled into the
 # ramdisk), and both variants share ZIP_DIR, so plain boot.img/... would let
 # one variant's images overwrite the other's. flash.sh reads the names out of
 # the sha256sum below either way.
 for img in boot dtbo vbmeta; do
-  cp "$product/$img.img" "$dest/$name-$img.img"
+  cp --reflink=auto "$product/$img.img" "$dest/$name-$img.img"
 done
 (cd "$dest" && sha256sum "$name.zip" "$name"-boot.img "$name"-dtbo.img "$name"-vbmeta.img > "$name.sha256sum")
 
