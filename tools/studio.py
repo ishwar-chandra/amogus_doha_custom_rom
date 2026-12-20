@@ -40,6 +40,7 @@ selection, clickable controls, and comprehensive error handling.
 import base64
 import collections
 import curses
+import functools
 import datetime
 import json
 import os
@@ -357,6 +358,7 @@ def init_theme(theme_idx: int = 0) -> None:
         curses.init_pair(C_LOG_SEL, curses.COLOR_BLACK,   curses.COLOR_CYAN)
 
 
+@functools.lru_cache(maxsize=4096)
 def disp_width(s: str) -> int:
     if s.isascii():
         return len(s)
@@ -897,6 +899,30 @@ class State:
         self.query = ""
         self.filtering = False
         self.theme_idx, self.layout_idx, self.done_steps = load_prefs()
+        self.rclone_state = "checking"   # ok | unconfigured | missing | checking
+        self.gh_state = "checking"       # ok | missing | checking
+        self.refresh_health()
+
+    def refresh_health(self) -> None:
+        """Fast local-only check (<5 ms) for rclone/gdrive config & GitHub token."""
+        if shutil.which("rclone") is None:
+            self.rclone_state = "missing"
+        else:
+            rc_conf = Path(os.environ.get("RCLONE_CONF", str(Path.home() / ".config/rclone/rclone.conf")))
+            try:
+                raw = rc_conf.read_text(encoding="utf-8", errors="ignore") if rc_conf.is_file() else ""
+                self.rclone_state = "ok" if ("[gdrive]" in raw or "[" in raw) else "unconfigured"
+            except OSError:
+                self.rclone_state = "unconfigured"
+        gh_tok = Path(os.environ.get("TOKEN_FILE", str(Path.home() / ".config/crdroid-gh-token")))
+        self.gh_state = "ok" if (os.environ.get("GH_TOKEN") or (gh_tok.is_file() and gh_tok.stat().st_size > 0)) else "missing"
+
+    def menu_sig(self) -> tuple:
+        return (
+            self.profile_idx, self.sync_jobs, self.skip_sync, self.branch,
+            self.tag, self.no_release, self.no_ota, self.no_delete,
+            self.only_variant, self.query, frozenset(self.done_steps),
+        )
 
     def mark_done(self, step_id: str) -> None:
         if step_id in STEP_ORDER and step_id not in self.done_steps:
@@ -1325,13 +1351,24 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         {
             "type": "ACTION",
             "cat": "BACKUP",
-            "label": "Auth Drive",
-            "desc": "Configures rclone gdrive: remote in ~/.config/rclone/rclone.conf with your Google OAuth credentials.",
-            "tip": "Opens interactive OAuth prompt (only needed once per workstation).",
+            "label": "Setup Rclone (Drive Auth)",
+            "desc": "Interactive setup for rclone gdrive: remote in ~/.config/rclone/rclone.conf with your Google OAuth client ID, secret, and token.",
+            "tip": "Run once per workstation/Termux. Re-checks rclone status automatically after finishing.",
             "cmd": fmt_cmd(["tools/cloud.sh", "backup-auth"]),
             "danger": False,
             "inline": False,
-            "fn": lambda: run_cmd(["tools/cloud.sh", "backup-auth"]),
+            "fn": lambda: (run_cmd(["tools/cloud.sh", "backup-auth"]), st.refresh_health()),
+        },
+        {
+            "type": "ACTION",
+            "cat": "BACKUP",
+            "label": "Rclone & Drive Status",
+            "desc": "Checks local rclone/restic install, rclone.conf remotes, live gdrive: auth & free space, ~/.restic-pass, and latest Drive snapshot.",
+            "tip": "Runs locally (no VM needed) and streams inline in ~2s. Also clickable from top bar.",
+            "cmd": fmt_cmd(["tools/cloud.sh", "rclone-status"]),
+            "danger": False,
+            "inline": True,
+            "fn": lambda: (st.refresh_health(), streamer.start("Rclone & Drive Status", ["tools/cloud.sh", "rclone-status"])),
         },
         {
             "type": "ACTION",
@@ -1657,9 +1694,25 @@ def draw_welcome_box(win, y: int, x: int, w: int, st: State, total_actions: int)
         hdr_btns["theme"] = (y, tx, tx + disp_width(t_pill) - 1)
         safe_put(win, y, lx, l_pill, disp_width(l_pill), curses.color_pair(C_BTN))
         hdr_btns["layout"] = (y, lx, lx + disp_width(l_pill) - 1)
-        nx = tx - disp_width(nxt_badge) - 2
+        right_edge = tx - 2
+        nx = right_edge - disp_width(nxt_badge)
         if nx > cx + 2:
             safe_put(win, y, nx, nxt_badge, disp_width(nxt_badge), curses.color_pair(nxt_col))
+            right_edge = nx - 2
+        # Compact clickable health pills: rclone + gh (shown when width allows)
+        rc_lbl, rc_col = (
+            ("● rclone", C_GREEN) if st.rclone_state == "ok"
+            else (("◐ rclone", C_AMBER) if st.rclone_state == "unconfigured" else ("○ rclone", C_RED))
+        )
+        gh_lbl, gh_col = ("● gh", C_GREEN) if st.gh_state == "ok" else ("○ gh", C_AMBER)
+        gh_x = right_edge - disp_width(gh_lbl)
+        if gh_x > cx + 2:
+            safe_put(win, y, gh_x, gh_lbl, disp_width(gh_lbl), curses.color_pair(gh_col))
+            hdr_btns["gh"] = (y, gh_x, gh_x + disp_width(gh_lbl) - 1)
+            rc_x = gh_x - disp_width(rc_lbl) - 2
+            if rc_x > cx + 2:
+                safe_put(win, y, rc_x, rc_lbl, disp_width(rc_lbl), curses.color_pair(rc_col))
+                hdr_btns["rclone"] = (y, rc_x, rc_x + disp_width(rc_lbl) - 1)
 
     if st.layout_id == "zen":
         return 1, hdr_btns
@@ -1959,7 +2012,7 @@ def tui_main(stdscr) -> None:
                     break
         finally:
             stdscr.nodelay(False)
-            stdscr.timeout(33 if streamer.running else -1)
+            stdscr.timeout(80 if streamer.running else -1)
         return extra
 
     def _drain_mouse_wheel(want_up: bool, limit: int = 48) -> int:
@@ -1985,12 +2038,15 @@ def tui_main(stdscr) -> None:
                     break
         finally:
             stdscr.nodelay(False)
-            stdscr.timeout(33 if streamer.running else -1)
+            stdscr.timeout(80 if streamer.running else -1)
         return extra
 
+    _cached_sig = None
+    menu: list = []
+    selectable: list[int] = []
     try:
         while True:
-            stdscr.timeout(33 if streamer.running else -1)
+            stdscr.timeout(80 if streamer.running else -1)
             cur_ver = streamer.version_token()
             last_stream_ver = cur_ver
             last_spin_ts = time.monotonic()
@@ -1999,8 +2055,11 @@ def tui_main(stdscr) -> None:
             if _q_in is not None and pending_input is None:
                 pending_input = _q_in
 
-            menu = build_menu(st, streamer)
-            selectable = [i for i, item in enumerate(menu) if item["type"] == "ACTION"]
+            sig = st.menu_sig()
+            if sig != _cached_sig:
+                menu = build_menu(st, streamer)
+                selectable = [i for i, item in enumerate(menu) if item["type"] == "ACTION"]
+                _cached_sig = sig
             if selectable:
                 sel_pos = max(0, min(sel_pos, len(selectable) - 1))
                 cur_idx = selectable[sel_pos]
@@ -2019,7 +2078,8 @@ def tui_main(stdscr) -> None:
             if h < 16 or w < 56:
                 msg = "Terminal too small — resize to at least 56×16 (q to quit)"
                 safe_put(stdscr, max(0, h // 2), max(0, (w - len(msg)) // 2), msg, w - 1, curses.color_pair(C_CORAL))
-                stdscr.refresh()
+                stdscr.noutrefresh()
+                curses.doupdate()
                 k = stdscr.getch()
                 if k in (ord("q"), ord("Q"), 27):
                     break
@@ -2348,7 +2408,7 @@ def tui_main(stdscr) -> None:
             # ── 4. INPUT HANDLING ─────────────────────────────────────────
             key = -1
             while True:
-                stdscr.timeout(33 if streamer.running else -1)
+                stdscr.timeout(80 if streamer.running else -1)
                 try:
                     key = stdscr.getch()
                 except KeyboardInterrupt:
@@ -2422,7 +2482,8 @@ def tui_main(stdscr) -> None:
                                 cur_item["fn"]()
                             finally:
                                 stdscr.clear()
-                                stdscr.refresh()
+                                stdscr.noutrefresh()
+                                curses.doupdate()
                                 if mouse_on:
                                     set_drag_tracking(True)
                 elif key in (curses.KEY_BACKSPACE, 127, 8):
@@ -2490,6 +2551,14 @@ def tui_main(stdscr) -> None:
                     elif hit_hdr == "layout":
                         st.layout_idx = (st.layout_idx + 1) % len(LAYOUTS)
                         save_prefs(st.theme_idx, st.layout_idx, st.done_steps)
+                        continue
+                    elif hit_hdr == "rclone":
+                        st.refresh_health()
+                        streamer.start("Rclone & Drive Status", ["tools/cloud.sh", "rclone-status"])
+                        continue
+                    elif hit_hdr == "gh":
+                        st.refresh_health()
+                        streamer.start("GitHub Token Check", ["tools/cloud.sh", "gh-check"])
                         continue
 
                 if pressed and streamer.active:
@@ -2696,7 +2765,8 @@ def tui_main(stdscr) -> None:
                         cur_item["fn"]()
                     finally:
                         stdscr.clear()
-                        stdscr.refresh()
+                        stdscr.noutrefresh()
+                        curses.doupdate()
                         if mouse_on:
                             set_drag_tracking(True)
     finally:

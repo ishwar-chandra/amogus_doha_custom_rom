@@ -748,6 +748,13 @@ WATCH_SH
 
 case "${1:-}" in
 auth)
+  if ! command -v rclone >/dev/null; then
+    echo "auth: rclone is not installed." >&2
+    echo "  Arch:   sudo pacman -S rclone" >&2
+    echo "  Termux: pkg install rclone" >&2
+    echo "  Ubuntu: sudo apt install rclone" >&2
+    exit 1
+  fi
   # Google has deprecated rclone's built-in client ID, so the remote must be
   # created from your own OAuth client. Non-interactive: the token comes from
   # `rclone authorize "drive" "$RCLONE_CLIENT_ID" "$RCLONE_CLIENT_SECRET"`,
@@ -1013,6 +1020,57 @@ status)
 watch)
   need_vm watch
   watch_drive_job "${1:-auto}" ;;
+
+rclone-status)
+  echo "=== Local Rclone & Google Drive Status ==="
+  remote=${BACKUP_REMOTE%%:*}
+  if command -v rclone >/dev/null; then
+    echo "[OK]   rclone: $(rclone version 2>/dev/null | head -n 1)"
+  else
+    echo "[FAIL] rclone not installed (Arch: sudo pacman -S rclone | Termux: pkg install rclone)"
+    exit 1
+  fi
+  if command -v restic >/dev/null; then
+    echo "[OK]   restic: $(restic version 2>/dev/null | head -n 1)"
+  else
+    echo "[WARN] restic not installed locally (optional — VM installs its own)"
+  fi
+  if [ -s "$RCLONE_CONF" ]; then
+    echo "[OK]   config: $RCLONE_CONF"
+    remotes=$(rclone --config "$RCLONE_CONF" listremotes 2>/dev/null | tr '\n' ' ')
+    echo "       remotes: ${remotes:-<none>}"
+  else
+    echo "[FAIL] missing $RCLONE_CONF — run 'Setup Rclone (Drive Auth)' first"
+    exit 1
+  fi
+  if ! rclone --config "$RCLONE_CONF" listremotes 2>/dev/null | grep -qx "${remote}:"; then
+    echo "[FAIL] remote '${remote}:' not configured in $RCLONE_CONF — run 'Setup Rclone (Drive Auth)'"
+    exit 1
+  fi
+  if timeout 15 rclone --config "$RCLONE_CONF" lsd "${remote}:" >/dev/null 2>&1; then
+    echo "[OK]   Google Drive auth (${remote}:) is live and reachable"
+  else
+    echo "[FAIL] cannot reach ${remote}: (expired OAuth token or network issue) — re-run 'Setup Rclone (Drive Auth)'"
+    exit 1
+  fi
+  about=$(timeout 15 rclone --config "$RCLONE_CONF" about "${remote}:" 2>/dev/null || true)
+  [ -n "$about" ] && printf '%s\n' "$about" | sed 's/^/       /'
+  if [ -s "$RESTIC_PASS_FILE" ]; then
+    echo "[OK]   local passphrase: $RESTIC_PASS_FILE"
+  else
+    echo "[WARN] local passphrase missing ($RESTIC_PASS_FILE; auto-recovers from Drive if present)"
+  fi
+  if timeout 15 rclone --config "$RCLONE_CONF" lsf "$PASS_REMOTE" >/dev/null 2>&1; then
+    echo "[OK]   Drive passphrase backup: $PASS_REMOTE"
+  else
+    echo "[WARN] Drive passphrase backup not found at $PASS_REMOTE"
+  fi
+  snap_line=$(timeout 15 rclone --config "$RCLONE_CONF" lsl "$BACKUP_REMOTE/restic/snapshots" 2>/dev/null | sort -k2,3 | tail -n 1 || true)
+  if [ -n "$snap_line" ]; then
+    echo "[OK]   latest Drive snapshot: $(printf '%s' "$snap_line" | awk '{print $2, $3, substr($4,1,8)}')"
+  else
+    echo "[WARN] no restic snapshots yet under $BACKUP_REMOTE/restic/snapshots"
+  fi ;;
 
 reset)
   [ -s "$RCLONE_CONF" ] || { echo "reset: missing rclone config: $RCLONE_CONF" >&2; exit 1; }
@@ -1521,7 +1579,7 @@ REMOTE
 case "${1:-}" in
   setup|build|state|stop|verify|release|ota|att|logs|ssh|ssh-warm|fetch|finish|auto-finish|delete|pipeline|pipeline-logs|pipeline-stop)
     resolve_instance; resolve_vuser ;;
-  create|build-both|validate|backup-auth|backup|restore|backup-status|backup-watch|backup-reset|-h|--help|help|'')
+  create|build-both|validate|backup-auth|rclone-status|backup|restore|backup-status|backup-watch|backup-reset|-h|--help|help|'')
     # create/build-both may run on a fresh project, so default name and zone.
     NAME=${NAME:-crdroid-build}
     ZONE=${ZONE:-asia-south1-a} ;;
@@ -2409,6 +2467,7 @@ PYEOF
 
 
 backup-auth)   shift; cmd_drive_backup auth "$@" ;;
+rclone-status) shift; cmd_drive_backup rclone-status "$@" ;;
 backup)        shift; cmd_drive_backup backup "$@" ;;
 restore)       shift; cmd_drive_backup restore "$@" ;;
 backup-status) shift; cmd_drive_backup status "$@" ;;
@@ -2419,7 +2478,7 @@ backup-reset)  shift; cmd_drive_backup reset "$@" ;;
   echo "  VM:      create | setup | ssh | att | stop | delete"
   echo "  Build:   build | pipeline | logs [--full] | pipeline-logs | state | verify | fetch | validate"
   echo "  GitHub:  gh-check | gh-set | release | ota | promote"
-  echo "  Drive:   backup-auth | backup | restore | backup-watch | backup-status | backup-reset"
+  echo "  Drive:   backup-auth | rclone-status | backup | restore | backup-watch | backup-status | backup-reset"
   exit 0 ;;
 *)      sed -n '2,26p' "$0"; exit 1 ;;
 esac
