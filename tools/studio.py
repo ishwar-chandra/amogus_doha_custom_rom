@@ -101,13 +101,38 @@ C_BTN = 15      # Clickable action button pill
 C_BTN_ALT = 16  # Active toggle button pill (purple/amber)
 C_LOG_SEL = 17  # Mouse-selected log text highlight
 
+_NF = os.environ.get("NERD_FONTS", "1").lower() not in ("0", "false", "no", "off")
+ICONS = {
+    "brand":    "" if _NF else "✦",   # nf-fa-android
+    "folder":   "" if _NF else "~",   # nf-fa-folder_open
+    "branch":   "" if _NF else "⎇",   # nf-dev-git_branch
+    "theme":    "" if _NF else "◐",   # nf-fae-palette_color
+    "layout":   "" if _NF else "⊞",   # nf-fa-columns
+    "cloud":    "" if _NF else "↻",   # nf-fa-cloud
+    "github":   "" if _NF else "●",   # nf-oct-mark_github
+    "vm":       "" if _NF else "◈",   # nf-fa-server
+    "build":    "" if _NF else "⚙",   # nf-fa-cogs
+    "pipeline": "" if _NF else "❖",   # nf-fa-rocket
+    "device":   "" if _NF else "◎",   # nf-fa-mobile
+    "shell":    "" if _NF else "$",   # nf-fa-terminal
+    "cpu":      "" if _NF else "◈",   # nf-fa-microchip
+    "cube":     "" if _NF else "❖",   # nf-fa-cube
+    "done":     "" if _NF else "✓",   # nf-fa-check_circle
+    "next":     "" if _NF else "▶",   # nf-fa-play_circle
+    "pending":  "" if _NF else "◻",   # nf-fa-circle_o
+    "warn":     "" if _NF else "▲",   # nf-fa-warning
+    "live":     "" if _NF else "●",   # nf-fa-circle
+    "tty":      "" if _NF else "◆",   # nf-fa-terminal
+    "config":   "" if _NF else "⚙",   # nf-fa-cog
+}
+
 CAT_META = {
-    "VM":       {"icon": "◈", "color": C_BLUE},
-    "BUILD":    {"icon": "⚙", "color": C_GREEN},
-    "PIPELINE": {"icon": "❖", "color": C_PURPLE},
-    "BACKUP":   {"icon": "↻", "color": C_AMBER},
-    "DEVICE":   {"icon": "◎", "color": C_TEAL},
-    "GIT":      {"icon": "⎇", "color": C_TEAL},
+    "VM":       {"icon": ICONS["vm"],       "color": C_BLUE},
+    "BUILD":    {"icon": ICONS["build"],    "color": C_GREEN},
+    "PIPELINE": {"icon": ICONS["pipeline"], "color": C_PURPLE},
+    "BACKUP":   {"icon": ICONS["cloud"],    "color": C_AMBER},
+    "DEVICE":   {"icon": ICONS["device"],   "color": C_TEAL},
+    "GIT":      {"icon": ICONS["branch"],   "color": C_TEAL},
 }
 
 
@@ -270,7 +295,13 @@ def build_table_rows(
                 break
             widths[widest] -= 1
     elif total < avail and ncols >= 2:
-        widths[-1] += min(18, avail - total)
+        extra = avail - total
+        if ncols >= 3:
+            add_mid = extra * 2 // 5
+            widths[-2] += add_mid
+            widths[-1] += extra - add_mid
+        else:
+            widths[-1] += extra
 
     def hline(left: str, mid: str, right: str) -> str:
         return left + mid.join(h * (cw + 2) for cw in widths) + right
@@ -278,8 +309,9 @@ def build_table_rows(
     out: list[tuple[str, object]] = []
     top = hline(tl, tm, tr)
     if title and len(top) > len(title) + 6:
-        top = tl + h + f" {title} " + top[len(title) + 4:]
-    out.append((top, curses.color_pair(C_LINE)))
+        out.append(("__TTITLE__", (tl + h, f" {title} ", top[len(title) + 4:])))
+    else:
+        out.append((top, curses.color_pair(C_LINE)))
     out.append(("__TROW__", (headers, widths, v, True)))
     out.append((hline(ml, mm, mr), curses.color_pair(C_LINE)))
     for r in rows:
@@ -1684,18 +1716,18 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
 def draw_welcome_box(win, y: int, x: int, w: int, st: State, total_actions: int) -> tuple[int, dict[str, tuple[int, int, int]]]:
     """Minimal Command Code top bar: monochrome brand + subtle dark pills + quiet hairline."""
     hdr_btns: dict[str, tuple[int, int, int]] = {}
-    t_pill = f" ◐ {st.theme_name} "
-    l_pill = f" ⊞ {st.layout_label} "
+    t_pill = f" {ICONS['theme']} {st.theme_name} "
+    l_pill = f" {ICONS['layout']} {st.layout_label} "
     nxt = st.next_step()
     done_n = st.core_done_count()
-    nxt_badge = f"▶ {STEP_LABELS[nxt]}  {done_n}/6" if nxt else f"✓ all done  {done_n}/6"
+    nxt_badge = f"{ICONS['next']} {STEP_LABELS[nxt]}  {done_n}/6" if nxt else f"{ICONS['done']} all done  {done_n}/6"
     nxt_col = C_CORAL if nxt else C_GREEN
 
     cx = x
-    cx += safe_put(win, y, cx, "✦ ", w, curses.color_pair(C_CORAL) | curses.A_BOLD)
+    cx += safe_put(win, y, cx, f"{ICONS['brand']} ", w, curses.color_pair(C_GREEN) | curses.A_BOLD)
     cx += safe_put(win, y, cx, "doha", max(0, w - (cx - x)), curses.color_pair(C_TEXT) | curses.A_BOLD)
-    cx += safe_put(win, y, cx, f"  ~/amogus_doha", max(0, w - (cx - x)), curses.color_pair(C_MUTED))
-    cx += safe_put(win, y, cx, f"  ⎇ {st.branch}", max(0, w - (cx - x)), curses.color_pair(C_MUTED))
+    cx += safe_put(win, y, cx, f"  {ICONS['folder']} amogus_doha", max(0, w - (cx - x)), curses.color_pair(C_MUTED))
+    cx += safe_put(win, y, cx, f"  {ICONS['branch']} {st.branch}", max(0, w - (cx - x)), curses.color_pair(C_PURPLE))
 
     lx = x + w - disp_width(l_pill)
     tx = lx - disp_width(t_pill) - 1
@@ -1711,10 +1743,10 @@ def draw_welcome_box(win, y: int, x: int, w: int, st: State, total_actions: int)
             right_edge = nx - 2
         # Compact clickable health pills: rclone + gh (shown when width allows)
         rc_lbl, rc_col = (
-            ("● rclone", C_GREEN) if st.rclone_state == "ok"
-            else (("◐ rclone", C_AMBER) if st.rclone_state == "unconfigured" else ("○ rclone", C_RED))
+            (f"{ICONS['cloud']} rclone", C_GREEN) if st.rclone_state == "ok"
+            else ((f"{ICONS['cloud']} rclone", C_AMBER) if st.rclone_state == "unconfigured" else (f"{ICONS['warn']} rclone", C_RED))
         )
-        gh_lbl, gh_col = ("● gh", C_GREEN) if st.gh_state == "ok" else ("○ gh", C_AMBER)
+        gh_lbl, gh_col = (f"{ICONS['github']} gh", C_GREEN) if st.gh_state == "ok" else (f"{ICONS['github']} gh", C_AMBER)
         gh_x = right_edge - disp_width(gh_lbl)
         if gh_x > cx + 2:
             safe_put(win, y, gh_x, gh_lbl, disp_width(gh_lbl), curses.color_pair(gh_col))
@@ -2164,7 +2196,12 @@ def tui_main(stdscr) -> None:
                     if item["type"] == "SPACER":
                         continue
                     elif item["type"] == "HEADER":
-                        safe_put(stdscr, ry, list_x, item["label"], list_w, curses.color_pair(C_MUTED) | curses.A_BOLD)
+                        h_meta = CAT_META.get(item.get("cat", ""), {"icon": "▸", "color": C_MUTED})
+                        h_txt = f"{h_meta['icon']} {item['label']}"
+                        hw = safe_put(stdscr, ry, list_x, h_txt, list_w, curses.color_pair(h_meta["color"]) | curses.A_BOLD)
+                        rem_w = list_w - hw - 1
+                        if rem_w > 2:
+                            safe_put(stdscr, ry, list_x + hw + 1, "─" * rem_w, rem_w, curses.color_pair(C_LINE))
                     else:
                         menu_row_map[ry] = selectable.index(m_idx)
                         is_sel = (m_idx == cur_idx)
@@ -2172,7 +2209,7 @@ def tui_main(stdscr) -> None:
                         is_done = bool(step_id and step_id in st.done_steps)
                         is_next = bool(step_id and step_id == st.next_step())
                         if is_sel:
-                            pfx = "❯✓" if is_done else ("❯▶" if is_next else "❯ ")
+                            pfx = f"❯{ICONS['done']}" if is_done else (f"❯{ICONS['next']}" if is_next else "❯ ")
                             if item["danger"] and not is_done:
                                 safe_put(stdscr, ry, list_x, pfx, 2, curses.color_pair(C_SEL_RED) | curses.A_BOLD)
                                 safe_put(stdscr, ry, list_x + 2, pad_w(item["label"], list_w - 2), list_w - 2, curses.color_pair(C_SEL_RED) | curses.A_BOLD)
@@ -2181,13 +2218,13 @@ def tui_main(stdscr) -> None:
                                 safe_put(stdscr, ry, list_x + 2, pad_w(item["label"], list_w - 2), list_w - 2, curses.color_pair(C_SEL_BG) | curses.A_BOLD)
                         else:
                             if is_done:
-                                safe_put(stdscr, ry, list_x, "✓", 1, curses.color_pair(C_GREEN) | curses.A_BOLD)
+                                safe_put(stdscr, ry, list_x, ICONS["done"], 1, curses.color_pair(C_GREEN) | curses.A_BOLD)
                                 safe_put(stdscr, ry, list_x + 2, item["label"], list_w - 3, curses.color_pair(C_GREEN))
                             elif is_next:
-                                safe_put(stdscr, ry, list_x, "▶", 1, curses.color_pair(C_CORAL) | curses.A_BOLD)
+                                safe_put(stdscr, ry, list_x, ICONS["next"], 1, curses.color_pair(C_CORAL) | curses.A_BOLD)
                                 safe_put(stdscr, ry, list_x + 2, item["label"], list_w - 3, curses.color_pair(C_TEXT) | curses.A_BOLD)
                             elif step_id:
-                                safe_put(stdscr, ry, list_x, "◻", 1, curses.color_pair(C_RED if item["danger"] else C_MUTED))
+                                safe_put(stdscr, ry, list_x, ICONS["pending"], 1, curses.color_pair(C_RED if item["danger"] else C_MUTED))
                                 safe_put(stdscr, ry, list_x + 2, item["label"], list_w - 3, curses.color_pair(C_RED if item["danger"] else C_SUB))
                             elif item["danger"]:
                                 safe_put(stdscr, ry, list_x, "·", 1, curses.color_pair(C_RED))
@@ -2211,19 +2248,41 @@ def tui_main(stdscr) -> None:
             elif cur_item is not None:
                 gw = max(16, right_w - 1)
                 cur_step = cur_item.get("step")
+                cat_key = cur_item.get("cat", "BUILD")
+                cat_m = CAT_META.get(cat_key, {"icon": "▸", "color": C_BLUE})
+                cat_chip = f" {cat_m['icon']} {cat_key} "
+                cat_attr = curses.color_pair(cat_m["color"]) | curses.A_BOLD | curses.A_REVERSE
                 if cur_step and cur_step in st.done_steps:
-                    tag_right, tag_col = "✓ done", C_GREEN
+                    tag_right, tag_attr = f" {ICONS['done']} DONE ", curses.color_pair(C_GREEN) | curses.A_BOLD | curses.A_REVERSE
                 elif cur_step and cur_step == st.next_step():
-                    tag_right, tag_col = "▶ next step", C_CORAL
+                    tag_right, tag_attr = f" {ICONS['next']} NEXT STEP ", curses.color_pair(C_BTN_ALT) | curses.A_BOLD
                 elif cur_step:
-                    tag_right, tag_col = "◻ pending", C_MUTED
+                    tag_right, tag_attr = f" {ICONS['pending']} PENDING ", curses.color_pair(C_BTN)
                 elif cur_item.get("inline"):
-                    tag_right, tag_col = "● inline stream", C_MUTED
+                    tag_right, tag_attr = f" {ICONS['live']} LIVE STREAM ", curses.color_pair(C_TEAL) | curses.A_BOLD | curses.A_REVERSE
                 else:
-                    tag_right, tag_col = "interactive", C_MUTED
+                    tag_right, tag_attr = f" {ICONS['tty']} INTERACTIVE ", curses.color_pair(C_BLUE) | curses.A_BOLD | curses.A_REVERSE
 
-                g_rows: list[tuple] = [("__HEADER__", None)]
+                g_rows: list[tuple] = [("__HEADER__", (cat_chip, cat_attr, tag_right, tag_attr))]
                 g_rows.append(("─" * gw, curses.color_pair(C_LINE)))
+
+                # Important status & context chips strip
+                meta_chips: list[tuple[str, int]] = [
+                    (f" {ICONS['branch']} {st.branch} ", curses.color_pair(C_PURPLE) | curses.A_BOLD | curses.A_REVERSE),
+                    (f" {ICONS['cpu']} {st.profile['name']} ", curses.color_pair(C_BTN) | curses.A_BOLD),
+                ]
+                if st.only_variant:
+                    meta_chips.append((f" {ICONS['cube']} {st.only_variant} only ", curses.color_pair(C_AMBER) | curses.A_BOLD | curses.A_REVERSE))
+                if cur_item["danger"]:
+                    meta_chips.append((f" {ICONS['warn']} CONFIRM [y/N] ", curses.color_pair(C_SEL_RED) | curses.A_BOLD))
+                if cat_key == "BACKUP" and st.rclone_state != "ok":
+                    meta_chips.append((f" {ICONS['cloud']} RCLONE SETUP NEEDED ", curses.color_pair(C_AMBER) | curses.A_BOLD | curses.A_REVERSE))
+                if cur_step:
+                    meta_chips.append((
+                        " [Space] uncheck " if cur_step in st.done_steps else " [Enter] run · [Space] done ",
+                        curses.color_pair(C_BTN),
+                    ))
+                g_rows.append(("__CHIPS__", meta_chips))
                 g_rows.append(("", 0))
 
                 for line in textwrap.wrap(cur_item["desc"], width=gw):
@@ -2232,44 +2291,54 @@ def tui_main(stdscr) -> None:
                 g_rows.append(("", 0))
                 for idx_l, line in enumerate(textwrap.wrap(cur_item["tip"], width=max(12, gw - 2))):
                     prefix = "└ " if idx_l == 0 else "  "
-                    g_rows.append((prefix + line, curses.color_pair(C_MUTED)))
-
-                if cur_item["danger"]:
-                    g_rows.append(("└ ▲ asks [y/N] confirmation before running", curses.color_pair(C_RED)))
-                if cur_step:
-                    step_hint = "└ press [Space] to uncheck · [0] to reset all" if cur_step in st.done_steps else "└ press [Enter] to run · [Space] to mark done"
-                    g_rows.append((step_hint, curses.color_pair(C_MUTED)))
+                    g_rows.append((prefix + line, curses.color_pair(C_AMBER if idx_l == 0 else C_MUTED)))
 
                 g_rows.append(("", 0))
 
-                # Rounded Command Code shell card
+                # Rounded Command Code shell card with colored header chips & syntax highlighting
                 box_w = gw
                 inner_w = max(10, box_w - 4)
-                top_lbl = "─ shell "
-                g_rows.append(("╭" + top_lbl + "─" * max(0, box_w - 2 - len(top_lbl)) + "╮", curses.color_pair(C_LINE)))
+                mode_chip = f" {ICONS['live']} live " if cur_item.get("inline") else f" {ICONS['tty']} tty "
+                mode_attr = (curses.color_pair(C_GREEN) if cur_item.get("inline") else curses.color_pair(C_AMBER)) | curses.A_BOLD
+                g_rows.append(("__SHELL_TOP__", (box_w, f" {ICONS['shell']} SHELL ", mode_chip, mode_attr)))
 
                 toks = cur_item["cmd"].split(" ")
-                segs = [("$", C_CORAL, True)]
+                segs: list[tuple[str, int, bool]] = [("$", C_CORAL, True)]
                 seen_c = False
+                seen_sub = False
                 for tok in toks:
+                    if not tok:
+                        continue
                     if not seen_c and "=" in tok and not tok.startswith("-"):
-                        segs.append((tok, C_MUTED, False))
+                        ek, ev = tok.split("=", 1)
+                        segs.append((ek + "=", C_AMBER, True))
+                        if ev:
+                            segs.append((ev, C_TEAL, False))
                     elif not seen_c:
-                        segs.append((tok, C_TEXT, True))
+                        segs.append((tok, C_BLUE, True))
                         seen_c = True
-                    elif tok.startswith("-"):
-                        segs.append((tok, C_MUTED, False))
-                    elif tok in ("&&", "||", "|"):
-                        segs.append((tok, C_MUTED, False))
+                        seen_sub = False
+                    elif tok in ("&&", "||", "|", ";"):
+                        segs.append((tok, C_CORAL, True))
                         seen_c = False
+                        seen_sub = False
+                    elif tok.startswith("-"):
+                        segs.append((tok, C_PURPLE, True))
+                    elif not seen_sub and not tok.startswith(("/", "./", "~", "'", '"')):
+                        segs.append((tok, C_GREEN, True))
+                        seen_sub = True
+                    elif tok.startswith(("/", "./", "~", "'", '"', "http://", "https://")) or "=" in tok:
+                        segs.append((tok, C_TEAL, False))
                     else:
-                        segs.append((tok, C_SUB, False))
+                        segs.append((tok, C_TEXT, False))
 
                 c_lines: list[list[tuple[str, int, bool]]] = [[]]
                 cw_cur = 0
-                for txt_s, cid, bld in segs:
+                for idx_s, (txt_s, cid, bld) in enumerate(segs):
                     tw = disp_width(txt_s)
-                    sep = 1 if c_lines[-1] else 0
+                    # Keep ENV=VALUE joined without a space between key= and value
+                    no_sep = idx_s > 0 and segs[idx_s - 1][0].endswith("=") and segs[idx_s - 1][1] == C_AMBER
+                    sep = 0 if (not c_lines[-1] or no_sep) else 1
                     if cw_cur + sep + tw <= inner_w:
                         if sep:
                             c_lines[-1].append((" ", C_TEXT, False))
@@ -2300,17 +2369,42 @@ def tui_main(stdscr) -> None:
                     ["Theme / Layout", f"{st.theme_name} · {st.layout_label}", "[g] theme · [v] layout"],
                     ["Pipeline Steps", f"{st.core_done_count()}/6 complete", "Next: " + (STEP_LABELS[st.next_step()] if st.next_step() else "All done")],
                 ]
-                g_rows.extend(build_table_rows("Active Configuration", ["Setting", "Value", "Notes"], cfg_rows, gw, style=t_style))
+                g_rows.extend(build_table_rows(f"{ICONS['config']} Active Configuration", ["Setting", "Value", "Notes"], cfg_rows, gw, style=t_style))
 
                 max_gs = max(0, len(g_rows) - right_h)
                 guide_scroll = max(0, min(guide_scroll, max_gs))
                 visible = g_rows[guide_scroll:guide_scroll + right_h]
                 for i, (kind, payload) in enumerate(visible):
                     if kind == "__HEADER__":
-                        safe_put(stdscr, right_y + i, right_x, cur_item["label"], gw - disp_width(tag_right) - 2, curses.color_pair(C_TEXT) | curses.A_BOLD)
-                        cx_cat = right_x + gw - disp_width(tag_right)
+                        c_chip, c_attr, t_right, t_attr = payload
+                        cx_h = right_x
+                        cx_h += safe_put(stdscr, right_y + i, cx_h, c_chip, max(0, gw - disp_width(t_right) - 2), c_attr)
+                        cx_h += 1
+                        title_room = max(0, right_x + gw - disp_width(t_right) - 2 - cx_h)
+                        if title_room > 2:
+                            safe_put(stdscr, right_y + i, cx_h, cur_item["label"], title_room, curses.color_pair(C_TEXT) | curses.A_BOLD)
+                        cx_cat = right_x + gw - disp_width(t_right)
                         if cx_cat > right_x + 4:
-                            safe_put(stdscr, right_y + i, cx_cat, tag_right, disp_width(tag_right), curses.color_pair(tag_col))
+                            safe_put(stdscr, right_y + i, cx_cat, t_right, disp_width(t_right), t_attr)
+                    elif kind == "__CHIPS__":
+                        cx_p = right_x
+                        for chip_txt, chip_attr in payload:
+                            cw_p = disp_width(chip_txt)
+                            if cx_p + cw_p > right_x + gw:
+                                break
+                            cx_p += safe_put(stdscr, right_y + i, cx_p, chip_txt, right_x + gw - cx_p, chip_attr)
+                            cx_p += 1
+                    elif kind == "__SHELL_TOP__":
+                        bw, sh_lbl, m_chip, m_attr = payload
+                        cx_s = right_x
+                        cx_s += safe_put(stdscr, right_y + i, cx_s, "╭─", 2, curses.color_pair(C_LINE))
+                        cx_s += safe_put(stdscr, right_y + i, cx_s, sh_lbl, max(0, right_x + bw - 2 - cx_s), curses.color_pair(C_BTN) | curses.A_BOLD)
+                        cx_s += safe_put(stdscr, right_y + i, cx_s, "─", 1, curses.color_pair(C_LINE))
+                        cx_s += safe_put(stdscr, right_y + i, cx_s, m_chip, max(0, right_x + bw - 2 - cx_s), m_attr)
+                        fill_n = max(0, (right_x + bw - 1) - cx_s)
+                        if fill_n > 0:
+                            cx_s += safe_put(stdscr, right_y + i, cx_s, "─" * fill_n, fill_n, curses.color_pair(C_LINE))
+                        safe_put(stdscr, right_y + i, right_x + bw - 1, "╮", 1, curses.color_pair(C_LINE))
                     elif kind == "__CMD__":
                         cl, bw = payload
                         safe_put(stdscr, right_y + i, right_x, "│", 1, curses.color_pair(C_LINE))
@@ -2318,6 +2412,12 @@ def tui_main(stdscr) -> None:
                         for txt_s, cid, bld in cl:
                             cx_c += safe_put(stdscr, right_y + i, cx_c, txt_s, right_x + bw - 2 - cx_c, curses.color_pair(cid) | (curses.A_BOLD if bld else 0))
                         safe_put(stdscr, right_y + i, right_x + bw - 1, "│", 1, curses.color_pair(C_LINE))
+                    elif kind == "__TTITLE__":
+                        t_l, t_chip, t_r = payload
+                        cx_tt = right_x
+                        cx_tt += safe_put(stdscr, right_y + i, cx_tt, t_l, gw, curses.color_pair(C_LINE))
+                        cx_tt += safe_put(stdscr, right_y + i, cx_tt, t_chip, max(0, right_x + gw - cx_tt), curses.color_pair(C_BTN) | curses.A_BOLD)
+                        safe_put(stdscr, right_y + i, cx_tt, t_r, max(0, right_x + gw - cx_tt), curses.color_pair(C_LINE))
                     elif kind == "__TROW__":
                         cells, widths, vbar, is_hdr = payload
                         cx_t = right_x
@@ -2330,7 +2430,18 @@ def tui_main(stdscr) -> None:
                             elif ci == 0:
                                 attr_t = curses.color_pair(C_TEXT) | curses.A_BOLD
                             elif ci == 1:
-                                attr_t = curses.color_pair(C_GREEN if "complete" in val else C_BLUE)
+                                if "complete" in val or "configured (gdrive:)" in val:
+                                    attr_t = curses.color_pair(C_GREEN) | curses.A_BOLD
+                                elif "not installed" in val:
+                                    attr_t = curses.color_pair(C_RED) | curses.A_BOLD
+                                elif "not configured" in val or "SKIP_SYNC=1" in val or "NO_DELETE=1" in val:
+                                    attr_t = curses.color_pair(C_AMBER) | curses.A_BOLD
+                                elif val == "erofs":
+                                    attr_t = curses.color_pair(C_PURPLE) | curses.A_BOLD
+                                elif "debloat + vanilla" in val:
+                                    attr_t = curses.color_pair(C_TEAL) | curses.A_BOLD
+                                else:
+                                    attr_t = curses.color_pair(C_BLUE) | curses.A_BOLD
                             else:
                                 attr_t = curses.color_pair(C_MUTED)
                             cx_t += safe_put(stdscr, right_y + i, cx_t, cell_txt, cw + 2, attr_t)
