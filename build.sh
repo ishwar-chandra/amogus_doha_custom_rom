@@ -344,6 +344,59 @@ if command -v ccache >/dev/null; then
   ccache --set-config=inode_cache=true >/dev/null 2>&1 || true
   ccache --set-config=base_dir=/ >/dev/null
   ccache --set-config=hash_dir=false >/dev/null
+  ccache --set-config=sloppiness=time_macros,include_file_mtime,include_file_ctime >/dev/null 2>&1 || true
+fi
+
+# RAM-aware Soong/Siso memory-stall protection (Android 17 soong_build + R8 spikes):
+# - GOMEMLIMIT prevents soong_build Go heap from causing swap storms on <=56 GiB hosts
+# - NINJA_HIGHMEM_NUM_JOBS caps simultaneous highmem/R8/link jobs independently of -j
+_host_ram_gb=$(awk '/MemTotal:/{printf "%d", $2/1048576}' /proc/meminfo 2>/dev/null || echo 64)
+if [ "$_host_ram_gb" -le 56 ]; then
+  export GOMEMLIMIT="${GOMEMLIMIT:-28GiB}"
+  export NINJA_HIGHMEM_NUM_JOBS="${NINJA_HIGHMEM_NUM_JOBS:-2}"
+elif [ "$_host_ram_gb" -le 96 ]; then
+  export GOMEMLIMIT="${GOMEMLIMIT:-46GiB}"
+  export NINJA_HIGHMEM_NUM_JOBS="${NINJA_HIGHMEM_NUM_JOBS:-3}"
+fi
+
+# Idempotent R8 highmem_pool guard (LineageOS Gerrit 506574): prevents Siso from
+# launching 12x 4 GB-heap local R8 jobs simultaneously on 48 GB RAM hosts.
+if [ -f "$SRC/build/soong/java/dex.go" ]; then
+  python3 - "$SRC/build/soong/java/dex.go" <<'PYEOF'
+import re, sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+txt = p.read_text()
+pool_sym = "android.HighmemPool" if "android.HighmemPool" in txt else ("highmemPool" if "highmemPool" in txt else None)
+if pool_sym:
+    changed = 0
+    for rule_name in ("r8", "d8r8", "d8IncR8"):
+        pat = re.compile(
+            rf'({rule_name}\s*=\s*pctx\.AndroidStaticRule\(\s*"{rule_name}"\s*,\s*blueprint\.RuleParams\{{)(.*?)(\}}\s*,)',
+            re.S,
+        )
+        def _add_pool(m):
+            nonlocal changed
+            body = m.group(2)
+            if "Pool:" in body:
+                return m.group(0)
+            changed += 1
+            return m.group(1) + body.rstrip() + f"
+			Pool:        {pool_sym},
+		" + m.group(3)
+        txt = pat.sub(_add_pool, txt, count=1)
+    if changed:
+        p.write_text(txt)
+        print(f"build.sh: patched {changed} local R8 rule(s) in build/soong/java/dex.go to use {pool_sym}")
+PYEOF
+fi
+
+# Optional hybrid Siso + local bazel-remote cache (if daemon is listening on 127.0.0.1:9092)
+if [ "${USE_BAZEL_REMOTE:-auto}" != "0" ] && (exec 3<>/dev/tcp/127.0.0.1/9092) 2>/dev/null; then
+  exec 3>&- 2>/dev/null || true
+  export USE_RBE=true USE_RBEPROXY=false RBE_service=127.0.0.1:9092
+  echo "build.sh: detected local bazel-remote on 127.0.0.1:9092 (enabled Siso hybrid cache)"
 fi
 
 if [ "$DEV_BUILD" = 1 ]; then

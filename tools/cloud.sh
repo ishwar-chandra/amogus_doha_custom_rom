@@ -1148,7 +1148,7 @@ mount_ssds() {
         sudo mkdir -p "$mnt"
         [ -n "$(sudo blkid -o value -s TYPE /dev/disk/by-id/google-data 2>/dev/null)" ] ||
           sudo mkfs.ext4 -F -m 0 /dev/disk/by-id/google-data >/dev/null
-        sudo mount -o noatime,nodiratime /dev/disk/by-id/google-data "$mnt"
+        sudo mount -o noatime,nodiratime,barrier=0,commit=60 /dev/disk/by-id/google-data "$mnt"
         sudo chown "$(id -u):$(id -g)" "$mnt"
       fi
     else
@@ -1164,7 +1164,7 @@ mount_ssds() {
     n=$((n + 1)); mnt=$([ $n = 1 ] && echo "$BUILD" || echo "$CACHE")
     [ -e "$dev" ] || continue
     if mountpoint -q "$mnt"; then
-      sudo mount -o remount,noatime,nodiratime "$mnt" 2>/dev/null || true
+      sudo mount -o remount,noatime,nodiratime,barrier=0 "$mnt" 2>/dev/null || true
       continue
     fi
     sudo mkdir -p "$mnt"
@@ -1174,7 +1174,7 @@ mount_ssds() {
     # Ephemeral local NVMe scratch disks don't need ext4 journaling.
     [ -n "$(sudo blkid -o value -s TYPE "$dev" 2>/dev/null)" ] ||
       sudo mkfs.ext4 -F -m 0 -O ^has_journal "$dev" >/dev/null
-    sudo mount -o noatime,nodiratime "$dev" "$mnt"
+    sudo mount -o noatime,nodiratime,barrier=0 "$dev" "$mnt"
     sudo chown "$(id -u):$(id -g)" "$mnt"
   done
 }
@@ -1196,17 +1196,42 @@ grow_root() {
 }
 
 ensure_swap() {
-  local f=$CACHE/swap
+  local f=$CACHE/swap zram_ok=0 ram_gb zram_gb
   mkdir -p "$CACHE"
+  # 1. ZRAM (priority 100): compresses cold anon pages in RAM instead of disk swap thrashing
+  ram_gb=$(awk '/MemTotal:/{printf "%d", $2/1048576}' /proc/meminfo 2>/dev/null || echo 48)
+  zram_gb=$(( ram_gb / 2 ))
+  [ "$zram_gb" -gt 32 ] && zram_gb=32
+  [ "$zram_gb" -lt 8 ] && zram_gb=8
+  if swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/dev/zram0'; then
+    zram_ok=1
+  elif sudo modprobe zram num_devices=1 2>/dev/null && [ -b /dev/zram0 ]; then
+    if [ "$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)" = 0 ]; then
+      echo zstd | sudo tee /sys/block/zram0/comp_algorithm >/dev/null 2>&1 ||
+        echo lz4 | sudo tee /sys/block/zram0/comp_algorithm >/dev/null 2>&1 || true
+      echo "${zram_gb}G" | sudo tee /sys/block/zram0/disksize >/dev/null 2>&1 || true
+      sudo mkswap /dev/zram0 >/dev/null 2>&1 || true
+    fi
+    sudo swapon -p 100 /dev/zram0 2>/dev/null && zram_ok=1 || true
+  fi
+  # 2. Disk swapfile (priority 10): OOM safety net behind ZRAM
   if [ ! -e "$f" ]; then
     fallocate -l "${SWAP_GB}G" "$f" 2>/dev/null ||
       dd if=/dev/zero of="$f" bs=1M count=$((SWAP_GB * 1024)) status=none
     chmod 600 "$f"; sudo chown 0:0 "$f"   # mkswap refuses a user-owned file
     sudo mkswap "$f" >/dev/null
   fi
-  swapon --show=NAME --noheadings | grep -qx "$f" || sudo swapon "$f" 2>/dev/null || true
-  # Keep hot Soong/Ninja heaps & dentry/inode cache in RAM; batch NVMe flushes.
-  sudo sysctl -q -w vm.swappiness=10 vm.vfs_cache_pressure=50 vm.dirty_ratio=40 vm.dirty_background_ratio=10 2>/dev/null || true
+  swapon --show=NAME --noheadings | grep -qx "$f" || sudo swapon -p 10 "$f" 2>/dev/null || true
+  # 3. Kernel VM + THP + nsjail tuning for Android 17 Soong/Siso/R8 on 48 GB RAM
+  if [ "$zram_ok" = 1 ]; then
+    sudo sysctl -q -w vm.swappiness=180 vm.page-cluster=0 vm.watermark_boost_factor=0       vm.watermark_scale_factor=125 2>/dev/null || true
+  else
+    sudo sysctl -q -w vm.swappiness=10 2>/dev/null || true
+  fi
+  sudo sysctl -q -w vm.vfs_cache_pressure=50 vm.dirty_ratio=10 vm.dirty_background_ratio=5     kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
+  [ -w /sys/kernel/mm/transparent_hugepage/enabled ] &&
+    echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null 2>&1 ||
+    sudo sh -c 'echo madvise > /sys/kernel/mm/transparent_hugepage/enabled' 2>/dev/null || true
 }
 
 install_deps() {
@@ -1424,9 +1449,29 @@ export REPO_DEPTH="${REPO_DEPTH:-}"
 # so resolve it here where nproc means this machine.
 case "${SYNC_JOBS:-nproc}" in nproc|"") SYNC_JOBS=$(nproc) ;; esac
 export SYNC_JOBS
-# The swap device does not survive a reboot even though the file does.
+# Ensure ZRAM (prio 100) + disk swapfile (prio 10) + low-stall sysctl/THP/nsjail on every build.
+_zram_ok=0
+if swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/dev/zram0'; then
+  _zram_ok=1
+elif sudo modprobe zram num_devices=1 2>/dev/null && [ -b /dev/zram0 ]; then
+  _zgb=$(( _vm_ram_gb / 2 )); [ "$_zgb" -gt 32 ] && _zgb=32; [ "$_zgb" -lt 8 ] && _zgb=8
+  if [ "$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)" = 0 ]; then
+    echo zstd | sudo tee /sys/block/zram0/comp_algorithm >/dev/null 2>&1 ||
+      echo lz4 | sudo tee /sys/block/zram0/comp_algorithm >/dev/null 2>&1 || true
+    echo "${_zgb}G" | sudo tee /sys/block/zram0/disksize >/dev/null 2>&1 || true
+    sudo mkswap /dev/zram0 >/dev/null 2>&1 || true
+  fi
+  sudo swapon -p 100 /dev/zram0 2>/dev/null && _zram_ok=1 || true
+fi
 swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$CACHE/swap" ||
-  sudo swapon "$CACHE/swap" 2>/dev/null || true
+  sudo swapon -p 10 "$CACHE/swap" 2>/dev/null || true
+if [ "$_zram_ok" = 1 ]; then
+  sudo sysctl -q -w vm.swappiness=180 vm.page-cluster=0 vm.watermark_boost_factor=0     vm.watermark_scale_factor=125 2>/dev/null || true
+else
+  sudo sysctl -q -w vm.swappiness=10 2>/dev/null || true
+fi
+sudo sysctl -q -w vm.vfs_cache_pressure=50 vm.dirty_ratio=10 vm.dirty_background_ratio=5   kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
+sudo sh -c 'echo madvise > /sys/kernel/mm/transparent_hugepage/enabled' 2>/dev/null || true
 if [ "${DOHA_LOCK_HELD:-0}" != 1 ]; then
   exec 9>/tmp/doha-build.lock
   if ! flock -n 9; then
