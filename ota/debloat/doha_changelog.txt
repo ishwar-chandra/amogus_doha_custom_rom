@@ -1,17 +1,49 @@
-crDroid 13 (Android 17) for the Motorola Moto G8 Plus — device `doha`, tree `amogus_doha`.
+crDroid 13.2 (Android 17) for the Motorola Moto G8 Plus — device `doha`, tree `amogus_doha`.
 Maintained by **Ishwar Chandra** ([@ishwar-chandra](https://github.com/ishwar-chandra)).
 
-**Variants:** standard + debloat · **branch:** restructuring · **manifest:** c71133f
+**Variants:** debloat vanilla · **branch:** erofs · **manifest:** 23fddf9 · **security patch:** 2026-12-01
 
 ## What's new
 
-See the repository CHANGELOG.md for this build.
+
+Fixes from the 2026-12-18 build bugreport (`bugreport-doha-CP2A.260605.016-2026-12-19-03-26-34.zip`).
+
+- **Internet, Hotspot, USB Tethering, VPN & Settings ANRs (`init.amogus.rc`).** Removed
+  the `stop vendor.ipacm` and `stop vendor.ipacm-diag` triggers (which deadlocked
+  `OffloadHalHidlImpl` and `"android.tethering"`, breaking Hotspot/USB tethering
+  and causing 3x Settings ANRs) and removed `net.ipv4.conf.all.rp_filter=1`
+  (which broke Android multi-table policy routing for VPNs and tethering). Kernel
+  IPA SSR guards in `ipa.c` and `ipa_nat.c` remain active.
+- **UI responsiveness & memory pressure (`init.amogus.rc`, `amogus_defconfig`).**
+  Reverted `vm.min_free_kbytes` from `32768` back to `16384`, removed the
+  `schedutil` rate-limit overrides, and dropped `CONFIG_SLAB_FREELIST_RANDOM`,
+  `CONFIG_SLAB_FREELIST_HARDENED`, and `CONFIG_HARDENED_USERCOPY` to eliminate
+  `kswapd0` thrashing and LMKD kills while keeping zero-overhead hardening and
+  `page-cluster=0`.
+- **Dolby Atmos in-app power button & live icon repaint (`dolby/DaxUI.apk`).**
+  Replaced the old 1-instruction NOP workaround with a proper 4-part smali fix:
+  restored `MainActivity.dsPowerChanged()` OFF branch so the power icon repaints
+  live, moved `mPowerOffLayout` into `R.id.containerView` (below the toolbar),
+  raised `MainActivity` `DolbyAudioEffect` priority to `1` so Quick Settings
+  tile usage no longer locks out `hasControl()`, and made `FragPower.onClick()`
+  update the UI immediately after `setDsOn()`.
+- **Device maintainer name in About Phone (`crDroidSettings.patch`).** Set
+  `build_maintainer_unofficial` to `Ishwar Chandra (@ishwar-chandra)` so About
+  Phone displays the maintainer name on unofficial builds.
+- **Dolby Atmos HAL crash loop (`sepolicy/vendor/dolby.te`).** Added missing
+  reverse `binder_call(hal_dms_default, platform_app)` and
+  `binder_call(hal_dms_default, platform_app_36)` rules to stop `dms@2.0-service`
+  `SIGABRT` crashes.
+- **SELinux & `vendor_init` cleanup (`doha_fixes.te`, `init.amogus.rc`).**
+  Silenced `vendor_ims`, `vendor_sensors_qti`, and `vendor_hal_rcsservice`
+  `vendor_diag_device` audit spam via `dontaudit`, and removed 4 Treble-denied
+  `vendor_init` sysctl writes already handled by AOSP `init.rc`.
+- **Build tooling (`tools/gcp-build.sh`).** Fixed misplaced `validate)` case arm
+  so `setup`/`build`/`pipeline` dispatch properly.
 
 ## Flash it
 
-The phone is A/B and recovery lives inside `boot`. Each zip has its own images, named after it:
-`crDroid-doha-*-boot.img` for the standard build, `crDroid-doha-*-debloat-boot.img` for the
-debloat build. Flash the images that match the zip you are going to sideload.
+The phone is A/B and recovery lives inside `boot`. Both variants use **EROFS** for `/system` and `/vendor`: **Debloat** (baked NikGapps) and **Vanilla** (no GApps).
 
 1. Unlock the bootloader. From stock or another ROM, flash the images of this release:
    ```
@@ -24,16 +56,9 @@ debloat build. Flash the images that match the zip you are going to sideload.
 4. **Apply update → Apply from ADB**, then `adb sideload crDroid-doha-*.zip`.
 5. Reboot. First boot takes several minutes; the second is normal.
 
-## Google apps (optional, not included)
+## Google apps
 
-This build ships no Google apps. Flash crDroid's own NikGapps package for Android 17 / arm64 in
-the same recovery session, right after the ROM, answering **Yes** to "install additional packages":
-
-[NikGapps-crdroid-official-arm64-17](https://sourceforge.net/projects/crdroid/files/gapps/NikGapps-crdroid-official-arm64-17-20261021.zip/download) (486 MB)
-
-It lives in [crDroid's gapps folder](https://sourceforge.net/projects/crdroid/files/gapps/); take the newest
-arm64-17 official file there if that date has been superseded. MindTheGapps 17.0.0 arm64
-(https://github.com/MindTheGapps/17.0.0-arm64/releases) is the smaller tested alternative.
+**Debloat** already includes official crDroid NikGapps (`NikGapps-crdroid-official-arm64-17-20261126.zip`) baked into EROFS `/system`—do **not** sideload GApps on top. **Vanilla** ships no Google apps.
 
 ## Checksums
 
