@@ -135,6 +135,19 @@ CAT_META = {
     "GIT":      {"icon": ICONS["branch"],   "color": C_TEAL},
 }
 
+IS_TERMUX = bool(
+    os.environ.get("TERMUX_VERSION")
+    or os.environ.get("PREFIX", "").startswith("/data/data/com.termux")
+)
+
+SPRINT_TABS = [
+    {"id": "prep",   "num": "1", "label": "Prep & VM",      "mid": "Prep",   "short": "Prep", "icon": ICONS["vm"],       "color": C_BLUE,   "steps": ("push", "gh", "create", "setup")},
+    {"id": "drive",  "num": "2", "label": "Drive Cache",    "mid": "Drive",  "short": "Drv",  "icon": ICONS["cloud"],    "color": C_AMBER,  "steps": ("restore",)},
+    {"id": "ship",   "num": "3", "label": "Ship Pipeline",  "mid": "Ship",   "short": "Ship", "icon": ICONS["pipeline"], "color": C_PURPLE, "steps": ("pipeline",)},
+    {"id": "build",  "num": "4", "label": "Build & Logs",   "mid": "Build",  "short": "Bld",  "icon": ICONS["build"],    "color": C_GREEN,  "steps": ()},
+    {"id": "device", "num": "5", "label": "Device & Tools", "mid": "Device", "short": "Dev",  "icon": ICONS["device"],   "color": C_TEAL,   "steps": ()},
+]
+
 
 THEMES = [
     {
@@ -940,9 +953,19 @@ class State:
         self.query = ""
         self.filtering = False
         self.theme_idx, self.layout_idx, self.done_steps = load_prefs()
+        self.tab_idx = self._default_tab_idx()
         self.rclone_state = "checking"   # ok | unconfigured | missing | checking
         self.gh_state = "checking"       # ok | missing | checking
         self.refresh_health()
+
+    def _default_tab_idx(self) -> int:
+        nxt = self.next_step()
+        if nxt is None:
+            return 4
+        for idx, t in enumerate(SPRINT_TABS):
+            if nxt in t["steps"]:
+                return idx
+        return 0
 
     def refresh_health(self) -> None:
         """Fast local-only check (<5 ms) for rclone/gdrive config & GitHub token."""
@@ -962,7 +985,7 @@ class State:
         return (
             self.profile_idx, self.sync_jobs, self.skip_sync, self.branch,
             self.tag, self.no_release, self.no_ota, self.no_delete,
-            self.only_variant, self.query, frozenset(self.done_steps),
+            self.only_variant, self.query, self.tab_idx, frozenset(self.done_steps),
         )
 
     def mark_done(self, step_id: str) -> None:
@@ -1282,7 +1305,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         )
 
     full = [
-        {"type": "HEADER", "cat": "VM", "label": "PREP & VM"},
+        {"type": "HEADER", "tab": "prep", "cat": "VM", "label": "SPRINT 1 · PREP & VM"},
         {
             "type": "ACTION",
             "cat": "GIT",
@@ -1341,7 +1364,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             ),
         },
         {"type": "SPACER"},
-        {"type": "HEADER", "cat": "BACKUP", "label": "DRIVE CACHE"},
+        {"type": "HEADER", "tab": "drive", "cat": "BACKUP", "label": "SPRINT 2 · DRIVE CACHE"},
         {
             "type": "ACTION",
             "cat": "BACKUP",
@@ -1426,7 +1449,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "fn": lambda: streamer.start("Reset Drive Repo", ["tools/cloud.sh", "backup-reset"]),
         },
         {"type": "SPACER"},
-        {"type": "HEADER", "cat": "PIPELINE", "label": "SHIP (VM)"},
+        {"type": "HEADER", "tab": "ship", "cat": "PIPELINE", "label": "SPRINT 3 · SHIP PIPELINE"},
         {
             "type": "ACTION",
             "cat": "PIPELINE",
@@ -1505,7 +1528,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "fn": lambda: streamer.start("Stop Pipeline", ["tools/cloud.sh", "pipeline-stop"]),
         },
         {"type": "SPACER"},
-        {"type": "HEADER", "cat": "BUILD", "label": "BUILD & LOGS"},
+        {"type": "HEADER", "tab": "build", "cat": "BUILD", "label": "MANUAL BUILD & LOGS"},
         {
             "type": "ACTION",
             "cat": "BUILD",
@@ -1584,7 +1607,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "fn": lambda: streamer.start("Stop Build", ["tools/cloud.sh", "stop"]),
         },
         {"type": "SPACER"},
-        {"type": "HEADER", "cat": "DEVICE", "label": "TOOLS & DEVICE"},
+        {"type": "HEADER", "tab": "device", "cat": "DEVICE", "label": "RELEASE & DEVICE"},
         {
             "type": "ACTION",
             "cat": "PIPELINE",
@@ -1712,63 +1735,146 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "fn": lambda: None,
         },
     ]
-    if not st.query:
-        return full
+    # Attach sprint tab id to every item based on its preceding section HEADER
+    cur_tab = "prep"
+    for item in full:
+        if item["type"] == "HEADER" and "tab" in item:
+            cur_tab = item["tab"]
+        item["tab"] = cur_tab
 
-    q = st.query.lower()
+    if st.query:
+        q = st.query.lower()
+        return [
+            item for item in full
+            if item["type"] == "ACTION" and q in f"{item['label']} {item['cat']} {item['desc']} {item['cmd']}".lower()
+        ]
+
+    active_tab = SPRINT_TABS[st.tab_idx % len(SPRINT_TABS)]["id"]
     return [
         item for item in full
-        if item["type"] == "ACTION" and q in f"{item['label']} {item['cat']} {item['desc']} {item['cmd']}".lower()
+        if item["type"] != "SPACER" and item.get("tab") == active_tab
     ]
 
 def draw_welcome_box(win, y: int, x: int, w: int, st: State, total_actions: int) -> tuple[int, dict[str, tuple[int, int, int]]]:
-    """Minimal Command Code top bar: monochrome brand + subtle dark pills + quiet hairline."""
+    """Sprint-wise tabbed dashboard header, responsive for both desktop and narrow Termux screens."""
     hdr_btns: dict[str, tuple[int, int, int]] = {}
-    t_pill = f" {ICONS['theme']} {st.theme_name} "
+    compact = (w < 68)
+    t_pill = f" {ICONS['theme']} {st.theme_name} " if not compact else f" {ICONS['theme']} "
     l_pill = f" {ICONS['layout']} {st.layout_label} "
     nxt = st.next_step()
     done_n = st.core_done_count()
-    nxt_badge = f"{ICONS['next']} {STEP_LABELS[nxt]}  {done_n}/6" if nxt else f"{ICONS['done']} all done  {done_n}/6"
+    nxt_badge = f"{ICONS['next']} {STEP_LABELS[nxt]} {done_n}/6" if nxt else f"{ICONS['done']} {done_n}/6"
     nxt_col = C_CORAL if nxt else C_GREEN
 
+    # Row 0: Brand + branch + clickable health/theme/layout pills
     cx = x
     cx += safe_put(win, y, cx, f"{ICONS['brand']} ", w, curses.color_pair(C_GREEN) | curses.A_BOLD)
     cx += safe_put(win, y, cx, "doha", max(0, w - (cx - x)), curses.color_pair(C_TEXT) | curses.A_BOLD)
-    cx += safe_put(win, y, cx, f"  {ICONS['folder']} amogus_doha", max(0, w - (cx - x)), curses.color_pair(C_MUTED))
-    cx += safe_put(win, y, cx, f"  {ICONS['branch']} {st.branch}", max(0, w - (cx - x)), curses.color_pair(C_PURPLE))
+    if w >= 78:
+        cx += safe_put(win, y, cx, f"  {ICONS['folder']} amogus_doha", max(0, w - (cx - x)), curses.color_pair(C_MUTED))
+    cx += safe_put(win, y, cx, f" {ICONS['branch']} {st.branch}", max(0, w - (cx - x)), curses.color_pair(C_PURPLE))
 
-    lx = x + w - disp_width(l_pill)
-    tx = lx - disp_width(t_pill) - 1
+    right_edge = x + w
+    if not compact:
+        lx = right_edge - disp_width(l_pill)
+        if lx > cx + 2:
+            safe_put(win, y, lx, l_pill, disp_width(l_pill), curses.color_pair(C_BTN))
+            hdr_btns["layout"] = (y, lx, lx + disp_width(l_pill) - 1)
+            right_edge = lx - 1
+    tx = right_edge - disp_width(t_pill)
     if tx > cx + 2:
         safe_put(win, y, tx, t_pill, disp_width(t_pill), curses.color_pair(C_BTN_ALT))
         hdr_btns["theme"] = (y, tx, tx + disp_width(t_pill) - 1)
-        safe_put(win, y, lx, l_pill, disp_width(l_pill), curses.color_pair(C_BTN))
-        hdr_btns["layout"] = (y, lx, lx + disp_width(l_pill) - 1)
         right_edge = tx - 2
+    rc_lbl, rc_col = (
+        (f"{ICONS['cloud']} rc" if compact else f"{ICONS['cloud']} rclone", C_GREEN) if st.rclone_state == "ok"
+        else ((f"{ICONS['cloud']} rc" if compact else f"{ICONS['cloud']} rclone", C_AMBER) if st.rclone_state == "unconfigured"
+              else (f"{ICONS['warn']} rc" if compact else f"{ICONS['warn']} rclone", C_RED))
+    )
+    gh_lbl, gh_col = (f"{ICONS['github']} gh", C_GREEN) if st.gh_state == "ok" else (f"{ICONS['github']} gh", C_AMBER)
+    gh_x = right_edge - disp_width(gh_lbl)
+    if gh_x > cx + 1:
+        safe_put(win, y, gh_x, gh_lbl, disp_width(gh_lbl), curses.color_pair(gh_col))
+        hdr_btns["gh"] = (y, gh_x, gh_x + disp_width(gh_lbl) - 1)
+        right_edge = gh_x - 2
+    rc_x = right_edge - disp_width(rc_lbl)
+    if rc_x > cx + 1:
+        safe_put(win, y, rc_x, rc_lbl, disp_width(rc_lbl), curses.color_pair(rc_col))
+        hdr_btns["rclone"] = (y, rc_x, rc_x + disp_width(rc_lbl) - 1)
+        right_edge = rc_x - 2
+    if w >= 88:
         nx = right_edge - disp_width(nxt_badge)
         if nx > cx + 2:
             safe_put(win, y, nx, nxt_badge, disp_width(nxt_badge), curses.color_pair(nxt_col))
-            right_edge = nx - 2
-        # Compact clickable health pills: rclone + gh (shown when width allows)
-        rc_lbl, rc_col = (
-            (f"{ICONS['cloud']} rclone", C_GREEN) if st.rclone_state == "ok"
-            else ((f"{ICONS['cloud']} rclone", C_AMBER) if st.rclone_state == "unconfigured" else (f"{ICONS['warn']} rclone", C_RED))
+
+    # Row 1: Clickable Sprint Tab Bar (keys 1-5)
+    tab_y = y + 1
+    tx_cur = x
+    for idx, tab in enumerate(SPRINT_TABS):
+        is_active = (idx == st.tab_idx) and not st.query
+        t_steps = tab["steps"]
+        tab_done = bool(t_steps) and all(
+            (s in st.done_steps) or (s == "pipeline" and "resume" in st.done_steps)
+            for s in t_steps
         )
-        gh_lbl, gh_col = (f"{ICONS['github']} gh", C_GREEN) if st.gh_state == "ok" else (f"{ICONS['github']} gh", C_AMBER)
-        gh_x = right_edge - disp_width(gh_lbl)
-        if gh_x > cx + 2:
-            safe_put(win, y, gh_x, gh_lbl, disp_width(gh_lbl), curses.color_pair(gh_col))
-            hdr_btns["gh"] = (y, gh_x, gh_x + disp_width(gh_lbl) - 1)
-            rc_x = gh_x - disp_width(rc_lbl) - 2
-            if rc_x > cx + 2:
-                safe_put(win, y, rc_x, rc_lbl, disp_width(rc_lbl), curses.color_pair(rc_col))
-                hdr_btns["rclone"] = (y, rc_x, rc_x + disp_width(rc_lbl) - 1)
+        tab_next = bool(nxt and nxt in t_steps)
+        if w >= 98:
+            mark = f" {ICONS['done']}" if tab_done else (f" {ICONS['next']}" if tab_next else "")
+            lbl = f" {tab['num']} {tab['icon']} {tab['label']}{mark} "
+        elif w >= 66:
+            mark = ICONS["done"] if tab_done else (ICONS["next"] if tab_next else "")
+            lbl = f" {tab['num']}:{tab['mid']}{mark} "
+        else:
+            lbl = f"{tab['num']}:{tab['short']}"
+        tw = disp_width(lbl)
+        if tx_cur + tw > x + w:
+            break
+        if is_active:
+            attr = curses.color_pair(tab["color"]) | curses.A_BOLD | curses.A_REVERSE
+        elif tab_next:
+            attr = curses.color_pair(tab["color"]) | curses.A_BOLD
+        elif tab_done:
+            attr = curses.color_pair(C_GREEN)
+        else:
+            attr = curses.color_pair(C_BTN) if w >= 66 else curses.color_pair(C_SUB)
+        safe_put(win, tab_y, tx_cur, lbl, tw, attr)
+        hdr_btns[f"tab:{idx}"] = (tab_y, tx_cur, tx_cur + tw - 1)
+        tx_cur += tw + 1
+
+    if st.query and tx_cur + 10 < x + w:
+        s_tag = f" / {st.query} (all tabs) "
+        safe_put(win, tab_y, tx_cur, s_tag, x + w - tx_cur, curses.color_pair(C_BTN_ALT) | curses.A_BOLD)
 
     if st.layout_id == "zen":
-        return 1, hdr_btns
+        return 2, hdr_btns
 
-    safe_put(win, y + 1, x, "─" * w, w, curses.color_pair(C_LINE))
-    return 3, hdr_btns
+    # Row 2: Sequential Sprint Flow Stepper (1.Push > 2.GH > 3.VM > 4.Setup > 5.Drive > 6.Ship)
+    step_y = y + 2
+    sx = x
+    step_short = [("push", "1.Push"), ("gh", "2.GH"), ("create", "3.VM"), ("setup", "4.Setup"), ("restore", "5.Drive"), ("pipeline", "6.Ship")]
+    for si, (sid, slbl) in enumerate(step_short):
+        is_d = (sid in st.done_steps) or (sid == "pipeline" and "resume" in st.done_steps)
+        is_n = (sid == nxt)
+        ico = ICONS["done"] if is_d else (ICONS["next"] if is_n else ICONS["pending"])
+        txt_s = f"{ico}{slbl}" if w >= 64 else f"{si + 1}{ico}"
+        s_attr = (
+            (curses.color_pair(C_GREEN) | curses.A_BOLD) if is_d
+            else ((curses.color_pair(C_CORAL) | curses.A_BOLD) if is_n else curses.color_pair(C_MUTED))
+        )
+        sw = disp_width(txt_s)
+        if sx + sw > x + w:
+            break
+        sx += safe_put(win, step_y, sx, txt_s, x + w - sx, s_attr)
+        if si < len(step_short) - 1 and sx + 3 <= x + w:
+            sep = " › " if w >= 72 else "›"
+            sx += safe_put(win, step_y, sx, sep, x + w - sx, curses.color_pair(C_LINE))
+
+    prog_s = f"{done_n}/6"
+    if sx + disp_width(prog_s) + 2 <= x + w:
+        safe_put(win, step_y, x + w - disp_width(prog_s), prog_s, disp_width(prog_s), curses.color_pair(C_GREEN if done_n == 6 else C_MUTED) | curses.A_BOLD)
+
+    safe_put(win, y + 3, x, "─" * w, w, curses.color_pair(C_LINE))
+    return 4, hdr_btns
 
 def extract_selection(visible_lines: list[str], p1: tuple[int, int], p2: tuple[int, int]) -> str:
     """Extract selected text strictly from the right-pane visible log lines."""
@@ -2002,7 +2108,8 @@ def tui_main(stdscr) -> None:
     try:
         curses.mouseinterval(0)
         curses.mousemask(curses.ALL_MOUSE_EVENTS | getattr(curses, "REPORT_MOUSE_POSITION", 0))
-        set_drag_tracking(True)
+        if not IS_TERMUX:
+            set_drag_tracking(True)
     except Exception:
         mouse_on = False
 
@@ -2125,8 +2232,8 @@ def tui_main(stdscr) -> None:
             stdscr.erase()
             h, w = stdscr.getmaxyx()
 
-            if h < 16 or w < 56:
-                msg = "Terminal too small — resize to at least 56×16 (q to quit)"
+            if h < 12 or w < 38:
+                msg = "Resize to >= 38×12 (q quit)"
                 safe_put(stdscr, max(0, h // 2), max(0, (w - len(msg)) // 2), msg, w - 1, curses.color_pair(C_CORAL))
                 stdscr.noutrefresh()
                 curses.doupdate()
@@ -2135,11 +2242,11 @@ def tui_main(stdscr) -> None:
                     break
                 continue
 
-            mx = 2 if w >= 96 else 1
+            mx = 0 if (w < 68 or (IS_TERMUX and w < 90)) else (2 if w >= 104 else 1)
             uw = w - (mx * 2)
 
-            # ── 1. COMMAND CODE HEADER BAR ────────────────────────────────
-            top_y = 0 if (st.layout_id == "zen" or h < 22) else 1
+            # ── 1. SPRINT TABBED DASHBOARD HEADER ─────────────────────────
+            top_y = 0 if (st.layout_id == "zen" or IS_TERMUX or h < 24) else 1
             hdr_h, hdr_btns = draw_welcome_box(stdscr, top_y, mx, uw, st, 29)
             body_y = top_y + hdr_h
 
@@ -2148,8 +2255,8 @@ def tui_main(stdscr) -> None:
             comp_bot_y = h - 2
             prompt_y = h - 3
             comp_top_y = h - 4
-            body_h = max(4, comp_top_y - body_y - 1)
-            wide = (uw >= 80) and (st.layout_id != "stacked")
+            body_h = max(4, comp_top_y - body_y)
+            wide = (uw >= 82) and (st.layout_id != "stacked")
 
             if zoomed and streamer.active:
                 left_w = 0
@@ -2172,12 +2279,14 @@ def tui_main(stdscr) -> None:
                 for row in range(body_y, body_y + body_h):
                     safe_put(stdscr, row, div_x, "│", 1, curses.color_pair(div_col))
             else:
-                right_h = max(6, int(body_h * 0.70))
-                left_h = max(3, body_h - right_h - 1)
-                left_w = uw - 2
-                right_x = mx + 1
+                # Fit top menu tightly to the current sprint tab's items (ideal for Termux!)
+                want_left = max(3, min(len(menu), max(4, body_h // 2)))
+                left_h = min(want_left, max(3, body_h - 5))
+                right_h = max(4, body_h - left_h - 1)
+                left_w = uw
+                right_x = mx
                 right_y = body_y + left_h + 1
-                right_w = uw - 2
+                right_w = uw
                 safe_put(stdscr, body_y + left_h, mx, "─" * uw, uw, curses.color_pair(C_LINE))
 
             # ── 2A. LEFT (20%): SEMANTIC ACTION MENU ──────────────────────
@@ -2540,8 +2649,8 @@ def tui_main(stdscr) -> None:
             else:
                 safe_put(stdscr, prompt_y, in_x, "❯ ", 2, curses.color_pair(C_CORAL) | curses.A_BOLD)
                 sel_lbl = cur_item["label"] if cur_item else "—"
-                p_left = f"⏎ run '{sel_lbl}'   ·   / filter"
-                p_right = "space check · 0 reset · tab section · q quit"
+                p_left = f"⏎ {sel_lbl} · 1-5 tabs · / find" if in_w < 68 else f"⏎ run '{sel_lbl}'   ·   / filter all"
+                p_right = "1-5/tab sprint · space done · 0 reset · q quit"
                 safe_put(stdscr, prompt_y, in_x + 2, p_left, max(8, in_w - disp_width(p_right) - 4), curses.color_pair(C_SUB))
                 if in_w > disp_width(p_right) + 22:
                     safe_put(stdscr, prompt_y, in_x + in_w - disp_width(p_right), p_right, disp_width(p_right), curses.color_pair(C_MUTED))
@@ -2715,6 +2824,14 @@ def tui_main(stdscr) -> None:
                         st.refresh_health()
                         streamer.start("GitHub Token Check", ["tools/cloud.sh", "gh-check"])
                         continue
+                    elif hit_hdr and hit_hdr.startswith("tab:"):
+                        st.tab_idx = int(hit_hdr.split(":", 1)[1]) % len(SPRINT_TABS)
+                        st.query = ""
+                        st.filtering = False
+                        sel_pos = 0
+                        guide_scroll = 0
+                        focus = "left"
+                        continue
 
                 if pressed and streamer.active:
                     hit_btn = None
@@ -2827,12 +2944,24 @@ def tui_main(stdscr) -> None:
                         guide_scroll += steps
                 elif selectable:
                     sel_pos = (sel_pos + steps) % len(selectable)
-            elif key == 9 and selectable:
+            elif ord("1") <= key <= ord("5"):
+                st.tab_idx = key - ord("1")
+                st.query = ""
+                sel_pos = 0
+                guide_scroll = 0
                 focus = "left"
-                sel_pos = jump_category(menu, selectable, sel_pos, +1)
-            elif key == curses.KEY_BTAB and selectable:
+            elif key == 9:
+                st.tab_idx = (st.tab_idx + 1) % len(SPRINT_TABS)
+                st.query = ""
+                sel_pos = 0
+                guide_scroll = 0
                 focus = "left"
-                sel_pos = jump_category(menu, selectable, sel_pos, -1)
+            elif key == curses.KEY_BTAB:
+                st.tab_idx = (st.tab_idx - 1) % len(SPRINT_TABS)
+                st.query = ""
+                sel_pos = 0
+                guide_scroll = 0
+                focus = "left"
             elif key == curses.KEY_PPAGE:
                 if focus == "right":
                     if streamer.active:
