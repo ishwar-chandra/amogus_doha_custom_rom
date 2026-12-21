@@ -379,7 +379,7 @@ diff --git a/sepolicy/vendor/doha_fixes.te b/sepolicy/vendor/doha_fixes.te
 new file mode 100644
 --- /dev/null
 +++ b/sepolicy/vendor/doha_fixes.te
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,21 @@
 +# Health HAL reading SoC name prop on trinket.
 +get_prop(hal_health_default, vendor_soc_name_prop)
 +
@@ -394,6 +394,13 @@ new file mode 100644
 +
 +# Silence noisy diag char-device probes from IMS and QTI sensors on user builds.
 +dontaudit { vendor_ims vendor_sensors_qti vendor_hal_rcsservice } vendor_diag_device:chr_file { read write };
++
++# Silence Treble-blocked vendor/init legacy probes on user builds.
++dontaudit vendor_moto_init_shell ctl_stop_prop:property_service set;
++dontaudit hal_camera_default default_prop:file read;
++dontaudit vendor_init { default_prop bluetooth_prop radio_prop persist_debug_prop }:property_service set;
++dontaudit vendor_hvdcp kmsg_device:chr_file { getattr write };
++dontaudit vendor_hal_drm_widevine dumpstate:fifo_file getattr;
 diff --git a/sepolicy/vendor/property.te b/sepolicy/vendor/property.te
 new file mode 100644
 --- /dev/null

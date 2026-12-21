@@ -41,3 +41,17 @@ diff --git a/cmds/dumpstate/DumpstateUtil.cpp b/cmds/dumpstate/DumpstateUtil.cpp
          } else {
              // Based on above, fd should not be equal to `ESRCH`, so any negative
              // value here is an error.
+@@ -155,7 +188,12 @@ static bool waitpid_with_timeout(
+         siginfo_t info{};
+         // WEXITED: Wait for processes that have exited.
+         // WNOHANG: Don't block (though we know it's ready from poll).
+-        if (waitid(P_PIDFD, fd, &info, WEXITED | WNOHANG) == 0) {
++        int rc = waitid(P_PIDFD, fd, &info, WEXITED | WNOHANG);
++        if (rc != 0 && errno == EINVAL) {
++            // Kernel 4.14 OpenELA backports pidfd_open(2) without waitid(P_PIDFD).
++            rc = waitid(P_PID, pid, &info, WEXITED | WNOHANG);
++        }
++        if (rc == 0) {
+             status->exit_code_or_signal = info.si_status;
+             if (info.si_code == CLD_EXITED) {
+                 status->exited = true;
