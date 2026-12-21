@@ -63,12 +63,6 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\r")
 
 PROFILES = [
     {
-        "name": "Test",
-        "detail": "userdebug · ota/test · DEBLOAT=1",
-        "flag": "--test",
-        "env": {"OTA_CHANNEL": "test", "DEBLOAT": "1"},
-    },
-    {
         "name": "Release Debloat",
         "detail": "user · ota/debloat · DEBLOAT=1 · NikGapps",
         "flag": "--release",
@@ -79,6 +73,12 @@ PROFILES = [
         "detail": "user · ota/vanilla · No GApps",
         "flag": "--release",
         "env": {"OTA_CHANNEL": "vanilla", "VANILLA": "1", "DEBLOAT": "0"},
+    },
+    {
+        "name": "Test (userdebug)",
+        "detail": "userdebug · ota/test · rebuilds 100k+ targets vs user!",
+        "flag": "--test",
+        "env": {"OTA_CHANNEL": "test", "DEBLOAT": "1"},
     },
 ]
 
@@ -1433,11 +1433,12 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "step": "pipeline",
             "label": "6. Full Pipeline",
             "desc": "100% unattended VM-side tmux pipeline: builds Debloat (NikGapps) + Vanilla (no GApps) EROFS user releases, verifies both, publishes GitHub Release + both OTA feeds, runs incremental Google Drive restic backup, and self-deletes the VM (unless NO_DELETE=1).",
+            "warn": "FRESH RUN WIPES /mnt/build/zips/* AND BUILDS STAGE 1 FROM SCRATCH! If Debloat (user) already finished on this VM, use 'Resume Pipeline' instead to reuse it in seconds.",
             "tip": "Launches inline right inside TUI! Toggle [d] NO_DELETE or [t] TAG first.",
             "cmd": fmt_cmd(["tools/cloud.sh", "pipeline"], p_env),
             "danger": True,
             "inline": True,
-            "confirm": f"Launch Full Pipeline for '{st.tag}' ({'keep VM' if st.no_delete else 'auto-delete VM'})?",
+            "confirm": f"FRESH Full Pipeline WIPES /mnt/build/zips/*! Launch for '{st.tag}' ({'keep VM' if st.no_delete else 'auto-delete VM'})? Use Resume Pipeline if Debloat is already built.",
             "fn": lambda: streamer.start(
                 "Full Pipeline (VM)",
                 ["tools/cloud.sh", "pipeline"],
@@ -1510,6 +1511,12 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cat": "BUILD",
             "label": "Start Build",
             "desc": "Pulls latest pushed commits on the VM, syncs sources, applies all 32 patches, and launches crDroid build in tmux 'doha'.",
+            "warn": (
+                "USERDEBUG WARNING: Test profile builds userdebug! Running Full Pipeline (user) afterward invalidates ~100k+ Java/Kotlin/SEPolicy targets (+1.5-2h). Switch [p] to 'Release Debloat' or run '6. Full Pipeline' directly."
+                if st.profile["flag"] == "--test" else
+                "REUSE TIP: Builds VARIANT=user and saves ~/build.prop.<variant>. When done, run 'Resume Pipeline' (NOT fresh Full Pipeline) so Stage 1 is reused in seconds."
+            ),
+            "warn_level": "danger" if st.profile["flag"] == "--test" else "caution",
             "tip": "Streams launch output directly in the right pane without switching screens.",
             "cmd": fmt_cmd(["tools/cloud.sh", st.profile["flag"], "build"], b_env),
             "danger": False,
@@ -2286,6 +2293,17 @@ def tui_main(stdscr) -> None:
                 g_rows.append(("__CHIPS__", meta_chips))
                 g_rows.append(("", 0))
 
+                if cur_item.get("warn"):
+                    w_danger = cur_item.get("warn_level", "danger") == "danger"
+                    w_col = C_RED if w_danger else C_AMBER
+                    w_hdr = f" {ICONS['warn']} IMPORTANT WARNING " if w_danger else f" {ICONS['warn']} BUILD REUSE TIP "
+                    w_hdr_attr = (curses.color_pair(C_SEL_RED) if w_danger else (curses.color_pair(C_AMBER) | curses.A_REVERSE)) | curses.A_BOLD
+                    g_rows.append(("__WARN_TOP__", (gw, w_hdr, w_hdr_attr, w_col)))
+                    for wl in textwrap.wrap(cur_item["warn"], width=max(12, gw - 4)):
+                        g_rows.append(("__WARN_LINE__", (wl, gw, w_col)))
+                    g_rows.append(("╰" + "─" * max(0, gw - 2) + "╯", curses.color_pair(w_col)))
+                    g_rows.append(("", 0))
+
                 for line in textwrap.wrap(cur_item["desc"], width=gw):
                     g_rows.append((line, curses.color_pair(C_SUB)))
 
@@ -2395,6 +2413,20 @@ def tui_main(stdscr) -> None:
                                 break
                             cx_p += safe_put(stdscr, right_y + i, cx_p, chip_txt, right_x + gw - cx_p, chip_attr)
                             cx_p += 1
+                    elif kind == "__WARN_TOP__":
+                        wbw, whdr, whdr_attr, wcol = payload
+                        cx_w = right_x
+                        cx_w += safe_put(stdscr, right_y + i, cx_w, "╭─", 2, curses.color_pair(wcol) | curses.A_BOLD)
+                        cx_w += safe_put(stdscr, right_y + i, cx_w, whdr, max(0, right_x + wbw - 2 - cx_w), whdr_attr)
+                        fill_w = max(0, (right_x + wbw - 1) - cx_w)
+                        if fill_w > 0:
+                            cx_w += safe_put(stdscr, right_y + i, cx_w, "─" * fill_w, fill_w, curses.color_pair(wcol) | curses.A_BOLD)
+                        safe_put(stdscr, right_y + i, right_x + wbw - 1, "╮", 1, curses.color_pair(wcol) | curses.A_BOLD)
+                    elif kind == "__WARN_LINE__":
+                        wtxt, wbw, wcol = payload
+                        safe_put(stdscr, right_y + i, right_x, "│", 1, curses.color_pair(wcol) | curses.A_BOLD)
+                        safe_put(stdscr, right_y + i, right_x + 2, wtxt, max(0, wbw - 4), curses.color_pair(wcol) | curses.A_BOLD)
+                        safe_put(stdscr, right_y + i, right_x + wbw - 1, "│", 1, curses.color_pair(wcol) | curses.A_BOLD)
                     elif kind == "__SHELL_TOP__":
                         bw, sh_lbl, m_chip, m_attr = payload
                         cx_s = right_x

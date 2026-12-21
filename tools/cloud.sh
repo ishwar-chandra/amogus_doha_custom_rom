@@ -1418,7 +1418,7 @@ _vm_ram_gb=$(awk '/MemTotal:/{printf "%d", $2/1048576}' /proc/meminfo 2>/dev/nul
 _vm_cap=$(( _vm_ram_gb < 56 ? (_vm_ram_gb * 10 / 48) : (_vm_ram_gb / 4) ))
 [ "$_vm_cap" -lt 1 ] && _vm_cap=1
 _req_j=${JOBS:-$(nproc)}
-export JOBS=$(( _req_j < _vm_cap ? _req_j : _vm_cap )) VARIANT=${VARIANT:-userdebug}
+export JOBS=$(( _req_j < _vm_cap ? _req_j : _vm_cap )) VARIANT=${VARIANT:-user}
 export REPO_DEPTH="${REPO_DEPTH:-}"
 # SYNC_JOBS can arrive as the literal word "nproc", which repo -j rejects,
 # so resolve it here where nproc means this machine.
@@ -1438,6 +1438,13 @@ fi
 cd "$BUILD/manifest" || exit 90
 rm -f "$HOME/build.exit"
 ./build.sh "$BUILD/src"; code=$?
+if [ "$code" = 0 ] && [ "${VARIANT:-user}" = "user" ]; then
+  _ch=${OTA_CHANNEL:-$([ "${DEBLOAT:-1}" = 0 ] && echo vanilla || echo debloat)}
+  for _bp in "$BUILD/src/out/target/product/amogus_doha/system/build.prop" \
+             "$BUILD/src/out/target/product/amogus_doha/obj/ETC/system_build_prop_intermediates/build.prop"; do
+    [ -s "$_bp" ] && cp -f "$_bp" "$HOME/build.prop.$_ch" && break
+  done
+fi
 echo "$code" > "$HOME/build.exit"
 echo "--- build.sh exited $code ---"
 EOS
