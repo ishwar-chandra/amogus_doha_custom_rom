@@ -1,7 +1,7 @@
 crDroid 13.2 (Android 17) for the Motorola Moto G8 Plus — device `doha`, tree `amogus_doha`.
 Maintained by **Ishwar Chandra** ([@ishwar-chandra](https://github.com/ishwar-chandra)).
 
-**Variants:** debloat vanilla · **branch:** erofs · **manifest:** 23fddf9 · **security patch:** 2026-12-01
+**Variants:** debloat vanilla · **branch:** erofs · **manifest:** f5f4d47 · **security patch:** 2026-12-01
 
 ## What's new
 
