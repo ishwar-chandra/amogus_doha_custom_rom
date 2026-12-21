@@ -101,29 +101,41 @@ C_BTN = 15      # Clickable action button pill
 C_BTN_ALT = 16  # Active toggle button pill (purple/amber)
 C_LOG_SEL = 17  # Mouse-selected log text highlight
 
-_NF = os.environ.get("NERD_FONTS", "1").lower() not in ("0", "false", "no", "off")
+IS_TERMUX = bool(
+    os.environ.get("TERMUX_VERSION")
+    or os.environ.get("PREFIX", "").startswith("/data/data/com.termux")
+)
+
+# Default to crisp universal Unicode on Termux (default Termux font lacks Nerd Font PUA glyphs);
+# users with a Nerd Font installed in Termux can opt in via NERD_FONTS=1.
+_nf_env = os.environ.get("NERD_FONTS")
+if _nf_env is not None:
+    _NF = _nf_env.lower() not in ("0", "false", "no", "off")
+else:
+    _NF = not IS_TERMUX
+
 ICONS = {
-    "brand":    "" if _NF else "✦",   # nf-fa-android
+    "brand":    "" if _NF else "◆",   # nf-fa-android
     "folder":   "" if _NF else "~",   # nf-fa-folder_open
-    "branch":   "" if _NF else "⎇",   # nf-dev-git_branch
+    "branch":   "" if _NF else "»",   # nf-dev-git_branch
     "theme":    "" if _NF else "◐",   # nf-fae-palette_color
-    "layout":   "" if _NF else "⊞",   # nf-fa-columns
+    "layout":   "" if _NF else "≡",   # nf-fa-columns
     "cloud":    "" if _NF else "↻",   # nf-fa-cloud
     "github":   "" if _NF else "●",   # nf-oct-mark_github
     "vm":       "" if _NF else "◈",   # nf-fa-server
-    "build":    "" if _NF else "⚙",   # nf-fa-cogs
+    "build":    "" if _NF else "▸",   # nf-fa-cogs
     "pipeline": "" if _NF else "❖",   # nf-fa-rocket
     "device":   "" if _NF else "◎",   # nf-fa-mobile
     "shell":    "" if _NF else "$",   # nf-fa-terminal
     "cpu":      "" if _NF else "◈",   # nf-fa-microchip
-    "cube":     "" if _NF else "❖",   # nf-fa-cube
+    "cube":     "" if _NF else "◇",   # nf-fa-cube
     "done":     "" if _NF else "✓",   # nf-fa-check_circle
-    "next":     "" if _NF else "▶",   # nf-fa-play_circle
-    "pending":  "" if _NF else "◻",   # nf-fa-circle_o
+    "next":     "" if _NF else "▸",   # nf-fa-play_circle
+    "pending":  "" if _NF else "○",   # nf-fa-circle_o
     "warn":     "" if _NF else "▲",   # nf-fa-warning
     "live":     "" if _NF else "●",   # nf-fa-circle
     "tty":      "" if _NF else "◆",   # nf-fa-terminal
-    "config":   "" if _NF else "⚙",   # nf-fa-cog
+    "config":   "" if _NF else "≡",   # nf-fa-cog
 }
 
 CAT_META = {
@@ -134,11 +146,6 @@ CAT_META = {
     "DEVICE":   {"icon": ICONS["device"],   "color": C_TEAL},
     "GIT":      {"icon": ICONS["branch"],   "color": C_TEAL},
 }
-
-IS_TERMUX = bool(
-    os.environ.get("TERMUX_VERSION")
-    or os.environ.get("PREFIX", "").startswith("/data/data/com.termux")
-)
 
 SPRINT_TABS = [
     {"id": "prep",   "num": "1", "label": "Prep & VM",      "mid": "Prep",   "short": "Prep", "icon": ICONS["vm"],       "color": C_BLUE,   "steps": ("push", "gh", "create", "setup")},
