@@ -152,7 +152,19 @@ default_tag() {
   local d; d=$(date -u +%Y%m%d)
   [ "${BRANCH:-erofs}" = "erofs" ] && echo "crdroid-${d}-erofs" || echo "crdroid-${d}"
 }
-TAG=${TAG:-$(default_tag)}
+# Keep USER_TAG empty when automatic (TAG unset or TAG=auto) so release tags
+# are computed from the build completion date rather than launch time.
+USER_TAG=${TAG:-}
+[ "$USER_TAG" = "auto" ] && USER_TAG=""
+resolve_release_tag() {
+  if [ -n "${USER_TAG:-}" ]; then
+    printf '%s
+' "$USER_TAG"
+  else
+    default_tag
+  fi
+}
+TAG=${USER_TAG:-$(default_tag)}
 TOKEN_FILE=${TOKEN_FILE:-$HOME/.config/crdroid-gh-token}
 # mka's -j comes from the build machine, not from nproc at launch time,
 # since build.sh would otherwise cache the core count of a smaller box.
@@ -1090,8 +1102,10 @@ esac
 )
 
 publish_release() {
+  local rel_tag
+  rel_tag=$(resolve_release_tag)
   printf '%s' "$(resolve_token)" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.gh_token'
-  remote_exec release "$TAG" "$GH_REPO"
+  remote_exec release "$rel_tag" "$GH_REPO"
 }
 
 # Run a mode-specific script inside the VM. The mode is $1; the rest are
@@ -1698,7 +1712,7 @@ ota)
   # Writes the feed entry, so the ROM's Updater finds this release. Runs after
   # the release exists: the JSON points at its download URL.
   printf '%s' "$(resolve_token)" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.gh_token'
-  remote_exec ota "${TAG:-}" "$OTA_REPO" "${OTA_DRY:-}" "$GH_REPO" "$(channel_for_vm)" "$OTA_BRANCH" ;;
+  remote_exec ota "$(resolve_release_tag)" "$OTA_REPO" "${OTA_DRY:-}" "$GH_REPO" "$(channel_for_vm)" "$OTA_BRANCH" ;;
 promote)
   # Promote the artifact already tested on the test channel: the exact zip the
   # test feed points at becomes the debloat one, with no rebuild. Refuses a
@@ -1778,7 +1792,7 @@ finish)
   if [ "${NO_OTA:-0}" != 1 ] && [ "${NO_RELEASE:-0}" != 1 ]; then
     # The feed entry points at the release URL, so it has to come after it.
     printf '%s' "$(resolve_token)" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.gh_token'
-    if ! remote_exec ota "${TAG:-}" "$OTA_REPO" "" "$GH_REPO" "$(channel_for_vm)" "$OTA_BRANCH"; then
+    if ! remote_exec ota "$(resolve_release_tag)" "$OTA_REPO" "" "$GH_REPO" "$(channel_for_vm)" "$OTA_BRANCH"; then
       echo "OTA feed not updated: check $OTA_REPO and token write access." >&2
       echo "VM kept: fix the feed/token and rerun 'tools/cloud.sh finish'." >&2
       exit 1
@@ -1920,7 +1934,8 @@ pipeline)
   # incremental Google Drive restic backup, and self-deletes the VM (unless
   # NO_DELETE=1). Your workstation can shut down right after this returns.
   export RELEASE=1 VARIANT=user
-  export TAG=${TAG:-$(default_tag)}
+  TAG_SPEC=${USER_TAG:-auto}
+  export TAG_SPEC
   status=$(instance_status)
   [ "$status" = RUNNING ] || { echo "pipeline: VM $NAME is $status (run create + setup first)" >&2; exit 1; }
   guard_vm_idle pipeline
@@ -1964,7 +1979,7 @@ pipeline)
     printf 'export REPO=%q BRANCH=%q VARIANT=%q SESS=%q SYNC=%q SWAP=%q JOBS_=%q DEPTH=%q\n'       "$REPO" "$BRANCH" "user" "$SESSION" "$SYNC_JOBS" "$SWAP_GB" "$JOBS" "${REPO_DEPTH:-}"
     DO_SKIP_DEBLOAT=$(( ${RESUME:-0} == 1 || ${SKIP_DEBLOAT:-0} == 1 ? 1 : 0 ))
     DO_SKIP_VANILLA=$(( ${RESUME:-0} == 1 || ${SKIP_VANILLA:-0} == 1 ? 1 : 0 ))
-    printf 'export TAG=%q GHR=%q OTAR=%q OTAB=%q SKIP_SYNC=%q SKIP_DEBLOAT=%q SKIP_VANILLA=%q\n' "$TAG" "$GH_REPO" "$OTA_REPO" "$OTA_BRANCH" "${SKIP_SYNC:-0}" "$DO_SKIP_DEBLOAT" "$DO_SKIP_VANILLA"
+    printf 'export TAG_SPEC=%q TAG=%q GHR=%q OTAR=%q OTAB=%q SKIP_SYNC=%q SKIP_DEBLOAT=%q SKIP_VANILLA=%q\n' "$TAG_SPEC" "$TAG_SPEC" "$GH_REPO" "$OTA_REPO" "$OTA_BRANCH" "${SKIP_SYNC:-0}" "$DO_SKIP_DEBLOAT" "$DO_SKIP_VANILLA"
     printf 'export DO_BACKUP=%q DO_DELETE=%q RESTIC_REPO=%q PASS_REMOTE=%q\n'       "$DO_BACKUP" "$DO_DELETE" "$RESTIC_REPO" "$PASS_REMOTE"
     printf 'export VM_NAME=%q VM_ZONE=%q VM_PROJECT=%q ONLY_VARIANT=%q RESUME_MODE=%q NOTIFY_URL=%q\n' "$NAME" "$ZONE" "$PROJECT" "${ONLY_VARIANT:-}" "${RESUME:-0}" "${NOTIFY_URL_VAL:-}"
   } > "$tmpd/doha-pipeline.sh"
@@ -2033,7 +2048,7 @@ save_prop() {
 }
 
 echo "============================================================"
-echo "=== PIPELINE START $(date -u) | tag=$TAG | branch=$BRANCH ==="
+echo "=== PIPELINE START $(date -u) | tag=${TAG_SPEC} (auto=build completion date) | branch=$BRANCH ==="
 echo "=== backup=$DO_BACKUP | auto_delete=$DO_DELETE | skip_sync=$SKIP_SYNC | only=${ONLY_VARIANT:-all} ==="
 echo "============================================================"
 if [ "${RESUME_MODE:-0}" != 1 ] && [ -z "${ONLY_VARIANT:-}" ]; then
@@ -2087,6 +2102,21 @@ if [ -n "${ONLY_VARIANT:-}" ]; then
   echo 0 > "$HOME/pipeline.exit"
   exit 0
 fi
+
+# Compute final release tag from the build completion date (unless explicitly overridden)
+if [ -z "${TAG_SPEC:-}" ] || [ "${TAG_SPEC}" = "auto" ]; then
+  if [ "${RESUME_MODE:-0}" = 1 ] && [ -s "$HOME/pipeline.tag" ]; then
+    TAG=$(tr -d '\n[:space:]' < "$HOME/pipeline.tag")
+  else
+    _done_date=$(date -u +%Y%m%d)
+    TAG=$([ "${BRANCH:-erofs}" = "erofs" ] && echo "crdroid-${_done_date}-erofs" || echo "crdroid-${_done_date}")
+  fi
+else
+  TAG="$TAG_SPEC"
+fi
+export TAG
+printf '%s\n' "$TAG" > "$HOME/pipeline.tag"
+echo ">>> Resolved completion release tag: $TAG (completed $(date -u))"
 
 # Publish GitHub Release + all branch OTA feeds
 REL_STAMP="$HOME/stage.release.${TAG}.done"
@@ -2200,7 +2230,7 @@ PIPELINE_SH
 
   gcloud_ compute ssh "$VM" --command 'chmod +x "$HOME/doha-pipeline.sh"; rm -f "$HOME/doha-pipeline.log" "$HOME/pipeline.exit"; tmux kill-session -t pipeline 2>/dev/null || true; tmux new-session -d -s pipeline "$HOME/doha-pipeline.sh"; sleep 2; tmux ls; tail -n 5 "$HOME/doha-pipeline.log" 2>/dev/null || true'
   echo ""
-  echo "✓ Unattended VM pipeline started in tmux 'pipeline' on $NAME (tag: $TAG)."
+  echo "✓ Unattended VM pipeline started in tmux 'pipeline' on $NAME (tag: ${TAG_SPEC} — auto resolves at build completion)."
   echo "  Safe to close your laptop — everything runs on the VM (log: ~/doha-pipeline.log)." ;;
 
 pipeline-logs)
@@ -2238,7 +2268,16 @@ build-both)
 
 validate)
   NAME=${NAME:-crdroid-build}
-  TAG=${TAG:-$(default_tag)}
+  if [ -n "${USER_TAG:-}" ]; then
+    TAG="$USER_TAG"
+  else
+    _vm_tag=$(gcloud_ compute ssh "$NAME" --command 'cat ~/pipeline.tag 2>/dev/null' 2>/dev/null | tr -d '\r\n[:space:]' || true)
+    if [ -n "$_vm_tag" ]; then
+      TAG="$_vm_tag"
+    else
+      TAG=$(default_tag)
+    fi
+  fi
   OTA_REPO=${OTA_REPO:-ishwar-chandra/amogus_doha_custom_rom}
   OTA_BRANCH=${OTA_BRANCH:-$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo erofs)}
   BACKUP_REMOTE=${BACKUP_REMOTE:-gdrive:doha-backup/crdroid-17.0}

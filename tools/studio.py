@@ -932,8 +932,7 @@ class State:
         self.sync_jobs = "4"
         self.skip_sync = False
         self.branch = git_branch()
-        today_tag = f"crdroid-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d')}"
-        self.tag = f"{today_tag}-erofs" if self.branch == "erofs" else today_tag
+        self.tag = "auto"  # resolved on VM from build completion date unless overridden
         self.no_release = False
         self.no_ota = False
         self.no_delete = (self.branch == "erofs")
@@ -1016,7 +1015,8 @@ class State:
     def build_env(self) -> dict:
         env = dict(self.profile["env"])
         env["SYNC_JOBS"] = self.sync_jobs
-        env["TAG"] = self.tag
+        if self.tag and self.tag != "auto":
+            env["TAG"] = self.tag
         if self.branch and self.branch != "unknown":
             env["BRANCH"] = self.branch
             env["OTA_BRANCH"] = self.branch
@@ -1027,8 +1027,9 @@ class State:
     def pipeline_env(self) -> dict:
         env = {
             "SYNC_JOBS": self.sync_jobs,
-            "TAG": self.tag,
         }
+        if self.tag and self.tag != "auto":
+            env["TAG"] = self.tag
         if self.branch and self.branch != "unknown":
             env["BRANCH"] = self.branch
             env["OTA_BRANCH"] = self.branch
@@ -1485,10 +1486,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Validate Pipeline",
             "desc": "End-to-end verification scorecard: checks VM/tmux status, GitHub Release assets & sizes (Debloat + Vanilla + boot/dtbo/vbmeta), cross-validates both OTA JSON feeds against release bytes, and verifies the latest Google Drive restic snapshot.",
             "tip": "Works even after the VM auto-deletes! Streams full PASS/WARN/FAIL report inline.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "validate"], {"TAG": st.tag}),
+            "cmd": fmt_cmd(["tools/cloud.sh", "validate"], {"TAG": st.tag} if st.tag != "auto" else {}),
             "danger": False,
             "inline": True,
-            "fn": lambda: streamer.start("Validate Pipeline", ["tools/cloud.sh", "validate"], extra_env={"TAG": st.tag}),
+            "fn": lambda: streamer.start("Validate Pipeline", ["tools/cloud.sh", "validate"], extra_env=({"TAG": st.tag} if st.tag != "auto" else None)),
         },
         {
             "type": "ACTION",
@@ -1594,11 +1595,11 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "label": "Publish Release",
             "desc": "Uploads all built zips/images in /mnt/build/zips to GitHub Release under the active TAG.",
             "tip": "Press [t] first to set TAG (default crdroid-YYYYMMDD). Streams inline.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "release"], {"TAG": st.tag}),
+            "cmd": fmt_cmd(["tools/cloud.sh", "release"], {"TAG": st.tag} if st.tag != "auto" else {}),
             "danger": True,
             "inline": True,
-            "confirm": f"Publish /mnt/build/zips to GitHub Release tag '{st.tag}'?",
-            "fn": lambda: streamer.start("Publish Release", ["tools/cloud.sh", "release"], extra_env={"TAG": st.tag}),
+            "confirm": f"Publish /mnt/build/zips to GitHub Release ({'auto completion-date tag' if st.tag == 'auto' else st.tag})?",
+            "fn": lambda: streamer.start("Publish Release", ["tools/cloud.sh", "release"], extra_env=({"TAG": st.tag} if st.tag != "auto" else None)),
         },
         {
             "type": "ACTION",
@@ -2361,7 +2362,7 @@ def tui_main(stdscr) -> None:
                 cfg_rows = [
                     ["Branch", st.branch, "erofs primary track"],
                     ["Profile", st.profile["name"], f"[p] {st.profile['detail']}"],
-                    ["Release Tag", st.tag, "[t] edit Release & OTA tag"],
+                    ["Release Tag", "auto (completion date)" if st.tag == "auto" else st.tag, "[t] override tag (blank/auto = completion date)"],
                     ["Sync", "SKIP_SYNC=1" if st.skip_sync else f"SYNC_JOBS={st.sync_jobs}", "[s] skip · [n] jobs"],
                     ["VM Policy", "Keep (NO_DELETE=1)" if st.no_delete else "Auto-delete after pipeline", "[d] toggle NO_DELETE"],
                     ["Variants", st.only_variant or "all (debloat + vanilla)", "[w] cycle single-variant test"],
@@ -2857,9 +2858,8 @@ def tui_main(stdscr) -> None:
             elif key == ord("t"):
                 def _set_tag(v: str) -> None:
                     v = v.strip()
-                    if v:
-                        st.tag = v
-                pending_input = {"label": "Release TAG", "value": st.tag, "on_submit": _set_tag, "focus_right": False}
+                    st.tag = v if (v and v.lower() != "auto") else "auto"
+                pending_input = {"label": "Release TAG (auto = completion date)", "value": st.tag, "on_submit": _set_tag, "focus_right": False}
             elif key in (ord("g"), ord("G"), ord("T")):
                 st.theme_idx = (st.theme_idx + 1) % len(THEMES)
                 init_theme(st.theme_idx)

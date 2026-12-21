@@ -428,8 +428,8 @@ built=$(basename "$zip" .zip)
 # crDroid's own name is crDroidAndroid-<android>-<date>-<device>-v<version>,
 # which repeats the device and the version in every image name. Keep only what
 # the file cannot say itself: brand, device, date, variant.
-date=$(printf '%s' "$built" | sed -n 's/^crDroidAndroid-[^-]*-\([0-9]\{8\}\)-.*/\1/p')
-[ -n "$date" ] || date=$(date -u +%Y%m%d)
+# Use build completion date (UTC) rather than crDroid's build-start timestamp
+date=$(date -u +%Y%m%d)
 suffix=""
 [ "$WITH_GAPPS" = 0 ] && suffix="-vanilla"
 [ "$DEBLOAT" = 1 ] && suffix="-debloat"
