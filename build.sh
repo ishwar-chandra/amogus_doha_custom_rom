@@ -434,7 +434,7 @@ suffix=""
 [ "$WITH_GAPPS" = 0 ] && suffix="-vanilla"
 [ "$DEBLOAT" = 1 ] && suffix="-debloat"
 [ "$DEV_BUILD" = 1 ] && suffix="$suffix-dev"
-name=crDroid-doha-$date${suffix}${ADB_KEY:+-adbkey}
+name=crDroid-doha-$date-erofs${suffix}${ADB_KEY:+-adbkey}
 mkdir -p "$dest"
 cp --reflink=auto "$zip" "$dest/$name.zip"
 # Name the images after their zip, not plainly: debloat and vanilla builds
