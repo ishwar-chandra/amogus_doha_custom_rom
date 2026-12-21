@@ -381,9 +381,7 @@ if pool_sym:
             if "Pool:" in body:
                 return m.group(0)
             changed[0] += 1
-            return m.group(1) + body.rstrip() + f"
-			Pool:        {pool_sym},
-		" + m.group(3)
+            return m.group(1) + body.rstrip() + f"\n\t\t\tPool:        {pool_sym},\n\t\t" + m.group(3)
         txt = pat.sub(_add_pool, txt, count=1)
     if changed[0]:
         p.write_text(txt)
