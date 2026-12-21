@@ -45,7 +45,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # Kit defaults & variant resolver (inlined so build.sh is standalone)
 DEFAULT_SKIN_THROTTLE_C=45
 DEFAULT_READAHEAD_KB=128
-DEFAULT_ZRAM_MB=4096
+DEFAULT_ZRAM_MB=2560
 die() { printf '%s: %s\n' "$(basename "$0" .sh)" "$*" >&2; exit 1; }
 resolve_build_variant() {
   RELEASE=${RELEASE:-0}; TEST=${TEST:-0}

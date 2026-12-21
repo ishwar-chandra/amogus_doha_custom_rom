@@ -29,7 +29,7 @@ diff --git a/BoardConfig.mk b/BoardConfig.mk
 index d7cdd2b..628afc1 100644
 --- a/BoardConfig.mk
 +++ b/BoardConfig.mk
-@@ -27,17 +27,24 @@ TARGET_2ND_CPU_VARIANT_RUNTIME := cortex-a53
+@@ -27,17 +27,26 @@ TARGET_2ND_CPU_VARIANT_RUNTIME := cortex-a53
  
  # Kernel
  BOARD_KERNEL_CMDLINE += androidboot.usbcontroller=4e00000.dwc3
@@ -45,7 +45,10 @@ index d7cdd2b..628afc1 100644
  # Partition information
  TARGET_COPY_OUT_VENDOR := vendor
  BOARD_BOOTIMAGE_PARTITION_SIZE := 67108864
- BOARD_EROFS_PCLUSTER_SIZE := 262144
+-BOARD_EROFS_PCLUSTER_SIZE := 262144
++# 4 KiB pclusters eliminate 64x random-read decompression amplification on eMMC 5.1.
++BOARD_EROFS_PCLUSTER_SIZE := 4096
++BOARD_EROFS_COMPRESSOR := lz4hc,9
  BOARD_RECOVERYIMAGE_PARTITION_SIZE := $(BOARD_BOOTIMAGE_PARTITION_SIZE)
  BOARD_SYSTEMIMAGE_FILE_SYSTEM_TYPE := erofs
 +# Android 17's aconfigd keeps its flag storage in /metadata/aconfig; without
@@ -130,7 +133,7 @@ index 269265a..5c1c30f 100644
  # and fails if it does not find it.
  /dev/block/bootdevice/by-name/misc                      /misc                    emmc    defaults                                             defaults
 -/dev/block/zram0                                        none                     swap    defaults                                             zramsize=1073741824
-+/dev/block/zram0                                        none                     swap    defaults                                             zramsize=4294967296
++/dev/block/zram0                                        none                     swap    defaults                                             zramsize=2684354560
  
 diff --git a/rootdir/fstab_dynamic.qcom b/rootdir/fstab_dynamic.qcom
 index fbe42bb..a58df71 100644

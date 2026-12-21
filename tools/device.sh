@@ -26,7 +26,7 @@ ROOT_DIR=$(cd "$TOOLS_DIR/.." && pwd)
 # Kit tuning defaults (shared by build.sh and tools/perf-audit.sh so they never drift).
 DEFAULT_SKIN_THROTTLE_C=45
 DEFAULT_READAHEAD_KB=128
-DEFAULT_ZRAM_MB=4096
+DEFAULT_ZRAM_MB=2560
 
 die() {
   printf '%s: %s

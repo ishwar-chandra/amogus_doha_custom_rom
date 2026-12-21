@@ -76,7 +76,7 @@ index 9051022..5d7beb4 100644
  
  # Partitions
  TARGET_USES_DYNAMIC_PARTITIONS := false
-@@ -44,4 +45,114 @@ PRODUCT_BUILD_PROP_OVERRIDES += \
+@@ -44,4 +45,119 @@ PRODUCT_BUILD_PROP_OVERRIDES += \
      BuildDesc="doha_retail-user 10 QPIS30.28-Q3-28-26-4-1-3 f0a9a release-keys" \
      BuildFingerprint=motorola/doha_retail/doha:10/QPIS30.28-Q3-28-26-4-1-3/f0a9a:user/release-keys
  
@@ -177,14 +177,19 @@ index 9051022..5d7beb4 100644
 +PRODUCT_PROPERTY_OVERRIDES += \
 +    persist.debug.wfd.enable=1
 +
-+# Memory & responsiveness tuning for 4 GB RAM + 4 GB zram0 (system props,
-+# never vendor props so vendor_init does not reject them).
-+PRODUCT_SYSTEM_PROPERTIES += \
++# Memory, graphics & launch responsiveness tuning for 3.5 GB usable RAM + 2.5 GB zram0.
++# Use PRODUCT_PRODUCT_PROPERTIES so these win over /system and /vendor defaults
++# (e.g. ro.lmk.psi_partial_stall_ms=200 and debug.sf.disable_client_composition_cache=1).
++PRODUCT_PRODUCT_PROPERTIES += \
 +    ro.lmk.use_psi=true \
 +    ro.lmk.psi_partial_stall_ms=70 \
 +    ro.lmk.psi_complete_stall_ms=700 \
 +    ro.lmk.kill_heaviest_task=true \
-+    persist.device_config.activity_manager_native_boot.use_freezer=true
++    persist.device_config.activity_manager_native_boot.use_freezer=true \
++    debug.sf.disable_client_composition_cache=0 \
++    dalvik.vm.usap_pool_enabled=true \
++    dalvik.vm.usap_pool_size_max=2 \
++    dalvik.vm.usap_pool_size_min=1
 +
 +# GrapheneOS-inspired privacy & telemetry hardening.
 +PRODUCT_SYSTEM_PROPERTIES += \
@@ -379,7 +384,7 @@ diff --git a/sepolicy/vendor/doha_fixes.te b/sepolicy/vendor/doha_fixes.te
 new file mode 100644
 --- /dev/null
 +++ b/sepolicy/vendor/doha_fixes.te
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,25 @@
 +# Health HAL reading SoC name prop on trinket.
 +get_prop(hal_health_default, vendor_soc_name_prop)
 +
@@ -401,6 +406,10 @@ new file mode 100644
 +dontaudit vendor_init { default_prop bluetooth_prop radio_prop persist_debug_prop }:property_service set;
 +dontaudit vendor_hvdcp kmsg_device:chr_file { getattr write };
 +dontaudit vendor_hal_drm_widevine dumpstate:fifo_file getattr;
++
++# Allow init.amogus.sh to bind-mount /vendor/etc/sensors/config-doha.
++allow amogus-sh vendor_sensor_data_file:dir { mounton ioctl };
++allow amogus-sh self:capability { sys_admin };
 diff --git a/sepolicy/vendor/property.te b/sepolicy/vendor/property.te
 new file mode 100644
 --- /dev/null

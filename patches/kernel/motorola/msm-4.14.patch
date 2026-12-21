@@ -2,6 +2,14 @@ diff --git a/arch/arm64/configs/vendor/amogus_defconfig b/arch/arm64/configs/ven
 index 613fd4f..617abaa 100644
 --- a/arch/arm64/configs/vendor/amogus_defconfig
 +++ b/arch/arm64/configs/vendor/amogus_defconfig
+@@ -1392,6 +1392,6 @@ CONFIG_BLK_DEV=y
+ # CONFIG_BLK_DEV_NULL_BLK is not set
+ # CONFIG_BLK_DEV_PCIESSD_MTIP32XX is not set
+ CONFIG_ZRAM=y
+-CONFIG_ZRAM_DEDUP=y
++# CONFIG_ZRAM_DEDUP is not set
+ # CONFIG_ZRAM_WRITEBACK is not set
+ # CONFIG_ZRAM_MEMORY_TRACKING is not set
 @@ -5476,8 +5476,14 @@ CONFIG_CC_HAS_SANCOV_TRACE_PC=y
  #
  # CONFIG_SOFTLOCKUP_DETECTOR is not set
