@@ -370,25 +370,24 @@ p = Path(sys.argv[1])
 txt = p.read_text()
 pool_sym = "android.HighmemPool" if "android.HighmemPool" in txt else ("highmemPool" if "highmemPool" in txt else None)
 if pool_sym:
-    changed = 0
+    changed = [0]
     for rule_name in ("r8", "d8r8", "d8IncR8"):
         pat = re.compile(
             rf'({rule_name}\s*=\s*pctx\.AndroidStaticRule\(\s*"{rule_name}"\s*,\s*blueprint\.RuleParams\{{)(.*?)(\}}\s*,)',
             re.S,
         )
         def _add_pool(m):
-            nonlocal changed
             body = m.group(2)
             if "Pool:" in body:
                 return m.group(0)
-            changed += 1
+            changed[0] += 1
             return m.group(1) + body.rstrip() + f"
 			Pool:        {pool_sym},
 		" + m.group(3)
         txt = pat.sub(_add_pool, txt, count=1)
-    if changed:
+    if changed[0]:
         p.write_text(txt)
-        print(f"build.sh: patched {changed} local R8 rule(s) in build/soong/java/dex.go to use {pool_sym}")
+        print(f"build.sh: patched {changed[0]} local R8 rule(s) in build/soong/java/dex.go to use {pool_sym}")
 PYEOF
 fi
 
