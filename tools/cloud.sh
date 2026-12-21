@@ -1606,31 +1606,31 @@ ota)  TAG=${1:?usage: ota <tag> <owner/repo> [--dry-run]}
       [ -s "$HOME/.gh_token" ] || { echo "no ~/.gh_token on the VM" >&2; exit 1; }
       token=$(cat "$HOME/.gh_token")
       ota_branch=${6:-$BRANCH}
-      api="https://api.github.com/repos/$OTA_REPO/contents/ota/$channel/doha.json"
-      sha=$(curl -fsS -H "Authorization: Bearer $token" "$api?ref=$ota_branch" 2>/dev/null \
-              | sed -n 's/.*"sha": "\([^"]*\)".*/\1/p' | head -1)
-      curl -fsS -X PUT -H "Authorization: Bearer $token" \
-        -H "Accept: application/vnd.github+json" \
-        -d "$(python3 -c 'import base64,json,sys
-body,tag,sha,branch=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]
-d={"message":"ota: "+tag,"content":base64.b64encode(body.encode()).decode(),"branch":branch}
+      _gh_put_file() {
+        local _api=$1 _content=$2 _msg=$3 _attempt _sha _payload
+        for _attempt in 1 2 3; do
+          _sha=$(curl -fsS -H "Authorization: Bearer $token" "$_api?ref=$ota_branch" 2>/dev/null \
+                   | sed -n 's/.*"sha": "\([^"]*\)".*/\1/p' | head -1 || true)
+          _payload=$(python3 -c 'import base64,json,sys
+body,msg,sha,branch=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]
+d={"message":msg,"content":base64.b64encode(body.encode()).decode(),"branch":branch}
 if sha: d["sha"]=sha
-print(json.dumps(d))' "$body" "$TAG" "$sha" "$ota_branch")" \
-        "$api" >/dev/null
+print(json.dumps(d))' "$_content" "$_msg" "$_sha" "$ota_branch")
+          if curl -fsS -X PUT -H "Authorization: Bearer $token" \
+               -H "Accept: application/vnd.github+json" -d "$_payload" "$_api" >/dev/null; then
+            return 0
+          fi
+          sleep 2
+        done
+        return 1
+      }
+      api="https://api.github.com/repos/$OTA_REPO/contents/ota/$channel/doha.json"
+      _gh_put_file "$api" "$body" "ota: $TAG"
       # Also publish ota/$channel/doha_changelog.txt from CHANGELOG.md when present.
       cl_body=$(release_notes 2>/dev/null || true)
       if [ -n "$cl_body" ]; then
         cl_api="https://api.github.com/repos/$OTA_REPO/contents/ota/$channel/doha_changelog.txt"
-        cl_sha=$(curl -fsS -H "Authorization: Bearer $token" "$cl_api?ref=$ota_branch" 2>/dev/null \
-                   | sed -n 's/.*"sha": "\([^"]*\)".*/\1/p' | head -1)
-        curl -fsS -X PUT -H "Authorization: Bearer $token" \
-          -H "Accept: application/vnd.github+json" \
-          -d "$(python3 -c 'import base64,json,sys
-body,tag,sha,branch=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]
-d={"message":"ota: changelog "+tag,"content":base64.b64encode(body.encode()).decode(),"branch":branch}
-if sha: d["sha"]=sha
-print(json.dumps(d))' "$cl_body" "$TAG" "$cl_sha" "$ota_branch")" \
-          "$cl_api" >/dev/null || true
+        _gh_put_file "$cl_api" "$cl_body" "ota: changelog $TAG" || true
       fi
       rm -f "$HOME/.gh_token"
       echo "published ota/$channel/doha.json to $OTA_REPO ($ota_branch)" ;;
