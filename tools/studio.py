@@ -1818,14 +1818,14 @@ def draw_welcome_box(win, y: int, x: int, w: int, st: State, total_actions: int)
             for s in t_steps
         )
         tab_next = bool(nxt and nxt in t_steps)
-        if w >= 98:
+        if w >= 108:
             mark = f" {ICONS['done']}" if tab_done else (f" {ICONS['next']}" if tab_next else "")
             lbl = f" {tab['num']} {tab['icon']} {tab['label']}{mark} "
         elif w >= 66:
             mark = ICONS["done"] if tab_done else (ICONS["next"] if tab_next else "")
             lbl = f" {tab['num']}:{tab['mid']}{mark} "
         else:
-            lbl = f"{tab['num']}:{tab['short']}"
+            lbl = f"[{tab['num']}:{tab['short']}]" if is_active else f"{tab['num']}:{tab['short']}"
         tw = disp_width(lbl)
         if tx_cur + tw > x + w:
             break
@@ -1836,7 +1836,7 @@ def draw_welcome_box(win, y: int, x: int, w: int, st: State, total_actions: int)
         elif tab_done:
             attr = curses.color_pair(C_GREEN)
         else:
-            attr = curses.color_pair(C_BTN) if w >= 66 else curses.color_pair(C_SUB)
+            attr = curses.color_pair(C_BTN) if w >= 52 else curses.color_pair(C_SUB)
         safe_put(win, tab_y, tx_cur, lbl, tw, attr)
         hdr_btns[f"tab:{idx}"] = (tab_y, tx_cur, tx_cur + tw - 1)
         tx_cur += tw + 1
@@ -2649,8 +2649,8 @@ def tui_main(stdscr) -> None:
             else:
                 safe_put(stdscr, prompt_y, in_x, "❯ ", 2, curses.color_pair(C_CORAL) | curses.A_BOLD)
                 sel_lbl = cur_item["label"] if cur_item else "—"
-                p_left = f"⏎ {sel_lbl} · 1-5 tabs · / find" if in_w < 68 else f"⏎ run '{sel_lbl}'   ·   / filter all"
-                p_right = "1-5/tab sprint · space done · 0 reset · q quit"
+                p_left = f"⏎ {sel_lbl} · ←/→ tabs · / find" if in_w < 68 else f"⏎ run '{sel_lbl}'   ·   ←/→ or 1-5 tabs   ·   / find"
+                p_right = "←/→/tab sprint · [/] scroll · space done · q quit"
                 safe_put(stdscr, prompt_y, in_x + 2, p_left, max(8, in_w - disp_width(p_right) - 4), curses.color_pair(C_SUB))
                 if in_w > disp_width(p_right) + 22:
                     safe_put(stdscr, prompt_y, in_x + in_w - disp_width(p_right), p_right, disp_width(p_right), curses.color_pair(C_MUTED))
@@ -2890,8 +2890,16 @@ def tui_main(stdscr) -> None:
                     focus = "left"
                     sel_pos = menu_row_map[my_ev]
             elif key in (curses.KEY_RIGHT, ord("l")):
-                focus = "right"
+                st.tab_idx = (st.tab_idx + 1) % len(SPRINT_TABS)
+                st.query = ""
+                sel_pos = 0
+                guide_scroll = 0
+                focus = "left"
             elif key in (curses.KEY_LEFT, ord("h")):
+                st.tab_idx = (st.tab_idx - 1) % len(SPRINT_TABS)
+                st.query = ""
+                sel_pos = 0
+                guide_scroll = 0
                 focus = "left"
             elif key == ord("/"):
                 st.filtering = True
@@ -2922,10 +2930,18 @@ def tui_main(stdscr) -> None:
                     set_drag_tracking(mouse_on)
                 except Exception:
                     pass
-            elif streamer.active and key == ord("["):
-                streamer.scroll(8 * (1 + _drain_repeat((ord("["),))))
-            elif streamer.active and key == ord("]"):
-                streamer.scroll(-8 * (1 + _drain_repeat((ord("]"),))))
+            elif key == ord("["):
+                steps = 8 * (1 + _drain_repeat((ord("["),)))
+                if streamer.active:
+                    streamer.scroll(steps)
+                else:
+                    guide_scroll = max(0, guide_scroll - steps)
+            elif key == ord("]"):
+                steps = 8 * (1 + _drain_repeat((ord("]"),)))
+                if streamer.active:
+                    streamer.scroll(-steps)
+                else:
+                    guide_scroll += steps
             elif key in (curses.KEY_UP, ord("k")):
                 steps = 1 + _drain_repeat((curses.KEY_UP, ord("k")))
                 if focus == "right":
