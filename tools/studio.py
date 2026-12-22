@@ -822,6 +822,14 @@ class LogStreamer:
                     self.ended_at = time.monotonic()
                     if rc == 0 and self.progress_pct is not None:
                         self.progress_pct = 100.0
+                    _dur = max(0.0, self.ended_at - self.started_at) if self.started_at else 0.0
+                    self._append_locked("")
+                    if self.stopped:
+                        self._append_locked(f"─── ■ STOPPED: {self.title} cancelled after {fmt_elapsed(_dur)} ───")
+                    elif rc == 0:
+                        self._append_locked(f"─── ✔ DONE: {self.title} completed (exit 0) in {fmt_elapsed(_dur)} ───")
+                    else:
+                        self._append_locked(f"─── ✖ FAILED: {self.title} exited with code {rc} after {fmt_elapsed(_dur)} ───")
                     self._ver += 1
 
         t = threading.Thread(target=_reader, args=(proc,), daemon=True)
@@ -2403,7 +2411,9 @@ def draw_log_pane(
 ) -> dict:
     """Render live inline log output (Clean or Full Raw) with clickable header controls."""
     log_y = y + 4
-    log_h = max(1, h - 4)
+    footer_y = y + h - 1
+    log_h = max(1, h - 5) if h >= 6 else max(1, h - 4)
+    has_footer = h >= 6
     text_w = max(12, w - 1)
     (
         slice_lines, n_raw, total_v, max_sb,
@@ -2417,15 +2427,15 @@ def draw_log_pane(
     buttons: dict[str, tuple[int, int, int]] = {}
 
     if running and n_raw == 0:
-        badge, b_col = f"{spin} connecting {fmt_elapsed(elapsed)}", C_AMBER
+        badge, b_col = f"{spin} CONNECTING {fmt_elapsed(elapsed)}", C_AMBER
     elif running:
-        badge, b_col = f"{spin} live {fmt_elapsed(elapsed)}", C_GREEN
+        badge, b_col = f"{spin} RUNNING {fmt_elapsed(elapsed)}", C_GREEN
     elif stopped:
-        badge, b_col = f"■ stopped {fmt_elapsed(elapsed)}", C_AMBER
+        badge, b_col = f"■ STOPPED · {fmt_elapsed(elapsed)}", C_AMBER
     elif rc == 0:
-        badge, b_col = f"✓ exit 0 · {fmt_elapsed(elapsed)}", C_GREEN
+        badge, b_col = f"✔ DONE · {fmt_elapsed(elapsed)}", C_GREEN
     else:
-        badge, b_col = f"✕ exit {rc} · {fmt_elapsed(elapsed)}", C_RED
+        badge, b_col = f"✖ FAILED ({rc}) · {fmt_elapsed(elapsed)}", C_RED
 
     btn_specs = []
     if is_build_log:
@@ -2517,6 +2527,43 @@ def draw_log_pane(
 
     meta = {"buttons": buttons, "log_y": log_y, "log_x": x, "log_h": log_h, "text_w": text_w, "visible": slice_lines}
 
+    def _draw_task_footer() -> None:
+        if not has_footer:
+            return
+        idle_s = (now - last_out_at) if last_out_at else elapsed
+        if running:
+            if n_raw == 0:
+                f_left = f" {spin} RUNNING · {title} · {fmt_elapsed(elapsed)} · connecting…"
+                f_right = "[x] stop "
+                f_attr = curses.color_pair(C_AMBER) | curses.A_BOLD
+            elif idle_s >= 4.0:
+                f_left = f" {spin} STILL RUNNING · {title} · {fmt_elapsed(elapsed)} · waiting ({int(idle_s)}s)…"
+                f_right = "[x] stop "
+                f_attr = curses.color_pair(C_AMBER) | curses.A_BOLD
+            else:
+                f_left = f" {spin} RUNNING · {title} · {fmt_elapsed(elapsed)} · live output"
+                f_right = "[x] stop "
+                f_attr = curses.color_pair(C_TEAL) | curses.A_BOLD
+        elif stopped:
+            f_left = f" ■ TASK STOPPED · {title} · after {fmt_elapsed(elapsed)}"
+            f_right = "[Esc] close "
+            f_attr = curses.color_pair(C_AMBER) | curses.A_REVERSE | curses.A_BOLD
+        elif rc == 0:
+            f_left = f" ✔ TASK COMPLETED · {title} · exit 0 · {fmt_elapsed(elapsed)}"
+            f_right = "[Esc] close "
+            f_attr = curses.color_pair(C_GREEN) | curses.A_REVERSE | curses.A_BOLD
+        else:
+            f_left = f" ✖ TASK FAILED (exit {rc}) · {title} · {fmt_elapsed(elapsed)}"
+            f_right = "[Esc] close "
+            f_attr = curses.color_pair(C_RED) | curses.A_REVERSE | curses.A_BOLD
+        rw = disp_width(f_right)
+        lw_max = max(4, w - rw - 1)
+        left_fit = truncate_w(f_left, lw_max)
+        pad = max(1, w - disp_width(left_fit) - rw)
+        line = left_fit + (" " * pad) + f_right
+        safe_put(win, footer_y, x, line, w, f_attr)
+
+
     if n_raw == 0:
         if running:
             safe_put(win, log_y + 1, x, f"{spin} Working in background ({fmt_elapsed(elapsed)} elapsed)…", w, curses.color_pair(C_AMBER) | curses.A_BOLD)
@@ -2524,12 +2571,19 @@ def draw_log_pane(
             safe_put(win, log_y + 3, x, "  Press [x] or click [ ✕ ] anytime to cancel.", w, curses.color_pair(C_MUTED))
         else:
             safe_put(win, log_y, x, "(no output)", w, curses.color_pair(C_MUTED))
+        _draw_task_footer()
         return meta
 
     norm_sel = sorted(sel_range) if sel_range else None
 
     for i, ln in enumerate(slice_lines):
-        if raw_mode:
+        if ln.startswith("─── ✔ DONE:"):
+            col = C_GREEN
+        elif ln.startswith("─── ✖ FAILED:"):
+            col = C_RED
+        elif ln.startswith("─── ■ STOPPED:"):
+            col = C_AMBER
+        elif raw_mode:
             # Full raw mode: print completely as-is in crisp uniform text
             col = C_TEXT
         else:
@@ -2571,6 +2625,7 @@ def draw_log_pane(
             else:
                 safe_put(win, log_y + i, sb_x, "│", 1, curses.color_pair(C_LINE))
 
+    _draw_task_footer()
     return meta
 
 
@@ -2711,10 +2766,19 @@ def tui_main(stdscr) -> None:
         return extra
 
     _cached_sig = None
+    _was_running = False
     menu: list = []
     selectable: list[int] = []
     try:
         while True:
+            if _was_running and not streamer.running and streamer.active:
+                _s0, _, _e0, _, _, _ = streamer.progress_info()
+                if _s0 and _e0 and (_e0 - _s0) >= 2.0:
+                    try:
+                        curses.beep()
+                    except curses.error:
+                        pass
+            _was_running = streamer.running
             _anim_on = streamer.running or (pending_picker is not None and bool(pending_picker.get("loading")))
             stdscr.timeout(80 if _anim_on else -1)
             cur_ver = streamer.version_token()
