@@ -297,15 +297,13 @@ gcloud_() {
 
     # Fast path 1: reuse live ControlMaster socket (~50ms, zero gcloud overhead).
     if [ -n "${VM_IP:-}" ] && _ssh_mux_alive "${mux_user}@${VM_IP}"; then
+      rc=0
       if [ "$has_dd" = 1 ]; then
-        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "${tail_args[@]}"
-        rc=$?
+        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "${tail_args[@]}" || rc=$?
       elif [ -n "$cmd" ]; then
-        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "$cmd"
-        rc=$?
+        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "$cmd" || rc=$?
       else
-        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${extra_ssh[@]}" "${mux_user}@${VM_IP}"
-        rc=$?
+        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${extra_ssh[@]}" "${mux_user}@${VM_IP}" || rc=$?
       fi
       if [ "$rc" -ne 255 ]; then
         _ssh_mux_touch
@@ -331,15 +329,13 @@ gcloud_() {
         -o ServerAliveCountMax=2
       )
       [ -n "$cmd" ] && direct_opts+=(-o BatchMode=yes)
+      rc=0
       if [ "$has_dd" = 1 ]; then
-        ssh "${direct_opts[@]}" "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "${tail_args[@]}"
-        rc=$?
+        ssh "${direct_opts[@]}" "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "${tail_args[@]}" || rc=$?
       elif [ -n "$cmd" ]; then
-        ssh "${direct_opts[@]}" "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "$cmd"
-        rc=$?
+        ssh "${direct_opts[@]}" "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "$cmd" || rc=$?
       else
-        ssh "${direct_opts[@]}" "${extra_ssh[@]}" "${mux_user}@${VM_IP}"
-        rc=$?
+        ssh "${direct_opts[@]}" "${extra_ssh[@]}" "${mux_user}@${VM_IP}" || rc=$?
       fi
       if [ "$rc" -ne 255 ]; then
         _ssh_mux_touch
@@ -364,6 +360,7 @@ gcloud_() {
     if [ -n "$cmd" ]; then
       g_extra+=(--quiet --ssh-flag="-o BatchMode=yes")
     fi
+    rc=0
     gcloud compute ssh "${pre[@]}" --project "$PROJECT" --zone "$ZONE" \
       "${g_extra[@]}" \
       --ssh-flag="-o ConnectTimeout=10" \
@@ -372,8 +369,7 @@ gcloud_() {
       --ssh-flag="-o ControlPath=$SSH_MUX_SOCK" \
       --ssh-flag="-o ServerAliveInterval=10" \
       --ssh-flag="-o ServerAliveCountMax=2" \
-      "${post[@]}"
-    rc=$?
+      "${post[@]}" || rc=$?
     [ "$rc" -ne 255 ] && _ssh_mux_touch
     return "$rc"
   elif [ "${1:-}" = compute ] && [ "${2:-}" = scp ]; then
