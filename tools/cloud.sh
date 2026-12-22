@@ -808,6 +808,7 @@ backup)
   upload_pass_to_drive
   tmpd=$(mktemp -d); trap 'rm -rf "$tmpd"' EXIT
   cat > "$tmpd/doha-backup.sh" <<'BACKUP_SH'
+#!/usr/bin/env bash
 set -uo pipefail
 exec >>"$HOME/backup.log" 2>&1
 BUILD=/mnt/build
@@ -908,7 +909,7 @@ BACKUP_SH
   gcloud_ compute ssh "$NAME" --command "
     chmod +x \$HOME/doha-backup.sh
     tmux kill-session -t backup 2>/dev/null || true
-    tmux new-session -d -s backup \"RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass FULL_TREE='$FULL_TREE' BACKUP_WAIT='$BACKUP_WAIT' SESS='$SESSION' \$HOME/doha-backup.sh\"
+    tmux new-session -d -s backup \"RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass FULL_TREE='$FULL_TREE' BACKUP_WAIT='$BACKUP_WAIT' SESS='$SESSION' bash \$HOME/doha-backup.sh\"
     sleep 2; tmux ls; tail -n 3 \$HOME/backup.log 2>/dev/null || true"
   echo "backup: snapshotting .repo + ccache to $RESTIC_REPO in tmux 'backup' on $NAME"
   if [ "${WATCH:-0}" = 1 ]; then
@@ -923,6 +924,7 @@ restore)
   push_restic_pass
   tmpd=$(mktemp -d); trap 'rm -rf "$tmpd"' EXIT
   cat > "$tmpd/doha-restore.sh" <<'RESTORE_SH'
+#!/usr/bin/env bash
 set -uo pipefail
 exec >>"$HOME/restore.log" 2>&1
 BUILD=/mnt/build
@@ -1007,7 +1009,7 @@ RESTORE_SH
   gcloud_ compute ssh "$NAME" --command "
     chmod +x \$HOME/doha-restore.sh
     tmux kill-session -t restore 2>/dev/null || true
-    tmux new-session -d -s restore \"RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass \$HOME/doha-restore.sh\"
+    tmux new-session -d -s restore \"RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass bash \$HOME/doha-restore.sh\"
     sleep 2; tmux ls; tail -n 3 \$HOME/restore.log 2>/dev/null || true"
   echo "restore: pulling $RESTIC_REPO in tmux 'restore' on $NAME"
   if [ "${WATCH:-0}" = 1 ]; then
