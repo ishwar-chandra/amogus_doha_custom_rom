@@ -170,7 +170,7 @@ OUT=${OUT:-$ROOT/gcp-out}
 SESSION=doha
 GH_REPO=${GH_REPO:-ishwar-chandra/amogus_doha_custom_rom}
 OTA_REPO=${OTA_REPO:-$GH_REPO}
-OTA_BRANCH=${OTA_BRANCH:-$BRANCH}
+OTA_BRANCH=${OTA_BRANCH:-ota}
 default_tag() {
   local d; d=$(date -u +%Y%m%d)
   [ "${BRANCH:-erofs}" = "erofs" ] && echo "crdroid-${d}-erofs" || echo "crdroid-${d}"
@@ -2029,7 +2029,7 @@ ota)  TAG=${1:?usage: ota <tag> <owner/repo> [--dry-run]}
       if [ "$OTA_DRY" = --dry-run ]; then printf '%s\n' "$body"; exit 0; fi
       [ -s "$HOME/.gh_token" ] || { echo "no ~/.gh_token on the VM" >&2; exit 1; }
       token=$(cat "$HOME/.gh_token")
-      ota_branch=${6:-$BRANCH}
+      ota_branch=${6:-ota}
       _gh_put_file() {
         local _api=$1 _content=$2 _msg=$3 _attempt _sha _payload
         for _attempt in 1 2 3; do
@@ -2844,7 +2844,7 @@ validate)
     fi
   fi
   OTA_REPO=${OTA_REPO:-ishwar-chandra/amogus_doha_custom_rom}
-  OTA_BRANCH=${OTA_BRANCH:-$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo erofs)}
+  OTA_BRANCH=${OTA_BRANCH:-ota}
   BACKUP_REMOTE=${BACKUP_REMOTE:-gdrive:doha-backup/crdroid-17.0}
   RCLONE_CONF=${RCLONE_CONF:-$HOME/.config/rclone/rclone.conf}
   TOK=$(read_token 2>/dev/null || true)

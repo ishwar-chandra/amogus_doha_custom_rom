@@ -315,7 +315,7 @@ done
 # Patches can contain @NAME@ placeholders for build settings. The recorded
 # blob is that of the filled-in patch, so changing a setting counts as a
 # changed patch.
-OTA_BRANCH=${OTA_BRANCH:-${MANIFEST_BRANCH:-$(git -C "$HERE" symbolic-ref -q --short HEAD 2>/dev/null || echo erofs)}}
+OTA_BRANCH=${OTA_BRANCH:-ota}
 render_patch() {
   sed -e "s/@SKIN_THROTTLE_MC@/$((SKIN_THROTTLE_C * 1000))/g" \
       -e "s/@DEBLOAT@/$DEBLOAT/g" \

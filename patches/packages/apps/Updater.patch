@@ -40,7 +40,7 @@ index d08eb55..da5d413 100644
      <string name="menu_delete_update">Delete</string>
      <string name="menu_export_update">Export update</string>
 -    <string name="menu_changelog_url" translatable="false">https://crdroid.net/<xliff:g id="device_name">%1$s</xliff:g>/13#changelog</string>
-+    <string name="menu_changelog_url" translatable="false">https://github.com/ishwar-chandra/amogus_doha_custom_rom/blob/@OTA_BRANCH@/CHANGELOG.md</string>
++    <string name="menu_changelog_url" translatable="false">https://github.com/ishwar-chandra/amogus_doha_custom_rom/blob/erofs/CHANGELOG.md</string>
      <string name="menu_view_downloads">View on <xliff:g id="brand_name" example="crDroid">%1$s</xliff:g> Downloads</string>
      <string name="menu_metered_network_warning">Metered network warning</string>
      <string name="menu_metered_network_warning_summary">Warn before downloading over mobile data</string>

@@ -14,7 +14,7 @@ The device tree and vendor blobs come from the community `doha` port (Aldair402 
 | `tools/studio.py` | Interactive multi-color TUI + embedded CLI utilities (`--gh-fetch`, `--stock-fw`, `--check-patches`, `--logfmt`, `--bugreport`, `--extract-nikgapps`) |
 | `tools/cloud.sh` | GCP VM lifecycle with 3-layer idle-billing protection (`HOURS=10`, fail-delete grace + log upload, 30m idle cron watchdog), unattended VM-side `tmux` `pipeline`, GitHub Releases fetch/publish, OTA, and Google Drive `restic` backup/restore |
 | `tools/device.sh` | Interactive fastboot/ADB flasher, device smoke checks, and ADB performance/hardening audit |
-| `ota/` | In-repo OTA JSON feeds and changelogs (`ota/debloat/`, `ota/vanilla/`, `ota/test/`) |
+| `ota` branch | Dedicated orphan branch holding OTA JSON feeds and changelogs (`ota/debloat/`, `ota/vanilla/`, `ota/test/`) |
 | `docs/` | Step-by-step guide, optimization spec, bugreport tracker, open TODOs, XDA template, and TUI screenshots |
 
 ---

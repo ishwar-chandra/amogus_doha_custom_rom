@@ -1103,7 +1103,7 @@ class State:
             env["TAG"] = self.tag
         if self.branch and self.branch != "unknown":
             env["BRANCH"] = self.branch
-            env["OTA_BRANCH"] = self.branch
+            env["OTA_BRANCH"] = "ota"
         if self.skip_sync:
             env["SKIP_SYNC"] = "1"
         return env
@@ -1116,7 +1116,7 @@ class State:
             env["TAG"] = self.tag
         if self.branch and self.branch != "unknown":
             env["BRANCH"] = self.branch
-            env["OTA_BRANCH"] = self.branch
+            env["OTA_BRANCH"] = "ota"
         if self.skip_sync:
             env["SKIP_SYNC"] = "1"
         if self.no_delete:

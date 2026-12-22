@@ -56,7 +56,7 @@ tools/cloud.sh pipeline     # or select "Full Pipeline (VM)" in ./tools/studio.p
 What `pipeline` executes in VM `tmux 'pipeline'` (`~/doha-pipeline.log`):
 1. Builds **Debloat** (`WITH_GAPPS=1`, `DEBLOAT=1`, Core-only NikGapps baked in, `user`) → verifies artifacts.
 2. *(Opt-in only, if `WITH_VANILLA=1` or toggled on via `[a]` in TUI)* Builds **Vanilla** (`WITH_GAPPS=0`, `DEBLOAT=0`, no GApps, `user`, `SKIP_SYNC=1`) → verifies artifacts.
-3. Publishes built variant(s) under one GitHub Release (`TAG`, default `crdroid-YYYYMMDD-erofs`), updates `ota/debloat/doha.json` (plus `ota/vanilla/doha.json` when enabled), and shreds GitHub tokens on the VM.
+3. Publishes built variant(s) under one GitHub Release (`TAG`, default `crdroid-YYYYMMDD-erofs`), updates `ota/debloat/doha.json` (plus `ota/vanilla/doha.json` when enabled) on the dedicated `ota` branch, and shreds GitHub tokens on the VM.
 4. Runs an **incremental Google Drive `restic` backup** (`.repo` + `ccache`, prunes with `--keep-latest 1`).
 5. **Self-deletes the GCP VM** once every step exits `0` (set `NO_DELETE=1` or toggle `[d]` in TUI to keep the VM).
 
