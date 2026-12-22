@@ -537,7 +537,7 @@ def stamp_image_bytes(data: bytes, name: str) -> bytes:
 
     w1 = draw.textlength(line1, font=f1)
     w2 = draw.textlength(line2, font=f2)
-    bottom_pad = max(24, int(round(h * 0.055)))
+    bottom_pad = max(16, int(round(h * 0.025)))
     gap = max(6, int(round(s1 * 0.35)))
     y2 = h - bottom_pad - s2
     y1 = y2 - gap - s1
@@ -552,7 +552,8 @@ def stamp_image_bytes(data: bytes, name: str) -> bytes:
     draw.text((x2, y2), line2, font=f2, fill=(155, 185, 215, 220))
 
     out_im = Image.alpha_composite(work, overlay)
-    if orig_fmt.upper() in ("JPEG", "JPG") or orig_mode == "RGB":
+    if orig_fmt.upper() in ("JPEG", "JPG") or orig_mode in ("RGB", "P", "L"):
+        # Avoid lossy default-palette dithering when converting indexed (P) crDroid frames
         out_im = out_im.convert("RGB")
     elif orig_mode != "RGBA":
         out_im = out_im.convert(orig_mode)
@@ -607,6 +608,7 @@ def process_tar(path: Path) -> int:
     return count
 
 search_dirs = [
+    src_root / "vendor" / "addons" / "prebuilt" / "bootanimation",
     src_root / "vendor" / "lineage" / "bootanimation",
     src_root / "vendor" / "crdroid" / "bootanimation",
 ]
