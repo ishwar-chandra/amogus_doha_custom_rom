@@ -11,6 +11,11 @@ GitHub release notes.
 EROFS performance tuning, Core-only NikGapps, Widevine L1 kernel support, and
 deep bugreport fixes (`bugreport-doha-CP2A.260605.016-2026-12-21-16-07-13.zip`).
 
+- **DSDS 4G/LTE default network fix (`amogus.patch`, `amogus_doha.patch`).**
+  Switched `ro.telephony.default_network` from `10,10` (Global/CDMA+EvDo) to
+  `9,9` (`LTE/GSM/WCDMA`) and dropped legacy CDMA `ril.subscription.types=NV,RUIM`
+  to eliminate wasted CDMA scan cycles and DSDS LTE attach stalls on GSM/LTE-only
+  `doha`.
 - **Kernel `erofs` branch (`ishwar-chandra/android_kernel_motorola_msm-4.14` `028d4bebc`).**
   Branched `erofs` from `beta` and pinned it in `snippets/doha.xml`. Switched
   default EROFS `cache_strategy` from `READAROUND` to `READAHEAD` (eliminates
