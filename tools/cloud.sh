@@ -2038,7 +2038,8 @@ pipeline)
     printf '#!/bin/bash\n'
     printf 'set -uo pipefail\n'
     printf 'export REPO=%q BRANCH=%q VARIANT=%q SESS=%q SYNC=%q SWAP=%q JOBS_=%q DEPTH=%q\n'       "$REPO" "$BRANCH" "user" "$SESSION" "$SYNC_JOBS" "$SWAP_GB" "$JOBS" "${REPO_DEPTH:-}"
-    DO_WITH_VANILLA=$(( ${WITH_VANILLA:-0} == 1 || "${ONLY_VARIANT:-}" == "vanilla" ? 1 : 0 ))
+    DO_WITH_VANILLA=0
+    if [ "${WITH_VANILLA:-0}" = 1 ] || [ "${ONLY_VARIANT:-}" = vanilla ]; then DO_WITH_VANILLA=1; fi
     DO_SKIP_DEBLOAT=$(( ${RESUME:-0} == 1 || ${SKIP_DEBLOAT:-0} == 1 ? 1 : 0 ))
     DO_SKIP_VANILLA=$(( ${RESUME:-0} == 1 || ${SKIP_VANILLA:-0} == 1 ? 1 : 0 ))
     printf 'export TAG_SPEC=%q TAG=%q GHR=%q OTAR=%q OTAB=%q SKIP_SYNC=%q SKIP_DEBLOAT=%q SKIP_VANILLA=%q WITH_VANILLA=%q\n' "$TAG_SPEC" "$TAG_SPEC" "$GH_REPO" "$OTA_REPO" "$OTA_BRANCH" "${SKIP_SYNC:-0}" "$DO_SKIP_DEBLOAT" "$DO_SKIP_VANILLA" "$DO_WITH_VANILLA"
