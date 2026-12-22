@@ -110,6 +110,18 @@ index 9caa77f..4b85eff 100644
  # HIDL
  PRODUCT_PACKAGES += \
      android.hidl.base@1.0 \
+@@ -139,8 +155,10 @@ ifneq ($(TARGET_IS_AMOGUS_DOHA),true)
+ endif
+ 
+ # Telephony
++# Default both SIM slots to LTE/GSM/WCDMA (9,9) instead of Global/CDMA+EvDo (10,10)
++# to avoid wasted CDMA scan cycles and DSDS LTE attach stalls on GSM/LTE-only doha.
+ PRODUCT_PROPERTY_OVERRIDES += \
+-    ro.telephony.default_network=10,10
++    ro.telephony.default_network=9,9
+ 
+ # Inherit from those products. Most specific first.
+ $(call inherit-product, device/motorola/common/common.mk)
 diff --git a/proprietary-files.txt b/proprietary-files.txt
 index 52c0155..32abba9 100644
 --- a/proprietary-files.txt
