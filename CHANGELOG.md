@@ -40,6 +40,20 @@ deep bugreport fixes (`bugreport-doha-CP2A.260605.016-2026-12-21-16-07-13.zip`).
   (`bluetooth.profile.tbs.server.enabled`, `bluetooth.profile.vc.server.enabled`,
   `ril.subscription.types`, `persist.demo.hdmirotationlock`,
   `persist.data.qmi.adb_logmask`) into `PRODUCT_PRODUCT_PROPERTIES`.
+- **Debloat, privacy & UX defaults (`targets.patch`, `amogus_doha.patch`, `frameworks/base.patch`, `Settings.patch`).**
+  Removed 8 extra unused apps (`MusicFX`, `Jelly`, `BasicDreams`, `PhotoTable`,
+  `EasterEgg`, `BookmarkProvider`, `BluetoothMidiService`, `Tag`) while keeping
+  all Print services and optional apps. Disabled `perfetto` (`persist.traced.enable=0`)
+  and Android Privacy Sandbox / AdServices kill switches, set Cloudflare Private
+  DNS (`one.one.one.one`) as the clean-install default, and changed default
+  animation scales from `1.0x` to `0.5x`.
+- **Updater & build kit (`Updater.patch`, `vendor/lineage.patch`, `tools/cloud.sh`, `tools/studio.py`).**
+  Formatted OTA `doha_changelog.txt` as clean unwrapped plain text for the
+  Updater "What's new" card and pointed "Show complete changelog" to GitHub's
+  rendered `CHANGELOG.md`. Rebased `Updater.patch` and `vendor/lineage.patch`
+  for upstream crDroid 17.0, disabled `vanilla` by default (opt-in via
+  `WITH_VANILLA=1` / TUI `[a]`), sped up Drive `restic` backups/restores, and
+  added fail-fast tmux detection in `tools/cloud.sh`.
 - **Docs & backlog.** Updated `README.md`, `docs/GUIDE.md`, `docs/XDA.md`,
   `docs/TODO.md`, and `docs/REMAINING_LOCAL_PATCHES.md` to match the current
   `erofs` branch, `tools/studio.py`/`cloud.sh`/`device.sh` CLI, and remaining

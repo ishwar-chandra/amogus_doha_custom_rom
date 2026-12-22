@@ -1385,6 +1385,136 @@ docs/BUGREPORT.md. Do not flash a zip from a different variant over this one wit
 EOF
 }
 
+ota_changelog() {
+  # Plain-text changelog for the Android Updater "What's new" card
+  # (ota/<channel>/doha_changelog.txt). Upstream Updater renders this file in a
+  # plain Compose Text() without a Markdown parser, so strip Markdown markers,
+  # unwrap 80-col line wraps, and omit GitHub Release flashing/checksum boilerplate.
+  local prop="" ver="13.2" android_rel="17" sec_patch="" changes=""
+  for c in "$HOME/build.prop.${channel:-debloat}" "$HOME/build.prop.debloat" "$HOME/build.prop.vanilla" \
+           "$SRC/out/target/product/amogus_doha/system/build.prop"; do
+    [ -s "$c" ] && prop=$c && break
+  done
+  if [ -n "$prop" ]; then
+    ver=$(sed -n 's/^ro.crdroid.version=//p; s/^ro.cm.version=//p' "$prop" | head -1)
+    android_rel=$(sed -n 's/^ro.build.version.release=//p' "$prop" | head -1)
+    sec_patch=$(sed -n 's/^ro.build.version.security_patch=//p' "$prop" | head -1)
+    ver=${ver:-13.2}; android_rel=${android_rel:-17}
+  fi
+  local day=${TAG#crdroid-} zip_day=""
+  day=${day:0:4}-${day:4:2}-${day:6:2}
+  zip_day=$(ls "$ZIPS"/crDroid-doha-*.zip 2>/dev/null | sed -n 's/.*crDroid-doha-\([0-9]\{8\}\).*/\1/p' | sort -u | tail -1)
+  [ -n "$zip_day" ] && zip_day=${zip_day:0:4}-${zip_day:4:2}-${zip_day:6:2}
+  local display_day="${zip_day:-$day}"
+  if [ -f "$MANIFEST/CHANGELOG.md" ]; then
+    for try_day in "$day" "$zip_day"; do
+      [ -n "$try_day" ] || continue
+      changes=$(awk -v h="## $try_day" '
+        $0 ~ "^"h"( |$)" { f=1; next }
+        f && /^## / { exit }
+        f { print }
+      ' "$MANIFEST/CHANGELOG.md")
+      if [ -n "$changes" ]; then display_day=$try_day; break; fi
+    done
+    if [ -z "$changes" ]; then
+      display_day=$(awk '/^## [0-9]{4}-[0-9]{2}-[0-9]{2}/{print $2; exit}' "$MANIFEST/CHANGELOG.md")
+      changes=$(awk '
+        /^## [0-9]{4}-[0-9]{2}-[0-9]{2}/ { if (f) exit; f=1; next }
+        f && /^## / { exit }
+        f { print }
+      ' "$MANIFEST/CHANGELOG.md")
+    fi
+  fi
+  if [ -z "$changes" ]; then
+    changes=$(git -C "$MANIFEST" log -n 10 --pretty='- %s (%h)' 2>/dev/null || true)
+  fi
+  python3 - "$ver" "$android_rel" "${display_day:-}" "$BRANCH" "${sec_patch:-}" "${changes:-See repository CHANGELOG.md for this build.}" << 'PYEOF'
+import re, sys
+ver, android_rel, day, branch, sec_patch, raw = sys.argv[1:7]
+
+def clean_md(s: str) -> str:
+    s = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', s)
+    s = re.sub(r'`([^`]+)`', r'\1', s)
+    s = re.sub(r'\*\*([^*]+)\*\*', r'\1', s)
+    s = re.sub(r'__([^_]+)__', r'\1', s)
+    s = re.sub(r'(?<!\w)\*([^*]+)\*(?!\w)', r'\1', s)
+    return re.sub(r'\s+', ' ', s).strip()
+
+header = f"crDroid {ver} (Android {android_rel})"
+if day:
+    header += f" · {day}"
+if branch:
+    header += f" · {branch}"
+out = [header]
+if sec_patch:
+    out.append(f"Security patch: {sec_patch}")
+out.append("")
+
+in_code = False
+blocks = []
+cur_kind = None
+cur_lines = []
+
+def flush():
+    global cur_kind, cur_lines
+    if not cur_lines:
+        return
+    text = clean_md(" ".join(cur_lines))
+    if text:
+        blocks.append((cur_kind, text))
+    cur_kind = None
+    cur_lines = []
+
+for line in raw.splitlines():
+    stripped = line.strip()
+    if stripped.startswith("```"):
+        flush()
+        in_code = not in_code
+        continue
+    if in_code:
+        continue
+    if not stripped:
+        flush()
+        continue
+    if re.match(r'^#{1,6}\s+', stripped):
+        flush()
+        blocks.append(("heading", clean_md(re.sub(r'^#{1,6}\s+', '', stripped))))
+        continue
+    m = re.match(r'^[-*•]\s+(.*)$', stripped)
+    if m:
+        flush()
+        cur_kind = "bullet"
+        cur_lines = [m.group(1)]
+        continue
+    m_num = re.match(r'^(\d+\.)\s+(.*)$', stripped)
+    if m_num:
+        flush()
+        cur_kind = "num"
+        cur_lines = [f"{m_num.group(1)} {m_num.group(2)}"]
+        continue
+    if cur_kind is None:
+        cur_kind = "para"
+    cur_lines.append(stripped)
+flush()
+
+for idx, (kind, text) in enumerate(blocks):
+    if kind == "heading":
+        if idx > 0:
+            out.append("")
+        out.append(text.upper())
+    elif kind == "bullet":
+        out.append(f"• {text}")
+    elif kind == "num":
+        out.append(text)
+    else:
+        out.append(text)
+        if idx + 1 < len(blocks) and blocks[idx + 1][0] == "bullet":
+            out.append("")
+
+print("\n".join(out).strip())
+PYEOF
+}
+
 # Only this variant's artifacts, and never a test build: a release must not
 # contain an -adbkey zip (it trusts the builder's key) or the other variant.
 release_assets() {
@@ -1636,7 +1766,7 @@ print(json.dumps(d))' "$_content" "$_msg" "$_sha" "$ota_branch")
       api="https://api.github.com/repos/$OTA_REPO/contents/ota/$channel/doha.json"
       _gh_put_file "$api" "$body" "ota: $TAG"
       # Also publish ota/$channel/doha_changelog.txt from CHANGELOG.md when present.
-      cl_body=$(release_notes 2>/dev/null || true)
+      cl_body=$(ota_changelog 2>/dev/null || true)
       if [ -n "$cl_body" ]; then
         cl_api="https://api.github.com/repos/$OTA_REPO/contents/ota/$channel/doha_changelog.txt"
         _gh_put_file "$cl_api" "$cl_body" "ota: changelog $TAG" || true
