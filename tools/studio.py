@@ -1756,38 +1756,47 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             if item["type"] == "ACTION" and q in f"{item['label']} {item['cat']} {item['desc']} {item['cmd']}".lower()
         ]
 
-    active_tab = SPRINT_TABS[st.tab_idx % len(SPRINT_TABS)]["id"]
-    return [
-        item for item in full
-        if item["type"] != "SPACER" and item.get("tab") == active_tab
-    ]
+    return full
 
 def draw_welcome_box(win, y: int, x: int, w: int, st: State, total_actions: int) -> tuple[int, dict[str, tuple[int, int, int]]]:
-    """Calm, Claude-Code-inspired 2-row header with text tabs and subtle status dots."""
+    """Ultra-clean single-row Claude-Code header with inline progress & quiet status dots."""
     hdr_btns: dict[str, tuple[int, int, int]] = {}
     compact = (w < 68)
     nxt = st.next_step()
     done_n = st.core_done_count()
 
-    # Row 0: Brand · branch (left)  |  quiet status dots + theme/layout (right)
+    # Row 0: Brand · branch · 6-dot progress (left) | status dots + theme/layout (right)
     cx = x
     cx += safe_put(win, y, cx, f"{ICONS['brand']} ", w, curses.color_pair(C_CORAL) | curses.A_BOLD)
     cx += safe_put(win, y, cx, "doha", max(0, w - (cx - x)), curses.color_pair(C_TEXT) | curses.A_BOLD)
     cx += safe_put(win, y, cx, " · ", max(0, w - (cx - x)), curses.color_pair(C_LINE))
     cx += safe_put(win, y, cx, st.branch, max(0, w - (cx - x)), curses.color_pair(C_MUTED))
 
+    if st.query and w >= 52:
+        cx += safe_put(win, y, cx, f"  / {st.query}", max(0, w - (cx - x)), curses.color_pair(C_CORAL) | curses.A_BOLD)
+    elif w >= 78:
+        cx += safe_put(win, y, cx, "  ", max(0, w - (cx - x)), 0)
+        step_ids = ("push", "gh", "create", "setup", "restore", "pipeline")
+        for sid in step_ids:
+            is_d = (sid in st.done_steps) or (sid == "pipeline" and "resume" in st.done_steps)
+            is_n = (sid == nxt)
+            dc = C_GREEN if is_d else (C_CORAL if is_n else C_LINE)
+            cx += safe_put(win, y, cx, "●" if is_d else ("◉" if is_n else "○"), max(0, w - (cx - x)), curses.color_pair(dc))
+        nxt_txt = f" {done_n}/6" + (f" · {STEP_LABELS[nxt]}" if (nxt and w >= 106) else "")
+        cx += safe_put(win, y, cx, nxt_txt, max(0, w - (cx - x)), curses.color_pair(C_MUTED))
+
     right_edge = x + w
     if not compact:
         l_lbl = f"{ICONS['layout']} {st.layout_label}"
         lx = right_edge - disp_width(l_lbl)
-        if lx > cx + 4:
+        if lx > cx + 3:
             safe_put(win, y, lx, l_lbl, disp_width(l_lbl), curses.color_pair(C_MUTED))
             hdr_btns["layout"] = (y, lx, lx + disp_width(l_lbl) - 1)
             right_edge = lx - 2
 
     t_lbl = f"{ICONS['theme']} {st.theme_name}" if not compact else ICONS["theme"]
     tx = right_edge - disp_width(t_lbl)
-    if tx > cx + 3:
+    if tx > cx + 2:
         safe_put(win, y, tx, t_lbl, disp_width(t_lbl), curses.color_pair(C_SUB))
         hdr_btns["theme"] = (y, tx, tx + disp_width(t_lbl) - 1)
         right_edge = tx - 2
@@ -1810,68 +1819,11 @@ def draw_welcome_box(win, y: int, x: int, w: int, st: State, total_actions: int)
         hdr_btns["rclone"] = (y, rc_x, rc_x + disp_width(rc_lbl) - 1)
         right_edge = rc_x - 2
 
-    # Row 1: Clean typographic tab bar (keys 1-5) + compact 6-dot progress
-    tab_y = y + 1
-    tx_cur = x
-    for idx, tab in enumerate(SPRINT_TABS):
-        is_active = (idx == st.tab_idx) and not st.query
-        t_steps = tab["steps"]
-        tab_done = bool(t_steps) and all(
-            (s in st.done_steps) or (s == "pipeline" and "resume" in st.done_steps)
-            for s in t_steps
-        )
-        tab_next = bool(nxt and nxt in t_steps)
-        name = tab["label"] if w >= 92 else (tab["mid"] if w >= 62 else tab["short"])
-        mark = " ✓" if tab_done else (" ·" if tab_next and not is_active else "")
-        pfx = "▎" if is_active else " "
-        lbl = f"{pfx}{tab['num']} {name}{mark}"
-        tw = disp_width(lbl)
-        if tx_cur + tw > x + w:
-            break
-        if is_active:
-            safe_put(win, tab_y, tx_cur, "▎", 1, curses.color_pair(C_CORAL) | curses.A_BOLD)
-            safe_put(win, tab_y, tx_cur + 1, f"{tab['num']} {name}{mark}", tw - 1, curses.color_pair(C_TEXT) | curses.A_BOLD)
-        elif tab_done:
-            safe_put(win, tab_y, tx_cur, lbl, tw, curses.color_pair(C_GREEN))
-        elif tab_next:
-            safe_put(win, tab_y, tx_cur, lbl, tw, curses.color_pair(C_SUB))
-        else:
-            safe_put(win, tab_y, tx_cur, lbl, tw, curses.color_pair(C_MUTED))
-        hdr_btns[f"tab:{idx}"] = (tab_y, tx_cur, tx_cur + tw - 1)
-        tx_cur += tw + (2 if w >= 72 else 1)
-
-    if st.query and tx_cur + 10 < x + w:
-        s_tag = f"/ {st.query}"
-        safe_put(win, tab_y, tx_cur, s_tag, x + w - tx_cur, curses.color_pair(C_CORAL) | curses.A_BOLD)
-    else:
-        # Compact 6-dot pipeline progress on the right of Row 1
-        step_ids = ("push", "gh", "create", "setup", "restore", "pipeline")
-        dots = "".join(
-            "●" if ((sid in st.done_steps) or (sid == "pipeline" and "resume" in st.done_steps)) else "○"
-            for sid in step_ids
-        )
-        nxt_txt = f" · {STEP_LABELS[nxt]}" if (nxt and w >= 104) else ""
-        prog_lbl = f"{dots} {done_n}/6{nxt_txt}" if w >= 74 else f"{done_n}/6"
-        pw = disp_width(prog_lbl)
-        px = x + w - pw
-        if px > tx_cur + 2:
-            if w >= 74:
-                dx = px
-                for sid in step_ids:
-                    is_d = (sid in st.done_steps) or (sid == "pipeline" and "resume" in st.done_steps)
-                    is_n = (sid == nxt)
-                    dc = C_GREEN if is_d else (C_CORAL if is_n else C_LINE)
-                    dx += safe_put(win, tab_y, dx, "●" if is_d else ("◉" if is_n else "○"), 1, curses.color_pair(dc))
-                safe_put(win, tab_y, dx, f" {done_n}/6{nxt_txt}", x + w - dx, curses.color_pair(C_MUTED))
-            else:
-                safe_put(win, tab_y, px, prog_lbl, pw, curses.color_pair(C_GREEN if done_n == 6 else C_MUTED))
-
     if st.layout_id == "zen":
-        return 2, hdr_btns
+        return 1, hdr_btns
 
-    safe_put(win, y + 2, x, "─" * w, w, curses.color_pair(C_LINE))
-    return 3, hdr_btns
-
+    safe_put(win, y + 1, x, "─" * w, w, curses.color_pair(C_LINE))
+    return 2, hdr_btns
 
 def _draw_modal_frame(win, h: int, w: int, mw: int, mh: int, title: str, subtitle: str = "") -> tuple[int, int, int, int]:
     """Draw a clean centered Claude-Code-style rounded modal overlay."""
@@ -2361,8 +2313,8 @@ def tui_main(stdscr) -> None:
                 right_w = uw - 2
                 right_h = body_h
             elif wide:
-                ratio = 0.32 if st.layout_id == "30/70" else 0.27
-                left_w = max(26, min(38, int(uw * ratio)))
+                ratio = 0.30 if st.layout_id == "30/70" else 0.20
+                left_w = max(21, int(uw * ratio))
                 div_x = mx + left_w + 1
                 right_x = div_x + 3
                 right_w = max(30, (mx + uw) - right_x - 1)
@@ -2562,11 +2514,25 @@ def tui_main(stdscr) -> None:
                     g_rows.append(("", 0))
                     g_rows.append((step_hint, curses.color_pair(C_MUTED)))
 
-                # Reserve bottom 2 lines of right pane for a quiet 1-line active config strip
-                content_h = max(3, right_h - 2)
-                max_gs = max(0, len(g_rows) - content_h)
+                # Active Configuration Dashboard Table (clean typography + subtle hairlines)
+                g_rows.append(("", 0))
+                t_style = THEMES[st.theme_idx % len(THEMES)].get("table", "rounded")
+                cfg_rows = [
+                    ["Branch", st.branch, "erofs primary track"],
+                    ["Profile", st.profile["name"], f"[p] {st.profile['detail']}"],
+                    ["Release Tag", "auto (completion date)" if st.tag == "auto" else st.tag, "[t] override tag"],
+                    ["Sync", "SKIP_SYNC=1" if st.skip_sync else f"SYNC_JOBS={st.sync_jobs}", "[s] skip · [n] jobs"],
+                    ["VM Policy", "Keep (NO_DELETE=1)" if st.no_delete else "Auto-delete after pipeline", "[d] toggle NO_DELETE"],
+                    ["Variants", (f"{st.only_variant} only (test)" if st.only_variant else ("debloat + vanilla (WITH_VANILLA=1)" if st.with_vanilla else "debloat only (vanilla OFF)")), "[a] vanilla · [w] single"],
+                    ["Rclone / Drive", "configured (gdrive:)" if st.rclone_state == "ok" else ("installed, not configured" if st.rclone_state == "unconfigured" else "not installed"), "click ● rclone"],
+                    ["Theme / Layout", f"{st.theme_name} · {st.layout_label}", "[g] theme · [v] layout"],
+                    ["Pipeline Steps", f"{st.core_done_count()}/6 complete", "Next: " + (STEP_LABELS[st.next_step()] if st.next_step() else "All done")],
+                ]
+                g_rows.extend(build_table_rows("Active Configuration  [c] edit", ["Setting", "Value", "Shortcut / Notes"], cfg_rows, gw, style=t_style))
+
+                max_gs = max(0, len(g_rows) - right_h)
                 guide_scroll = max(0, min(guide_scroll, max_gs))
-                visible = g_rows[guide_scroll:guide_scroll + content_h]
+                visible = g_rows[guide_scroll:guide_scroll + right_h]
                 for i, (kind, payload) in enumerate(visible):
                     if kind == "__HEADER__":
                         title_txt, t_right, t_attr = payload
@@ -2584,32 +2550,48 @@ def tui_main(stdscr) -> None:
                         cx_c = right_x + 2
                         for txt_s, cid, bld in cl:
                             cx_c += safe_put(stdscr, right_y + i, cx_c, txt_s, max(0, right_x + bw - cx_c), curses.color_pair(cid) | (curses.A_BOLD if bld else 0))
+                    elif kind == "__TTITLE__":
+                        t_l, t_chip, t_r = payload
+                        cx_tt = right_x
+                        cx_tt += safe_put(stdscr, right_y + i, cx_tt, t_l, gw, curses.color_pair(C_LINE))
+                        cx_tt += safe_put(stdscr, right_y + i, cx_tt, t_chip, max(0, right_x + gw - cx_tt), curses.color_pair(C_TEXT) | curses.A_BOLD)
+                        safe_put(stdscr, right_y + i, cx_tt, t_r, max(0, right_x + gw - cx_tt), curses.color_pair(C_LINE))
+                    elif kind == "__TROW__":
+                        cells, widths, vbar, is_hdr = payload
+                        cx_t = right_x
+                        cx_t += safe_put(stdscr, right_y + i, cx_t, vbar, 1, curses.color_pair(C_LINE))
+                        for ci, cw in enumerate(widths):
+                            val = cells[ci] if ci < len(cells) else ""
+                            cell_txt = " " + pad_w(truncate_w(val, cw), cw) + " "
+                            if is_hdr:
+                                attr_t = curses.color_pair(C_MUTED) | curses.A_BOLD
+                            elif ci == 0:
+                                attr_t = curses.color_pair(C_SUB)
+                            elif ci == 1:
+                                if "complete" in val or "configured (gdrive:)" in val:
+                                    attr_t = curses.color_pair(C_GREEN)
+                                elif "not installed" in val:
+                                    attr_t = curses.color_pair(C_RED)
+                                elif "not configured" in val or "SKIP_SYNC=1" in val or "NO_DELETE=1" in val:
+                                    attr_t = curses.color_pair(C_AMBER)
+                                else:
+                                    attr_t = curses.color_pair(C_TEXT) | curses.A_BOLD
+                            else:
+                                attr_t = curses.color_pair(C_MUTED)
+                            cx_t += safe_put(stdscr, right_y + i, cx_t, cell_txt, cw + 2, attr_t)
+                            cx_t += safe_put(stdscr, right_y + i, cx_t, vbar, 1, curses.color_pair(C_LINE))
                     elif kind:
                         safe_put(stdscr, right_y + i, right_x, kind, gw, payload)
 
-                if len(g_rows) > content_h:
+                if len(g_rows) > right_h:
                     sb_x = right_x + right_w - 1
-                    thumb_h = max(1, int(content_h * content_h / len(g_rows)))
-                    thumb_y = int((content_h - thumb_h) * (guide_scroll / max(1, max_gs)))
-                    for i in range(content_h):
+                    thumb_h = max(1, int(right_h * right_h / len(g_rows)))
+                    thumb_y = int((right_h - thumb_h) * (guide_scroll / max(1, max_gs)))
+                    for i in range(right_h):
                         if thumb_y <= i < thumb_y + thumb_h:
                             safe_put(stdscr, right_y + i, sb_x, "┃", 1, curses.color_pair(C_CORAL))
                         else:
                             safe_put(stdscr, right_y + i, sb_x, "│", 1, curses.color_pair(C_LINE))
-
-                # Compact 1-line active config strip pinned to bottom of right pane
-                if right_h >= 6:
-                    cfg_y = right_y + right_h - 1
-                    safe_put(stdscr, cfg_y - 1, right_x, "─" * gw, gw, curses.color_pair(C_LINE))
-                    cfg_edit = "[c] config  ·  [?] help"
-                    cfg_summary = (
-                        f"{st.profile['name']} · tag:{st.tag}"
-                        f" · sync:{'skip' if st.skip_sync else st.sync_jobs}"
-                        f" · vm:{'keep' if st.no_delete else 'auto-del'}"
-                    )
-                    safe_put(stdscr, cfg_y, right_x, cfg_summary, max(8, gw - disp_width(cfg_edit) - 2), curses.color_pair(C_MUTED))
-                    if gw > disp_width(cfg_edit) + 12:
-                        safe_put(stdscr, cfg_y, right_x + gw - disp_width(cfg_edit), cfg_edit, disp_width(cfg_edit), curses.color_pair(C_SUB))
 
             # ── 3. COMMAND CODE ROUNDED COMPOSER BOX + QUIET STATUSLINE ─
             if pending_confirm is not None:
@@ -2660,7 +2642,7 @@ def tui_main(stdscr) -> None:
                 safe_put(stdscr, prompt_y, in_x, "❯ ", 2, curses.color_pair(C_CORAL) | curses.A_BOLD)
                 sel_lbl = cur_item["label"] if cur_item else "—"
                 p_left = f"⏎ {sel_lbl} · / find · c config" if in_w < 68 else f"⏎ run '{sel_lbl}'   ·   / search   ·   c config   ·   ? help"
-                p_right = "1-5 tabs · space done · q quit"
+                p_right = "tab section · space done · q quit"
                 safe_put(stdscr, prompt_y, in_x + 2, p_left, max(8, in_w - disp_width(p_right) - 4), curses.color_pair(C_SUB))
                 if in_w > disp_width(p_right) + 22:
                     safe_put(stdscr, prompt_y, in_x + in_w - disp_width(p_right), p_right, disp_width(p_right), curses.color_pair(C_MUTED))
@@ -3039,21 +3021,22 @@ def tui_main(stdscr) -> None:
                 elif selectable:
                     sel_pos = (sel_pos + steps) % len(selectable)
             elif ord("1") <= key <= ord("5"):
-                st.tab_idx = key - ord("1")
+                target_tab = SPRINT_TABS[(key - ord("1")) % len(SPRINT_TABS)]["id"]
                 st.query = ""
-                sel_pos = 0
+                for sp, mi in enumerate(selectable):
+                    if menu[mi].get("tab") == target_tab:
+                        sel_pos = sp
+                        break
                 guide_scroll = 0
                 focus = "left"
             elif key == 9:
-                st.tab_idx = (st.tab_idx + 1) % len(SPRINT_TABS)
-                st.query = ""
-                sel_pos = 0
+                if selectable:
+                    sel_pos = jump_category(menu, selectable, sel_pos, 1)
                 guide_scroll = 0
                 focus = "left"
             elif key == curses.KEY_BTAB:
-                st.tab_idx = (st.tab_idx - 1) % len(SPRINT_TABS)
-                st.query = ""
-                sel_pos = 0
+                if selectable:
+                    sel_pos = jump_category(menu, selectable, sel_pos, -1)
                 guide_scroll = 0
                 focus = "left"
             elif key == curses.KEY_PPAGE:
