@@ -147,12 +147,13 @@ cmd_flash() (
 set -euo pipefail
 
 DIR=${ARTIFACTS_DIR:-}
-LIST=0 SET="" DRY=0 YES=0 SIDELOAD_ONLY=0 SLOT_ALL=1 COLOR=auto
+LIST=0 SET="" VARIANT_WANT="" DRY=0 YES=0 SIDELOAD_ONLY=0 SLOT_ALL=1 COLOR=auto
 WAIT_FB=${WAIT_FB:-60} WAIT_ADB=${WAIT_ADB:-180} WAIT_SIDELOAD=${WAIT_SIDELOAD:-300}
 while [ $# -gt 0 ]; do
   case $1 in
     --list) LIST=1 ;;
     --set) SET=${2:?--set needs a number}; shift ;;
+    --variant) VARIANT_WANT=${2:?--variant needs a value}; shift ;;
     --dry-run) DRY=1 ;;
     --yes) YES=1 ;;
     --sideload-only) SIDELOAD_ONLY=1 ;;
@@ -308,11 +309,40 @@ rule
 legend
 
 # ---- pick ------------------------------------------------------------------
+pick=""
 if [ -n "$SET" ]; then
   pick=$SET
-else
-  ask "Which set? [1-${#S_NAME[@]}, q]"
-  read -r pick || { printf '\n' >&2; err "cancelled (no input)"; exit 1; }
+elif [ -n "$VARIANT_WANT" ] && [ "$VARIANT_WANT" != "all" ]; then
+  v_low=$(printf '%s' "$VARIANT_WANT" | tr '[:upper:]' '[:lower:]')
+  for idx in "${!S_NAME[@]}"; do
+    n_low=$(printf '%s' "${S_NAME[$idx]}" | tr '[:upper:]' '[:lower:]')
+    case $v_low in
+      vanilla)
+        [[ "$n_low" == *vanilla* ]] && { pick=$((idx + 1)); break; } ;;
+      debloat)
+        [[ "$n_low" == *debloat* || "$n_low" == *gapps* ]] && { pick=$((idx + 1)); break; } ;;
+      *)
+        [[ "$n_low" == *"$v_low"* ]] && { pick=$((idx + 1)); break; } ;;
+    esac
+  done
+  if [ -z "$pick" ] && [ "${#S_NAME[@]}" -eq 1 ]; then
+    pick=1
+  fi
+  if [ -n "$pick" ]; then
+    ok "selected set $pick (${S_NAME[$((pick - 1))]})"
+  fi
+fi
+if [ -z "$pick" ]; then
+  if [ "${#S_NAME[@]}" -eq 1 ] && { [ "$YES" = 1 ] || [ ! -t 0 ]; }; then
+    pick=1
+    ok "auto-selected set 1 (${S_NAME[0]})"
+  elif [ ! -t 0 ]; then
+    err "multiple sets found in $DIR and stdin is non-interactive — pass --set N or --variant <name>"
+    exit 1
+  else
+    ask "Which set? [1-${#S_NAME[@]}, q]"
+    read -r pick || { printf '\n' >&2; err "cancelled (no input)"; exit 1; }
+  fi
 fi
 case $pick in q|Q|"") err "cancelled"; exit 1 ;; esac
 { [[ $pick =~ ^[0-9]+$ ]] && [ "$pick" -ge 1 ] && [ "$pick" -le ${#S_NAME[@]} ]; } || {
