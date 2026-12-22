@@ -37,7 +37,7 @@ diff --git a/packages/SettingsProvider/src/com/android/providers/settings/Databa
 index dc2285f3e..623336eba 100644
 --- a/packages/SettingsProvider/src/com/android/providers/settings/DatabaseHelper.java
 +++ b/packages/SettingsProvider/src/com/android/providers/settings/DatabaseHelper.java
-@@ -2279,6 +2279,17 @@ class DatabaseHelper extends SQLiteOpenHelper {
+@@ -2279,6 +2279,21 @@ class DatabaseHelper extends SQLiteOpenHelper {
              stmt = db.compileStatement("INSERT OR IGNORE INTO global(name,value)"
                      + " VALUES(?,?);");
  
@@ -52,6 +52,10 @@ index dc2285f3e..623336eba 100644
 +            loadFractionSetting(stmt, Settings.Global.ANIMATOR_DURATION_SCALE,
 +                    R.fraction.def_animator_duration_scale, 1);
 +
++            // doha: default Private DNS to Cloudflare (DoT) on fresh installs.
++            loadSetting(stmt, Settings.Global.PRIVATE_DNS_MODE, "hostname");
++            loadSetting(stmt, Settings.Global.PRIVATE_DNS_SPECIFIER, "one.one.one.one");
++
              // --- Previously in 'system'
              loadBooleanSetting(stmt, Settings.Global.AIRPLANE_MODE_ON,
                      R.bool.def_airplane_mode_on);
@@ -64,11 +68,11 @@ index aa3c00d17..f2bfc9c0d 100644
          @VisibleForTesting
          final class UpgradeController {
 -            private static final int SETTINGS_VERSION = 236;
-+            private static final int SETTINGS_VERSION = 237;
++            private static final int SETTINGS_VERSION = 238;
  
              private final int mUserId;
              private final int mDeviceId;
-@@ -7150,6 +7150,35 @@ public class SettingsProvider extends ContentProvider {
+@@ -7150,6 +7150,68 @@ public class SettingsProvider extends ContentProvider {
                      currentVersion = 236;
                  }
  
@@ -99,6 +103,39 @@ index aa3c00d17..f2bfc9c0d 100644
 +                        }
 +                    }
 +                    currentVersion = 237;
++                }
++
++                // v238: doha -- default Private DNS to Cloudflare (one.one.one.one)
++                // on upgrades when unset or still at AOSP's opportunistic default,
++                // preserving any custom hostname or explicit "off".
++                if (currentVersion == 237) {
++                    if (userId == UserHandle.USER_SYSTEM
++                            && deviceId == Context.DEVICE_ID_DEFAULT) {
++                        final Setting dnsMode = globalSettings.getSettingLocked(
++                                Settings.Global.PRIVATE_DNS_MODE);
++                        final Setting dnsSpec = globalSettings.getSettingLocked(
++                                Settings.Global.PRIVATE_DNS_SPECIFIER);
++                        final boolean defaultMode = dnsMode.isNull()
++                                || "opportunistic".equals(dnsMode.getValue());
++                        final boolean emptySpec = dnsSpec.isNull()
++                                || dnsSpec.getValue() == null
++                                || dnsSpec.getValue().isEmpty();
++                        if (defaultMode && emptySpec) {
++                            if (dnsMode.isNull()) {
++                                globalSettings.insertSettingOverrideableByRestoreLocked(
++                                        Settings.Global.PRIVATE_DNS_MODE, "hostname", null, true,
++                                        SettingsState.SYSTEM_PACKAGE_NAME);
++                            } else {
++                                globalSettings.updateSettingLocked(
++                                        Settings.Global.PRIVATE_DNS_MODE, "hostname", null, true,
++                                        SettingsState.SYSTEM_PACKAGE_NAME);
++                            }
++                            globalSettings.insertSettingOverrideableByRestoreLocked(
++                                    Settings.Global.PRIVATE_DNS_SPECIFIER, "one.one.one.one",
++                                    null, true, SettingsState.SYSTEM_PACKAGE_NAME);
++                        }
++                    }
++                    currentVersion = 238;
 +                }
 +
                  // vXXX: Add new settings above this point.

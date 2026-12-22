@@ -1,0 +1,13 @@
+diff --git a/src/com/android/settings/accessibility/colorandmotion/ui/RemoveAnimationsPreference.kt b/src/com/android/settings/accessibility/colorandmotion/ui/RemoveAnimationsPreference.kt
+--- a/src/com/android/settings/accessibility/colorandmotion/ui/RemoveAnimationsPreference.kt
++++ b/src/com/android/settings/accessibility/colorandmotion/ui/RemoveAnimationsPreference.kt
+@@ -118,7 +118,8 @@ class RemoveAnimationsPreference :
+         // is deleted. Use any key from the set of 3 toggle animation keys.
+         const val KEY = Settings.Global.ANIMATOR_DURATION_SCALE
+ 
+-        const val ANIMATION_ON_VALUE: Float = 1.0f
++        // doha: restore 0.5x default (instead of 1.0f) when Remove animations is turned off.
++        const val ANIMATION_ON_VALUE: Float = 0.5f
+         const val ANIMATION_OFF_VALUE: Float = 0.0f
+ 
+         fun isAnimationEnabled(context: Context): Boolean {
