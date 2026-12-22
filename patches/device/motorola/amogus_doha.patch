@@ -198,8 +198,8 @@ index 9051022..5d7beb4 100644
 +    persist.demo.hdmirotationlock=false \
 +    persist.data.qmi.adb_logmask=0
 +
-+# Privacy & anti-tracking hardening (zero network/VPN/tethering/GPS breakage).
-+PRODUCT_SYSTEM_PROPERTIES += \
++# Privacy & anti-tracking hardening (in product build.prop to override system defaults cleanly).
++PRODUCT_PRODUCT_PROPERTIES += \
 +    ro.adb.secure=1 \
 +    ro.config.enable_perfetto_boottrace=false \
 +    ro.error.receiver.system.apps= \
