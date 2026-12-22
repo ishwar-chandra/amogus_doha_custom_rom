@@ -194,6 +194,18 @@ if [ "${SKIP_SYNC:-0}" != 1 ]; then
   fi
 fi
 
+# Self-heal missing prebuilts/siso binary even when SKIP_SYNC=1 (an interrupted
+# sync or Drive restore can leave prebuilts/siso without linux-x86/siso, causing
+# Soong bootstrap to fail with execve ENOENT in 4s).
+if [ ! -x prebuilts/siso/linux-x86/siso ]; then
+  echo "build.sh: prebuilts/siso/linux-x86/siso missing; force-resyncing prebuilts/siso"
+  rm -rf prebuilts/siso \
+         .repo/projects/prebuilts/siso.git \
+         .repo/project-objects/platform/prebuilts/siso.git
+  repo sync -c -j"$SYNC_JOBS" --retry-fetches=5 --force-sync --force-checkout --no-tags --no-clone-bundle \
+    prebuilts/siso
+fi
+
 # The tree object of a project's working tree, including untracked files, so
 # we can tell whether it is still exactly as the last run left it.
 worktree_id() {
