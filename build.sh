@@ -481,9 +481,9 @@ fi
 # intact and adds maintainer name + GitHub profile cleanly at the bottom of each frame).
 # Idempotent via .orig backup; skips gracefully if Pillow or archive is unavailable.
 if [ "${STAMP_BOOTANIM:-1}" = 1 ]; then
-  if ! python3 -c "import PIL" 2>/dev/null; then
+  if ! python3 -c "import PIL" 2>/dev/null || [ ! -f /usr/share/fonts/opentype/inter/InterDisplay-SemiBold.otf ]; then
     if command -v apt-get >/dev/null 2>&1; then
-      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-pil fonts-dejavu-core >/dev/null 2>&1 || true
+      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-pil fonts-inter fonts-dejavu-core >/dev/null 2>&1 || true
     fi
   fi
   if python3 -c "import PIL" 2>/dev/null; then
@@ -497,17 +497,34 @@ line1 = sys.argv[2]
 line2 = sys.argv[3]
 
 FONT_BOLD_CANDS = [
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/opentype/inter/InterDisplay-SemiBold.otf",
+    "/usr/share/fonts/opentype/inter/Inter-SemiBold.otf",
+    "/usr/share/fonts/truetype/inter/Inter-SemiBold.ttf",
+    "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Medium.ttf",
     "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
 ]
 FONT_REG_CANDS = [
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
+    "/usr/share/fonts/opentype/inter/InterDisplay-Regular.otf",
+    "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
+    "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Regular.ttf",
     "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
 ]
+
+def tracked_width(draw, text, font, tracking):
+    if not text:
+        return 0.0
+    return sum(draw.textlength(ch, font=font) for ch in text) + tracking * (len(text) - 1)
+
+def draw_tracked(draw, x, y, text, font, fill, tracking):
+    cx = x
+    for ch in text:
+        draw.text((cx, y), ch, font=font, fill=fill)
+        cx += draw.textlength(ch, font=font) + tracking
 
 def load_font(cands, size):
     for c in cands:
@@ -529,27 +546,29 @@ def stamp_image_bytes(data: bytes, name: str) -> bytes:
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    # Scale typography cleanly to frame width (works for both 1080x1080 square and 1080x2280 portrait)
+    # Scale typography cleanly to frame width (Inter Display SemiBold + tracked Inter Regular)
     s1 = max(14, int(round(w * 0.030)))
-    s2 = max(12, int(round(w * 0.023)))
+    s2 = max(12, int(round(w * 0.022)))
     f1 = load_font(FONT_BOLD_CANDS, s1)
     f2 = load_font(FONT_REG_CANDS, s2)
+    t1 = max(0.4, w * 0.0008)
+    t2 = max(0.8, w * 0.0014)
 
-    w1 = draw.textlength(line1, font=f1)
-    w2 = draw.textlength(line2, font=f2)
+    w1 = tracked_width(draw, line1, f1, t1)
+    w2 = tracked_width(draw, line2, f2, t2)
     bottom_pad = max(16, int(round(h * 0.025)))
-    gap = max(6, int(round(s1 * 0.35)))
+    gap = max(6, int(round(s1 * 0.40)))
     y2 = h - bottom_pad - s2
     y1 = y2 - gap - s1
     x1 = (w - w1) / 2.0
     x2 = (w - w2) / 2.0
 
     # Subtle dark shadow for contrast + crisp soft white/silver caption
-    for dx, dy in ((1, 1), (0, 2)):
-        draw.text((x1 + dx, y1 + dy), line1, font=f1, fill=(0, 0, 0, 170))
-        draw.text((x2 + dx, y2 + dy), line2, font=f2, fill=(0, 0, 0, 160))
-    draw.text((x1, y1), line1, font=f1, fill=(235, 240, 248, 235))
-    draw.text((x2, y2), line2, font=f2, fill=(155, 185, 215, 220))
+    for dx, dy in ((0, 1), (0, 2)):
+        draw_tracked(draw, x1 + dx, y1 + dy, line1, f1, (0, 0, 0, 175), t1)
+        draw_tracked(draw, x2 + dx, y2 + dy, line2, f2, (0, 0, 0, 165), t2)
+    draw_tracked(draw, x1, y1, line1, f1, (242, 245, 250, 242), t1)
+    draw_tracked(draw, x2, y2, line2, f2, (162, 186, 214, 218), t2)
 
     out_im = Image.alpha_composite(work, overlay)
     if orig_fmt.upper() in ("JPEG", "JPG") or orig_mode in ("RGB", "P", "L"):
