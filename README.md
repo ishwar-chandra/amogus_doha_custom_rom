@@ -1,5 +1,7 @@
 # LineageOS 23.2 for the Moto G8 Plus (amogus_doha)
 
+> **Archived branch (`ext4-system-53`).** Active crDroid 13.2 (Android 17) EROFS development and updated docs live on the [`erofs`](https://github.com/ishwar-chandra/amogus_doha_custom_rom/tree/erofs) branch.
+
 This repo has everything needed to rebuild our unofficial **LineageOS 23.2
 (Android 16)** ROM for the **Motorola Moto G8 Plus** (`doha`, XT2019-1/2,
 Snapdragon 665). In the source tree the device is called **`amogus_doha`**.
