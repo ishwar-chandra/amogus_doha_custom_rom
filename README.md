@@ -12,7 +12,7 @@ The device tree and vendor blobs come from the community `doha` port (Aldair402 
 | `patches/` | 32 project patches (`patches/<project path>.patch`) applied automatically by `build.sh` |
 | `build.sh` | Syncs sources (`--force-sync`), auto-heals interrupted clang syncs, extracts Core-only NikGapps, applies patches, and builds the ROM |
 | `tools/studio.py` | Interactive TUI + embedded utilities (`--check-patches`, `--logfmt`, `--bugreport`, `--extract-nikgapps`) |
-| `tools/cloud.sh` | GCP VM lifecycle, single/dual builds (`debloat` + `vanilla`), unattended VM-side `tmux` `pipeline`, GitHub Release, OTA, and Google Drive `restic` backup/restore |
+| `tools/cloud.sh` | GCP VM lifecycle, `debloat`-default builds (`WITH_VANILLA=1` opt-in for `vanilla`), unattended VM-side `tmux` `pipeline`, GitHub Release, OTA, and Google Drive `restic` backup/restore |
 | `tools/device.sh` | On-device ADB performance/hardening audit and smoke tests |
 | `ota/` | In-repo OTA JSON feeds and changelogs (`ota/debloat/`, `ota/vanilla/`, `ota/test/`) |
 | `docs/` | Step-by-step guide, optimization spec, bugreport tracker, open TODOs, and XDA post template |
@@ -35,7 +35,7 @@ tools/cloud.sh create && tools/cloud.sh setup
 tools/cloud.sh restore
 
 # 3. Run the unattended VM-side full pipeline in tmux 'pipeline'
-#    (Debloat + Vanilla EROFS user builds -> GitHub Release -> both OTAs -> Drive backup -> auto VM delete)
+#    (Debloat EROFS user build by default; set WITH_VANILLA=1 or press [a] in TUI to also build Vanilla)
 tools/cloud.sh pipeline
 
 # 4. Monitor anytime (clean filtered logs or full raw logs)
@@ -51,7 +51,7 @@ For local Docker/native builds, flashing steps, GApps, Magisk, and troubleshooti
 - **Base**: crDroid 13.2 (`17.0` / Android 17, `CP2A.260605.016`), kernel `4.14.357-openela+` ([`ishwar-chandra/android_kernel_motorola_msm-4.14`](https://github.com/ishwar-chandra/android_kernel_motorola_msm-4.14), branch `erofs`).
 - **Branch & variants**: Sole active branch **`erofs`** with **2 variants**:
   - **`debloat`** (default): EROFS + **Core-only** official crDroid NikGapps (`AppSet/Core/`: Play Services, Play Store, GSF, Calendar/Contacts Sync — standard paths so Play Store updates survive OTAs) with bloat removed.
-  - **`vanilla`**: EROFS + full crDroid, no GApps.
+  - **`vanilla`** *(opt-in: `WITH_VANILLA=1` / TUI `[a]`)*: EROFS + full crDroid, no GApps.
 - **Working**: Boots clean, RIL/calls/VoLTE/mobile data, Wi-Fi, Hotspot/USB tethering/VPN, Bluetooth/A2DP, NFC, fingerprint (`ets`/`fpc`), 4 cameras, 47 sensors, Dolby Atmos, USB/MTP, Play Integrity spoofing, in-repo OTA (`debloat` / `vanilla` / `test`).
 - **Key EROFS & runtime tuning**:
   - **EROFS (`4K` pcluster + `lz4hc,12`)**: Eliminates 256 KiB random-read decompression amplification on eMMC 5.1; `fstab.qcom` mounts `/system` and `/vendor` with `ro,cache_strategy=readahead,nouser_xattr`; kernel defaults to `EROFS_ZIP_CACHE_READAHEAD`, `max_sync_decompress_pages=8` (32 KiB), and `CONFIG_EROFS_FS_POSIX_ACL` disabled; `mmcblk0` runs with `read_ahead_kb=128`, `iostats=0`, and `rq_affinity=2`.

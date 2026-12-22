@@ -29,7 +29,7 @@ python3 tools/studio.py --extract-nikgapps <out_dir> # Core-only official crDroi
 ```
 
 - **Inline right-pane streaming**: Builds, logs (`Logs (Clean)` / `Logs (Full Raw)`), pipeline status, Drive backup/restore, and ADB audits stream live inside the right pane.
-- **Key shortcuts**: `/` live filter · `Tab` next section · `p` profile (`Debloat` / `Vanilla` / `Test`) · `n` `SYNC_JOBS` · `s` `SKIP_SYNC` · `t` `TAG` · `d` toggle `NO_DELETE` · `f` follow · `x` stop stream · `c` close logs · `q` quit.
+- **Key shortcuts**: `/` live filter · `Tab` next section · `a` toggle `WITH_VANILLA` (OFF by default) · `p` profile (`Debloat` / `Vanilla` / `Test`) · `n` `SYNC_JOBS` · `s` `SKIP_SYNC` · `t` `TAG` · `d` toggle `NO_DELETE` · `f` follow · `x` stop stream · `c` close logs · `q` quit.
 
 ---
 
@@ -55,8 +55,8 @@ tools/cloud.sh pipeline     # or select "Full Pipeline (VM)" in ./tools/studio.p
 
 What `pipeline` executes in VM `tmux 'pipeline'` (`~/doha-pipeline.log`):
 1. Builds **Debloat** (`WITH_GAPPS=1`, `DEBLOAT=1`, Core-only NikGapps baked in, `user`) → verifies artifacts.
-2. Builds **Vanilla** (`WITH_GAPPS=0`, `DEBLOAT=0`, no GApps, `user`, `SKIP_SYNC=1`) → verifies artifacts.
-3. Publishes both variants under one GitHub Release (`TAG`, default `crdroid-YYYYMMDD`), updates `ota/debloat/doha.json` and `ota/vanilla/doha.json`, and shreds GitHub tokens on the VM.
+2. *(Opt-in only, if `WITH_VANILLA=1` or toggled on via `[a]` in TUI)* Builds **Vanilla** (`WITH_GAPPS=0`, `DEBLOAT=0`, no GApps, `user`, `SKIP_SYNC=1`) → verifies artifacts.
+3. Publishes built variant(s) under one GitHub Release (`TAG`, default `crdroid-YYYYMMDD-erofs`), updates `ota/debloat/doha.json` (plus `ota/vanilla/doha.json` when enabled), and shreds GitHub tokens on the VM.
 4. Runs an **incremental Google Drive `restic` backup** (`.repo` + `ccache`, prunes with `--keep-latest 1`).
 5. **Self-deletes the GCP VM** once every step exits `0` (set `NO_DELETE=1` or toggle `[d]` in TUI to keep the VM).
 

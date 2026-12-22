@@ -16,7 +16,7 @@
 #                            size matches the VM (scp truncates big files and
 #                            still exits 0)
 #   release                  publish zips/ as one GitHub release tag: every
-#                            variant in zips/ (debloat + vanilla), creating the
+#                            variant in zips/ (debloat by default; +vanilla with WITH_VANILLA=1), creating the
 #                            tag or adding to it if it already exists
 #   ota <tag> <owner/repo>   write <channel>/doha.json to the OTA feed repo
 #                            (--dry-run prints the JSON, publishes nothing)
@@ -1332,8 +1332,13 @@ release_notes() {
   if [ "$BRANCH" = "erofs" ]; then
     local ng_name
     ng_name=$(sed -n 's/.*from \(NikGapps-[^ ]*\.zip\).*/\1/p' "$SRC/vendor/nikgapps/nikgapps.mk" 2>/dev/null | head -1)
-    fs_note="Both variants use **EROFS** for \`/system\` and \`/vendor\`: **Debloat** (baked NikGapps) and **Vanilla** (no GApps)."
-    gapps_note="**Debloat** already includes official crDroid NikGapps (\`${ng_name:-NikGapps-crdroid-official-arm64}\`) baked into EROFS \`/system\`—do **not** sideload GApps on top. **Vanilla** ships no Google apps."
+    if ls "$ZIPS"/*-vanilla.zip 2>/dev/null | grep -vq -- -adbkey; then
+      fs_note="Both variants use **EROFS** for \`/system\` and \`/vendor\`: **Debloat** (baked NikGapps) and **Vanilla** (no GApps)."
+      gapps_note="**Debloat** already includes official crDroid NikGapps (\`${ng_name:-NikGapps-crdroid-official-arm64}\`) baked into EROFS \`/system\`—do **not** sideload GApps on top. **Vanilla** ships no Google apps."
+    else
+      fs_note="This release uses **EROFS** for \`/system\` and \`/vendor\` (**Debloat** with baked Core NikGapps)."
+      gapps_note="**Debloat** already includes official crDroid Core NikGapps (\`${ng_name:-NikGapps-crdroid-official-arm64}\`) baked into EROFS \`/system\`—do **not** sideload GApps on top."
+    fi
   else
     fs_note="Each zip has its own images (\`crDroid-doha-*-debloat-boot.img\` for Debloat, \`crDroid-doha-*-vanilla-boot.img\` for Vanilla)."
     gapps_note="No Google apps included. Sideload crDroid's official Android 17 NikGapps (or MindTheGapps 17.0.0 arm64) right after the ROM in the same recovery session."
@@ -1981,7 +1986,7 @@ fetch)  fetch_artifacts ;;
 delete) delete_instance ;;
 pipeline)
   # 100% unattended VM-side full pipeline in tmux 'pipeline':
-  # Builds Debloat (DEBLOAT=1, NikGapps) + Vanilla (no GApps) user release zips,
+  # Builds Debloat (DEBLOAT=1, NikGapps) by default; pass WITH_VANILLA=1 to also build Vanilla (no GApps),
   # verifies both, publishes one GitHub Release + both OTA feeds, runs
   # incremental Google Drive restic backup, and self-deletes the VM (unless
   # NO_DELETE=1). Your workstation can shut down right after this returns.
@@ -2029,9 +2034,10 @@ pipeline)
     printf '#!/bin/bash\n'
     printf 'set -uo pipefail\n'
     printf 'export REPO=%q BRANCH=%q VARIANT=%q SESS=%q SYNC=%q SWAP=%q JOBS_=%q DEPTH=%q\n'       "$REPO" "$BRANCH" "user" "$SESSION" "$SYNC_JOBS" "$SWAP_GB" "$JOBS" "${REPO_DEPTH:-}"
+    DO_WITH_VANILLA=$(( ${WITH_VANILLA:-0} == 1 || "${ONLY_VARIANT:-}" == "vanilla" ? 1 : 0 ))
     DO_SKIP_DEBLOAT=$(( ${RESUME:-0} == 1 || ${SKIP_DEBLOAT:-0} == 1 ? 1 : 0 ))
     DO_SKIP_VANILLA=$(( ${RESUME:-0} == 1 || ${SKIP_VANILLA:-0} == 1 ? 1 : 0 ))
-    printf 'export TAG_SPEC=%q TAG=%q GHR=%q OTAR=%q OTAB=%q SKIP_SYNC=%q SKIP_DEBLOAT=%q SKIP_VANILLA=%q\n' "$TAG_SPEC" "$TAG_SPEC" "$GH_REPO" "$OTA_REPO" "$OTA_BRANCH" "${SKIP_SYNC:-0}" "$DO_SKIP_DEBLOAT" "$DO_SKIP_VANILLA"
+    printf 'export TAG_SPEC=%q TAG=%q GHR=%q OTAR=%q OTAB=%q SKIP_SYNC=%q SKIP_DEBLOAT=%q SKIP_VANILLA=%q WITH_VANILLA=%q\n' "$TAG_SPEC" "$TAG_SPEC" "$GH_REPO" "$OTA_REPO" "$OTA_BRANCH" "${SKIP_SYNC:-0}" "$DO_SKIP_DEBLOAT" "$DO_SKIP_VANILLA" "$DO_WITH_VANILLA"
     printf 'export DO_BACKUP=%q DO_DELETE=%q RESTIC_REPO=%q PASS_REMOTE=%q\n'       "$DO_BACKUP" "$DO_DELETE" "$RESTIC_REPO" "$PASS_REMOTE"
     printf 'export VM_NAME=%q VM_ZONE=%q VM_PROJECT=%q ONLY_VARIANT=%q RESUME_MODE=%q NOTIFY_URL=%q\n' "$NAME" "$ZONE" "$PROJECT" "${ONLY_VARIANT:-}" "${RESUME:-0}" "${NOTIFY_URL_VAL:-}"
   } > "$tmpd/doha-pipeline.sh"
@@ -2101,19 +2107,25 @@ save_prop() {
 
 echo "============================================================"
 echo "=== PIPELINE START $(date -u) | tag=${TAG_SPEC} (auto=build completion date) | branch=$BRANCH ==="
-echo "=== backup=$DO_BACKUP | auto_delete=$DO_DELETE | skip_sync=$SKIP_SYNC | only=${ONLY_VARIANT:-all} ==="
+echo "=== backup=$DO_BACKUP | auto_delete=$DO_DELETE | skip_sync=$SKIP_SYNC | with_vanilla=${WITH_VANILLA:-0} | only=${ONLY_VARIANT:-none} ==="
 echo "============================================================"
 if [ "${RESUME_MODE:-0}" != 1 ] && [ -z "${ONLY_VARIANT:-}" ]; then
   echo ">>> Fresh pipeline run: clearing stale /mnt/build/zips and ~/build.prop.*"
   rm -rf /mnt/build/zips/* "$HOME"/build.prop.* "$HOME"/stage.release.*.done 2>/dev/null || true
 fi
 
-# Stage 1: Debloat (EROFS + NikGapps, DEBLOAT=1) + Stage 2: Vanilla (EROFS, no GApps)
+# Stage 1: Debloat (EROFS + NikGapps, DEBLOAT=1); Vanilla is opt-in (WITH_VANILLA=1)
 git -C /mnt/build/manifest fetch -q origin "$BRANCH" &&
   git -C /mnt/build/manifest checkout -q -B "$BRANCH" FETCH_HEAD || fail "manifest git pull failed"
 echo ">>> manifest: $(git -C /mnt/build/manifest log -1 --format='%h %s')"
-VARIANTS=(debloat vanilla)
-TOTAL_STAGES=5
+if [ "${WITH_VANILLA:-0}" = 1 ] || [ "${ONLY_VARIANT:-}" = vanilla ]; then
+  VARIANTS=(debloat vanilla)
+  TOTAL_STAGES=5
+else
+  VARIANTS=(debloat)
+  TOTAL_STAGES=4
+  echo ">>> Vanilla build disabled by default (set WITH_VANILLA=1 to enable)"
+fi
 
 run_variant_stage() {
   local idx=$1 ch=$2 deb=$3 sync_flag=$4 skip_var=$5 zip_glob=$6
@@ -2313,10 +2325,15 @@ build-both)
     DEBLOAT=1 "$0" setup
   fi
   DEBLOAT=1 OTA_CHANNEL=debloat "$0" build
-  DEBLOAT=1 OTA_CHANNEL=debloat NO_DELETE=1 "$0" finish
-  DEBLOAT=0 VANILLA=1 OTA_CHANNEL=vanilla "$0" build
-  DEBLOAT=0 VANILLA=1 OTA_CHANNEL=vanilla "$0" finish
-  echo "both variants built from one VM, released under $TAG" ;;
+  if [ "${WITH_VANILLA:-0}" = 1 ]; then
+    DEBLOAT=1 OTA_CHANNEL=debloat NO_DELETE=1 "$0" finish
+    DEBLOAT=0 VANILLA=1 OTA_CHANNEL=vanilla "$0" build
+    DEBLOAT=0 VANILLA=1 OTA_CHANNEL=vanilla "$0" finish
+    echo "both variants built from one VM, released under $TAG"
+  else
+    echo "build-both: Vanilla disabled by default (set WITH_VANILLA=1 to include); finishing Debloat only"
+    DEBLOAT=1 OTA_CHANNEL=debloat "$0" finish
+  fi ;;
 
 validate)
   NAME=${NAME:-crdroid-build}
@@ -2383,7 +2400,9 @@ validate)
       *) bad "pipeline.exit = $pexit (pipeline failed)" ;;
     esac
     [ "$deb_p" = yes ] && ok "Debloat build.prop present on VM" || wrn "Debloat build.prop missing on VM"
-    [ "$van_p" = yes ] && ok "Vanilla build.prop present on VM" || wrn "Vanilla build.prop missing on VM"
+    if [ "${WITH_VANILLA:-0}" = 1 ] || [ "$van_p" = yes ]; then
+      [ "$van_p" = yes ] && ok "Vanilla build.prop present on VM" || wrn "Vanilla build.prop missing on VM"
+    fi
     printf '%s\n' "$vm_out" | grep '^ZIP: ' | sed 's/^ZIP: /         /' || true
     printf '%s\n' "$vm_out" | grep '^LOG: ' | sed 's/^LOG: /         /' || true
   else
@@ -2392,7 +2411,7 @@ validate)
 
   echo ""
   echo "2. GitHub Release & OTA Cross-Validation"
-  py_res=$(TAG="$TAG" OTA_REPO="$OTA_REPO" OTA_BRANCH="$OTA_BRANCH" GH_TOK="$TOK" python3 - << 'PYEOF'
+  py_res=$(TAG="$TAG" OTA_REPO="$OTA_REPO" OTA_BRANCH="$OTA_BRANCH" GH_TOK="$TOK" WITH_VANILLA="${WITH_VANILLA:-0}" python3 - << 'PYEOF'
 import os, json, re, base64, urllib.request, urllib.error
 
 tag = os.environ["TAG"]
@@ -2444,14 +2463,17 @@ if code == 200 and isinstance(rel, dict):
             emit("FAIL", f"Debloat zip too small: {latest_deb} ({sz / (1024*1024):.1f} MiB)")
     else:
         emit("FAIL", f"Debloat zip missing from release '{tag}'")
+    with_van = os.environ.get("WITH_VANILLA", "0") == "1"
     if latest_van:
         sz = assets[latest_van][0]
         if sz >= 400 * 1024 * 1024:
             emit("PASS", f"Vanilla zip:  {latest_van} ({sz / (1024*1024):.1f} MiB)")
         else:
             emit("FAIL", f"Vanilla zip too small: {latest_van} ({sz / (1024*1024):.1f} MiB)")
-    else:
+    elif with_van:
         emit("FAIL", f"Vanilla zip missing from release '{tag}'")
+    else:
+        emit("PASS", "Vanilla zip:  skipped (WITH_VANILLA=0)")
     for img in ("boot", "dtbo", "vbmeta"):
         candidates = []
         if latest_deb:
@@ -2474,7 +2496,8 @@ else:
 
 print("")
 print("3. OTA Feeds (GitHub " + branch + ")")
-for ch in ("debloat", "vanilla"):
+ota_channels = ("debloat", "vanilla") if (os.environ.get("WITH_VANILLA", "0") == "1" or (code == 200 and latest_van)) else ("debloat",)
+for ch in ota_channels:
     c2, obj = gh_get(f"https://api.github.com/repos/{repo}/contents/ota/{ch}/doha.json?ref={branch}")
     if c2 != 200 or not isinstance(obj, dict) or "content" not in obj:
         emit("FAIL", f"ota/{ch}/doha.json missing on {branch} (HTTP {c2})")

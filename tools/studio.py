@@ -954,6 +954,7 @@ class State:
         self.no_ota = False
         self.no_delete = (self.branch == "erofs")
         self.only_variant = ""
+        self.with_vanilla = False
         self.query = ""
         self.filtering = False
         self.theme_idx, self.layout_idx, self.done_steps = load_prefs()
@@ -989,7 +990,7 @@ class State:
         return (
             self.profile_idx, self.sync_jobs, self.skip_sync, self.branch,
             self.tag, self.no_release, self.no_ota, self.no_delete,
-            self.only_variant, self.query, self.tab_idx, frozenset(self.done_steps),
+            self.only_variant, self.with_vanilla, self.query, self.tab_idx, frozenset(self.done_steps),
         )
 
     def mark_done(self, step_id: str) -> None:
@@ -1064,6 +1065,8 @@ class State:
             env["SKIP_SYNC"] = "1"
         if self.no_delete:
             env["NO_DELETE"] = "1"
+        if self.with_vanilla:
+            env["WITH_VANILLA"] = "1"
         if self.only_variant:
             env["ONLY_VARIANT"] = self.only_variant
         return env
@@ -1459,13 +1462,13 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cat": "PIPELINE",
             "step": "pipeline",
             "label": "6. Full Pipeline",
-            "desc": "100% unattended VM-side tmux pipeline: builds Debloat (NikGapps) + Vanilla (no GApps) EROFS user releases, verifies both, publishes GitHub Release + both OTA feeds, runs incremental Google Drive restic backup, and self-deletes the VM (unless NO_DELETE=1).",
+            "desc": "100% unattended VM-side tmux pipeline: builds Debloat (NikGapps) EROFS user release by default (press [a] to opt in to Vanilla), verifies, publishes GitHub Release + OTA feed(s), runs incremental Google Drive restic backup, and self-deletes the VM (unless NO_DELETE=1).",
             "warn": "FRESH RUN WIPES /mnt/build/zips/* AND BUILDS STAGE 1 FROM SCRATCH! If Debloat (user) already finished on this VM, use 'Resume Pipeline' instead to reuse it in seconds.",
-            "tip": "Launches inline right inside TUI! Toggle [d] NO_DELETE or [t] TAG first.",
+            "tip": "Launches inline right inside TUI! Toggle [a] WITH_VANILLA, [d] NO_DELETE, or [t] TAG first.",
             "cmd": fmt_cmd(["tools/cloud.sh", "pipeline"], p_env),
             "danger": True,
             "inline": True,
-            "confirm": f"FRESH Full Pipeline WIPES /mnt/build/zips/*! Launch for '{st.tag}' ({'keep VM' if st.no_delete else 'auto-delete VM'})? Use Resume Pipeline if Debloat is already built.",
+            "confirm": f"FRESH Full Pipeline ({st.only_variant or ('debloat + vanilla' if st.with_vanilla else 'debloat only')}) WIPES /mnt/build/zips/*! Launch for '{st.tag}' ({'keep VM' if st.no_delete else 'auto-delete VM'})?",
             "fn": lambda: streamer.start(
                 "Full Pipeline (VM)",
                 ["tools/cloud.sh", "pipeline"],
@@ -1512,12 +1515,12 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "type": "ACTION",
             "cat": "PIPELINE",
             "label": "Validate Pipeline",
-            "desc": "End-to-end verification scorecard: checks VM/tmux status, GitHub Release assets & sizes (Debloat + Vanilla + boot/dtbo/vbmeta), cross-validates both OTA JSON feeds against release bytes, and verifies the latest Google Drive restic snapshot.",
+            "desc": "End-to-end verification scorecard: checks VM/tmux status, GitHub Release assets & sizes (Debloat + boot/dtbo/vbmeta, plus Vanilla if enabled), cross-validates OTA JSON feed(s) against release bytes, and verifies the latest Google Drive restic snapshot.",
             "tip": "Works even after the VM auto-deletes! Streams full PASS/WARN/FAIL report inline.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "validate"], {"TAG": st.tag} if st.tag != "auto" else {}),
+            "cmd": fmt_cmd(["tools/cloud.sh", "validate"], {**({"TAG": st.tag} if st.tag != "auto" else {}), **({"WITH_VANILLA": "1"} if st.with_vanilla else {})}),
             "danger": False,
             "inline": True,
-            "fn": lambda: streamer.start("Validate Pipeline", ["tools/cloud.sh", "validate"], extra_env=({"TAG": st.tag} if st.tag != "auto" else None)),
+            "fn": lambda: streamer.start("Validate Pipeline", ["tools/cloud.sh", "validate"], extra_env=({**({"TAG": st.tag} if st.tag != "auto" else {}), **({"WITH_VANILLA": "1"} if st.with_vanilla else {})} or None)),
         },
         {
             "type": "ACTION",
@@ -2392,6 +2395,8 @@ def tui_main(stdscr) -> None:
                     (f" {ICONS['branch']} {st.branch} ", curses.color_pair(C_PURPLE) | curses.A_BOLD | curses.A_REVERSE),
                     (f" {ICONS['cpu']} {st.profile['name']} ", curses.color_pair(C_BTN) | curses.A_BOLD),
                 ]
+                if st.with_vanilla:
+                    meta_chips.append((f" {ICONS['cube']} +vanilla ", curses.color_pair(C_TEAL) | curses.A_BOLD | curses.A_REVERSE))
                 if st.only_variant:
                     meta_chips.append((f" {ICONS['cube']} {st.only_variant} only ", curses.color_pair(C_AMBER) | curses.A_BOLD | curses.A_REVERSE))
                 if cur_item["danger"]:
@@ -2496,7 +2501,7 @@ def tui_main(stdscr) -> None:
                     ["Release Tag", "auto (completion date)" if st.tag == "auto" else st.tag, "[t] override tag (blank/auto = completion date)"],
                     ["Sync", "SKIP_SYNC=1" if st.skip_sync else f"SYNC_JOBS={st.sync_jobs}", "[s] skip · [n] jobs"],
                     ["VM Policy", "Keep (NO_DELETE=1)" if st.no_delete else "Auto-delete after pipeline", "[d] toggle NO_DELETE"],
-                    ["Variants", st.only_variant or "all (debloat + vanilla)", "[w] cycle single-variant test"],
+                    ["Variants", (f"{st.only_variant} only (test)" if st.only_variant else ("debloat + vanilla (WITH_VANILLA=1)" if st.with_vanilla else "debloat only (vanilla OFF)")), "[a] toggle vanilla · [w] single-variant test"],
                     ["Rclone / Drive", "configured (gdrive:)" if st.rclone_state == "ok" else ("installed, not configured" if st.rclone_state == "unconfigured" else "not installed"), "click ● rclone or run Rclone & Drive Status"],
                     ["Theme / Layout", f"{st.theme_name} · {st.layout_label}", "[g] theme · [v] layout"],
                     ["Pipeline Steps", f"{st.core_done_count()}/6 complete", "Next: " + (STEP_LABELS[st.next_step()] if st.next_step() else "All done")],
@@ -3016,6 +3021,8 @@ def tui_main(stdscr) -> None:
                     sel_pos = len(selectable) - 1
             elif key in (ord("b"), ord("B")):
                 st.branch = "erofs"
+            elif key in (ord("a"), ord("A")):
+                st.with_vanilla = not st.with_vanilla
             elif key in (ord("w"), ord("W")):
                 opts = ("", "debloat", "vanilla")
                 idx = opts.index(st.only_variant) if st.only_variant in opts else 0
