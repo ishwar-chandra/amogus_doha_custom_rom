@@ -2302,39 +2302,72 @@ def draw_help_modal(win, h: int, w: int) -> None:
     safe_put(win, my + mh - 2, mx + 2, "Direct config hotkeys also work anywhere: p t s n a w d r o", mw - 4, curses.color_pair(C_MUTED))
 
 
-def draw_picker_modal(win, h: int, w: int, picker: dict) -> None:
-    """Render an interactive, scrollable in-TUI picker modal (with async loading spinner)."""
+def draw_picker_pane(win, y: int, x: int, h: int, w: int, picker: dict) -> None:
+    """Render an interactive, scrollable picker directly inside the right-side pane (no popup)."""
+    if h < 5 or w < 20:
+        return
     items = picker.get("items") or []
     loading = bool(picker.get("loading"))
     err = picker.get("error") or ""
     title = picker.get("title", "Select")
     subtitle = picker.get("subtitle", "↑↓ select · ⏎ choose · esc cancel")
-    vis_rows = min(max(6, len(items)), max(6, h - 10))
-    mh = vis_rows + 6
-    mw = min(84, max(44, w - 6))
-    my, mx, mh, mw = _draw_modal_frame(win, h, w, mw, mh, title, subtitle)
-    inner_w = mw - 4
-    tone_map = {"text": C_TEXT, "amber": C_AMBER, "green": C_GREEN, "teal": C_TEAL, "coral": C_CORAL, "muted": C_MUTED, "red": C_RED, "purple": C_PURPLE}
+    tone_map = {
+        "text": C_TEXT, "amber": C_AMBER, "green": C_GREEN, "teal": C_TEAL,
+        "coral": C_CORAL, "muted": C_MUTED, "red": C_RED, "purple": C_PURPLE,
+    }
+    gw = max(16, w - 1)
+
+    # Row 0: Header (pulsing dot when loading, title on left, status pill on right)
+    if loading:
+        dot = "●" if _live_blink() else "○"
+        dot_attr = curses.color_pair(C_GREEN if _live_blink() else C_TEAL) | curses.A_BOLD
+        right_tag = f"{dot} loading"
+        right_attr = dot_attr
+        safe_put(win, y, x, f"{dot} ", 2, dot_attr)
+        tx = x + 2
+    elif err:
+        right_tag = "✖ error"
+        right_attr = curses.color_pair(C_RED) | curses.A_BOLD
+        safe_put(win, y, x, "✖ ", 2, right_attr)
+        tx = x + 2
+    else:
+        right_tag = f"● {len(items)} item{'s' if len(items) != 1 else ''}"
+        right_attr = curses.color_pair(C_TEAL) | curses.A_BOLD
+        safe_put(win, y, x, "▸ ", 2, curses.color_pair(C_CORAL) | curses.A_BOLD)
+        tx = x + 2
+
+    rt_w = disp_width(right_tag)
+    title_max = max(8, gw - 2 - rt_w - 2)
+    safe_put(win, y, tx, truncate_w(title, title_max), title_max, curses.color_pair(C_TEXT) | curses.A_BOLD)
+    if gw > rt_w + 10:
+        safe_put(win, y, x + gw - rt_w, right_tag, rt_w, right_attr)
+
+    # Row 1: Subtitle & Row 2: Divider
+    safe_put(win, y + 1, x, truncate_w(subtitle, gw), gw, curses.color_pair(C_MUTED))
+    safe_put(win, y + 2, x, "─" * gw, gw, curses.color_pair(C_LINE))
+
+    body_y = y + 3
+    max_vis = max(1, h - 5)
+    picker["_geom"] = (body_y, x, max_vis, gw)
 
     if loading:
         spin = SPINNER_FRAMES[int(time.monotonic() * 8) % len(SPINNER_FRAMES)]
         msg = picker.get("loading_msg", "Loading…")
-        safe_put(win, my + 4, mx + 3, f"{spin} {msg}", inner_w - 2, curses.color_pair(C_CORAL) | curses.A_BOLD)
-        safe_put(win, my + mh - 2, mx + 2, "Please wait…  ·  Esc cancel", inner_w, curses.color_pair(C_MUTED))
+        safe_put(win, body_y + 1, x + 1, f"{spin} {msg}", max(8, gw - 2), curses.color_pair(C_CORAL) | curses.A_BOLD)
+        safe_put(win, y + h - 1, x, "Please wait…  ·  Esc cancel", gw, curses.color_pair(C_MUTED))
         return
 
     if err:
-        for ri, line in enumerate(textwrap.wrap(f"✖ {err}", width=max(16, inner_w - 2))[: max(1, mh - 6)]):
-            safe_put(win, my + 3 + ri, mx + 2, line, inner_w, curses.color_pair(C_RED) | curses.A_BOLD)
-        safe_put(win, my + mh - 2, mx + 2, "Press Esc or Enter to close", inner_w, curses.color_pair(C_MUTED))
+        for ri, line in enumerate(textwrap.wrap(f"✖ {err}", width=max(16, gw - 2))[: max(1, max_vis)]):
+            safe_put(win, body_y + ri, x + 1, line, max(8, gw - 2), curses.color_pair(C_RED) | curses.A_BOLD)
+        safe_put(win, y + h - 1, x, "Press Esc or Enter to close", gw, curses.color_pair(C_MUTED))
         return
 
     if not items:
-        safe_put(win, my + 4, mx + 3, "No items available.", inner_w - 2, curses.color_pair(C_MUTED))
-        safe_put(win, my + mh - 2, mx + 2, "Press Esc to close", inner_w, curses.color_pair(C_MUTED))
+        safe_put(win, body_y + 1, x + 1, "No items available.", max(8, gw - 2), curses.color_pair(C_MUTED))
+        safe_put(win, y + h - 1, x, "Press Esc to close", gw, curses.color_pair(C_MUTED))
         return
 
-    max_vis = max(1, mh - 5)
     sel = max(0, min(int(picker.get("sel", 0)), len(items) - 1))
     scroll = int(picker.get("scroll", 0))
     if sel < scroll:
@@ -2345,37 +2378,49 @@ def draw_picker_modal(win, h: int, w: int, picker: dict) -> None:
     picker["sel"] = sel
     picker["scroll"] = scroll
 
+    inner_w = max(12, gw - (2 if len(items) > max_vis else 0))
     for ri in range(max_vis):
         idx = scroll + ri
         if idx >= len(items):
             break
         it = items[idx]
-        ry = my + 3 + ri
+        ry = body_y + ri
         is_s = (idx == sel)
         lbl = str(it.get("label", ""))
         meta = str(it.get("meta", ""))
         badge = str(it.get("badge", ""))
         btone = tone_map.get(it.get("badge_tone", "muted"), C_MUTED)
-        badge_w = disp_width(badge) + 1 if badge else 0
+        badge_w = disp_width(badge) + 2 if badge else 0
         main_w = max(10, inner_w - 2 - badge_w)
         if is_s:
-            safe_put(win, ry, mx + 2, "▎", 1, curses.color_pair(C_SEL_BAR) | curses.A_BOLD)
+            safe_put(win, ry, x, "▎", 1, curses.color_pair(C_SEL_BAR) | curses.A_BOLD)
             row_txt = f" {lbl}" + (f"  ·  {meta}" if meta else "")
-            safe_put(win, ry, mx + 3, pad_w(truncate_w(row_txt, main_w), main_w), main_w, curses.color_pair(C_SEL_BG) | curses.A_BOLD)
+            safe_put(win, ry, x + 1, pad_w(truncate_w(row_txt, main_w), main_w), main_w, curses.color_pair(C_SEL_BG) | curses.A_BOLD)
             if badge:
-                safe_put(win, ry, mx + 3 + main_w, pad_w(" " + badge, badge_w), badge_w, curses.color_pair(C_SEL_BG) | curses.A_BOLD)
+                safe_put(win, ry, x + 1 + main_w, pad_w(" " + badge + " ", badge_w), badge_w, curses.color_pair(C_SEL_BG) | curses.A_BOLD)
         else:
-            safe_put(win, ry, mx + 2, "  ", 2, curses.color_pair(C_TEXT))
+            safe_put(win, ry, x, "  ", 2, curses.color_pair(C_TEXT))
             lbl_w = min(disp_width(lbl), main_w)
-            safe_put(win, ry, mx + 4, truncate_w(lbl, main_w - 1), main_w - 1, curses.color_pair(C_TEXT))
+            safe_put(win, ry, x + 2, truncate_w(lbl, main_w - 1), main_w - 1, curses.color_pair(C_TEXT))
             rem = main_w - 1 - lbl_w
             if meta and rem > 4:
-                safe_put(win, ry, mx + 4 + lbl_w, truncate_w("  " + meta, rem), rem, curses.color_pair(C_MUTED))
+                safe_put(win, ry, x + 2 + lbl_w, truncate_w("  " + meta, rem), rem, curses.color_pair(C_MUTED))
             if badge:
-                safe_put(win, ry, mx + 3 + main_w, " " + badge, badge_w, curses.color_pair(btone))
+                safe_put(win, ry, x + 1 + main_w, " " + badge, badge_w, curses.color_pair(btone))
 
-    foot = f"{sel + 1}/{len(items)}  ·  ↑↓ / j k move  ·  Enter select  ·  Esc cancel"
-    safe_put(win, my + mh - 2, mx + 2, foot, inner_w, curses.color_pair(C_MUTED))
+    if len(items) > max_vis:
+        sb_x = x + gw - 1
+        thumb_h = max(1, int(max_vis * max_vis / len(items)))
+        thumb_y = int((max_vis - thumb_h) * (scroll / max(1, len(items) - max_vis)))
+        for i in range(max_vis):
+            if thumb_y <= i < thumb_y + thumb_h:
+                safe_put(win, body_y + i, sb_x, "┃", 1, curses.color_pair(C_CORAL))
+            else:
+                safe_put(win, body_y + i, sb_x, "│", 1, curses.color_pair(C_LINE))
+
+    foot = f"{sel + 1}/{len(items)}  ·  ↑↓ / j k move  ·  Enter select  ·  Click row  ·  Esc back"
+    safe_put(win, y + h - 1, x, truncate_w(foot, gw), gw, curses.color_pair(C_MUTED))
+
 
 def extract_selection(visible_lines: list[str], p1: tuple[int, int], p2: tuple[int, int]) -> str:
     """Extract selected text strictly from the right-pane visible log lines."""
@@ -2898,8 +2943,14 @@ def tui_main(stdscr) -> None:
                         if thumb_y <= i < thumb_y + thumb_h:
                             safe_put(stdscr, body_y + i, sb_x, "┃", 1, curses.color_pair(C_CORAL))
 
-            # ── 2B. RIGHT (80%): INLINE LOGS OR TYPOGRAPHIC GUIDE ─────────
-            if streamer.active:
+            # ── 2B. RIGHT (80%): INLINE PICKER, LOGS, OR TYPOGRAPHIC GUIDE ─
+            if pending_picker is not None:
+                draw_picker_pane(stdscr, right_y, right_x, right_h, right_w, pending_picker)
+            elif pending_picker is not None:
+                safe_put(stdscr, prompt_y, in_x, "❯ ", 2, curses.color_pair(C_CORAL) | curses.A_BOLD)
+                pk_hint = f"{pending_picker.get('title', 'Select')}  ·  ↑↓ move · ⏎ choose · click row · esc back"
+                safe_put(stdscr, prompt_y, in_x + 2, truncate_w(pk_hint, in_w - 2), in_w - 2, curses.color_pair(C_SUB))
+            elif streamer.active:
                 sel_r = (drag_start, drag_end) if (drag_start is not None and drag_end is not None) else None
                 log_meta = draw_log_pane(stdscr, right_y, right_x, right_h, right_w, streamer, zoomed=zoomed, sel_range=sel_r)
             elif cur_item is not None:
@@ -3094,7 +3145,7 @@ def tui_main(stdscr) -> None:
             # ── 3. COMMAND CODE ROUNDED COMPOSER BOX + QUIET STATUSLINE ─
             if pending_confirm is not None:
                 box_border = curses.color_pair(C_RED)
-            elif pending_input is not None or st.filtering:
+            elif pending_input is not None or pending_picker is not None or st.filtering:
                 box_border = curses.color_pair(C_CORAL)
             else:
                 box_border = curses.color_pair(C_LINE)
@@ -3177,9 +3228,7 @@ def tui_main(stdscr) -> None:
                 for txt_s, col_s in s_right_parts:
                     rx += safe_put(stdscr, status_y, rx, txt_s, max(0, mx + uw - rx), curses.color_pair(col_s))
 
-            if pending_picker is not None:
-                draw_picker_modal(stdscr, h, w, pending_picker)
-            elif active_modal == "config":
+            if active_modal == "config":
                 draw_config_modal(stdscr, h, w, st, cfg_sel)
             elif active_modal == "help":
                 draw_help_modal(stdscr, h, w)
@@ -3238,11 +3287,28 @@ def tui_main(stdscr) -> None:
                         pk["sel"] = len(p_items) - 1
                     elif key == curses.KEY_MOUSE:
                         try:
-                            _, _, _, _, bstate = curses.getmouse()
+                            _, mx_c, my_c, _, bstate = curses.getmouse()
                             if bstate & curses.BUTTON4_PRESSED:
                                 pk["sel"] = max(0, pk.get("sel", 0) - 1)
                             elif bstate & getattr(curses, "BUTTON5_PRESSED", 0):
                                 pk["sel"] = min(len(p_items) - 1, pk.get("sel", 0) + 1)
+                            elif bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED | curses.BUTTON1_DOUBLE_CLICKED):
+                                geom = pk.get("_geom")
+                                if geom:
+                                    gy, gx, gh, gw = geom
+                                    if gy <= my_c < gy + gh and gx <= mx_c < gx + gw:
+                                        clicked_idx = int(pk.get("scroll", 0)) + (my_c - gy)
+                                        if 0 <= clicked_idx < len(p_items):
+                                            if clicked_idx == pk.get("sel", 0) or (bstate & curses.BUTTON1_DOUBLE_CLICKED):
+                                                chosen_item = p_items[clicked_idx]
+                                                cb = pk.get("on_select")
+                                                pending_picker = None
+                                                if cb:
+                                                    cb(chosen_item)
+                                                    if streamer.running:
+                                                        focus = "right"
+                                            else:
+                                                pk["sel"] = clicked_idx
                         except curses.error:
                             pass
                     elif key in (curses.KEY_ENTER, 10, 13):
