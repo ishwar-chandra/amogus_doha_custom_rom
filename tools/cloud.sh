@@ -47,7 +47,11 @@
 #   DISK, DISK_TYPE                    boot disk (default: 50GB pd-standard)
 #   SSD_COUNT     local NVMe count     (default: 2; 2/4/8/16/24)
 #   SWAP_GB       swap on the NVMe     (default: 32)
-#   HOURS         hard stop            (default: 48; 0 disables)
+#   HOURS         hard stop            (default: 10; 0 disables)
+#   IDLE_DELETE_MIN  auto-delete idle VM after N min with no build/SSH (default: 30; 0 disables)
+#   DELETE_ON_FAIL   auto-delete VM after pipeline failure grace period (default: 1)
+#   FAIL_DELETE_GRACE_MIN  grace window before auto-deleting on pipeline fail (default: 15)
+#   BUILD_TARGET  mka target for `build` (default: bacon; e.g. bootimage, systemimage)
 #   VARIANT       userdebug|user|eng   (default: userdebug)
 #   DEBLOAT       1 = EROFS + NikGapps without optional extras (default: 1);
 #                 0 = Vanilla EROFS without GApps (VANILLA=1 / OTA_CHANNEL=vanilla)
@@ -98,7 +102,11 @@ _read_gcloud_project_fast() {
 PROJECT=${PROJECT:-$(_read_gcloud_project_fast || true)}
 ZONE=${ZONE:-}
 NAME=${NAME:-}
-HOURS=${HOURS:-48}
+HOURS=${HOURS:-10}
+IDLE_DELETE_MIN=${IDLE_DELETE_MIN:-30}
+DELETE_ON_FAIL=${DELETE_ON_FAIL:-1}
+FAIL_DELETE_GRACE_MIN=${FAIL_DELETE_GRACE_MIN:-15}
+BUILD_TARGET=${BUILD_TARGET:-bacon}
 # VARIANT resolved via resolve_build_variant after flags/OTA_CHANNEL are parsed.
 # Same axis as build.sh's DEBLOAT: 1 leaves the optional crDroid extras out
 # and produces a -debloat zip, which goes into the same release tag and has its
@@ -589,6 +597,95 @@ resolve_vuser() {
   VM=$VUSER@$NAME
   _save_vm_cache
 }
+install_idle_guard() {
+  local idle_min="${IDLE_DELETE_MIN:-30}"
+  local nurl="${NOTIFY_URL:-}"
+  [ -z "$nurl" ] && [ -s "$HOME/.doha-notify-url" ] && nurl=$(tr -d '\r\n' < "$HOME/.doha-notify-url")
+  gcloud_ compute ssh "$VM" --command "bash -s -- '$idle_min' '$NAME' '$ZONE' '$PROJECT' '$BACKUP_REMOTE' '$nurl'" </dev/null <<'IDLE_INSTALL'
+set -euo pipefail
+IDLE_MIN=$1; VM_NAME=$2; VM_ZONE=$3; VM_PROJECT=$4; BACKUP_REMOTE=$5; NOTIFY_URL=$6
+{
+  printf 'IDLE_DELETE_MIN=%q
+' "$IDLE_MIN"
+  printf 'VM_NAME=%q
+' "$VM_NAME"
+  printf 'VM_ZONE=%q
+' "$VM_ZONE"
+  printf 'VM_PROJECT=%q
+' "$VM_PROJECT"
+  printf 'BACKUP_REMOTE=%q
+' "$BACKUP_REMOTE"
+  printf 'NOTIFY_URL=%q
+' "$NOTIFY_URL"
+} > "$HOME/.idle-guard.conf"
+chmod 600 "$HOME/.idle-guard.conf"
+
+cat > "$HOME/doha-idle-guard.sh" <<'GUARD_EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+export PATH="$HOME/bin:$HOME/.local/bin:$PATH:/usr/local/bin:/usr/bin:/bin"
+CONF="$HOME/.idle-guard.conf"
+[ -f "$CONF" ] || exit 0
+# shellcheck source=/dev/null
+. "$CONF"
+
+IDLE_MIN="${IDLE_DELETE_MIN:-30}"
+[ "$IDLE_MIN" -gt 0 ] 2>/dev/null || { rm -f /tmp/doha-idle-since; exit 0; }
+[ -f "$HOME/keep-vm" ] && { rm -f /tmp/doha-idle-since; exit 0; }
+
+# Active if any build/pipeline/backup/restore tmux session, heavy process, or SSH login exists.
+if tmux ls 2>/dev/null | grep -qE '^(doha|pipeline|backup|restore):'; then
+  rm -f /tmp/doha-idle-since; exit 0
+fi
+if pgrep -f 'doha-pipeline\.sh|run-build\.sh|build\.sh|soong_ui|soong_build|ckati|siso|ninja|repo/main\.py|restic|rclone' >/dev/null 2>&1; then
+  rm -f /tmp/doha-idle-since; exit 0
+fi
+if who 2>/dev/null | grep -q .; then
+  rm -f /tmp/doha-idle-since; exit 0
+fi
+
+now=$(date +%s)
+if [ ! -f /tmp/doha-idle-since ]; then
+  printf '%s
+' "$now" > /tmp/doha-idle-since
+  exit 0
+fi
+since=$(cat /tmp/doha-idle-since 2>/dev/null || echo "$now")
+elapsed=$(( now - since ))
+limit=$(( IDLE_MIN * 60 ))
+[ "$elapsed" -lt "$limit" ] && exit 0
+
+ts=$(date -u +%Y%m%d-%H%M%S)
+if [ -n "${BACKUP_REMOTE:-}" ] && command -v rclone >/dev/null 2>&1 && [ -f "$HOME/.config/rclone/rclone.conf" ]; then
+  tmp_log=$(mktemp)
+  {
+    echo "=== IDLE AUTO-DELETE ($ts UTC) | VM=$VM_NAME ($VM_ZONE) | idle=${IDLE_MIN}m ==="
+    echo "--- tail ~/doha-pipeline.log ---"
+    tail -n 150 "$HOME/doha-pipeline.log" 2>/dev/null || true
+    echo "--- tail ~/build.log ---"
+    tail -n 200 "$HOME/build.log" 2>/dev/null || true
+  } > "$tmp_log"
+  rclone copyto "$tmp_log" "${BACKUP_REMOTE}/logs/idle-delete-${ts}.log" >/dev/null 2>&1 || true
+  rm -f "$tmp_log"
+fi
+
+if [ -n "${NOTIFY_URL:-}" ]; then
+  curl -fsS -m 10 -H "Title: crDroid doha VM auto-deleted"     -d "VM $VM_NAME was idle for ${IDLE_MIN}m (no active build/SSH) and has been auto-deleted to stop billing."     "$NOTIFY_URL" >/dev/null 2>&1 || true
+fi
+
+if command -v gcloud >/dev/null 2>&1 && [ -n "${VM_NAME:-}" ] && [ -n "${VM_ZONE:-}" ]; then
+  gcloud compute instances delete "$VM_NAME" ${VM_PROJECT:+--project="$VM_PROJECT"} --zone="$VM_ZONE" --quiet >/dev/null 2>&1 || true
+fi
+GUARD_EOF
+chmod +x "$HOME/doha-idle-guard.sh"
+rm -f /tmp/doha-idle-since
+
+cron_line="*/5 * * * * $HOME/doha-idle-guard.sh >/dev/null 2>&1"
+( crontab -l 2>/dev/null | grep -v 'doha-idle-guard\.sh' || true; echo "$cron_line" ) | crontab -
+echo "idle-guard: armed (auto-delete after ${IDLE_MIN}m idle; touch ~/keep-vm to pause)"
+IDLE_INSTALL
+}
+
 delete_instance() {
   ssh_mux_close
   [ "$(instance_status)" = MISSING ] || {
@@ -1733,6 +1830,7 @@ build)
         # normal `build`, derived from the variant when auto-finish starts it.
         CHANNEL=${2:-}
         SKIP_SYNC_BUILD=${3:-${SKIP_SYNC:-0}}
+        BUILD_TARGET_BUILD=${4:-${BUILD_TARGET:-bacon}}
         [ -n "$CHANNEL" ] || {
           if [ "$DEBLOAT_BUILD" = 0 ]; then CHANNEL=vanilla; else CHANNEL=debloat; fi
         }
@@ -1831,7 +1929,7 @@ EOS
         adb_env=
         [ "$ADB_KEY_BUILD" = 1 ] && adb_env="ADB_KEY='$HOME/adbkey.pub' "
         tmux new-session -d -s "$SESSION" \
-          "$adb_env DOHA_LOCK_HELD='${DOHA_LOCK_HELD:-0}' SKIP_SYNC='$SKIP_SYNC_BUILD' VARIANT='$VARIANT' DEBLOAT='$DEBLOAT_BUILD' WITH_GAPPS='$WITH_GAPPS_BUILD' OTA_CHANNEL='$CHANNEL' SYNC_JOBS='$SYNC_JOBS' JOBS='$JOBS_BUILD' REPO_DEPTH='$REPO_DEPTH' '$HOME/run-build.sh' 2>&1 | tee '$LOG'"
+          "$adb_env DOHA_LOCK_HELD='${DOHA_LOCK_HELD:-0}' SKIP_SYNC='$SKIP_SYNC_BUILD' BUILD_TARGET='$BUILD_TARGET_BUILD' VARIANT='$VARIANT' DEBLOAT='$DEBLOAT_BUILD' WITH_GAPPS='$WITH_GAPPS_BUILD' OTA_CHANNEL='$CHANNEL' SYNC_JOBS='$SYNC_JOBS' JOBS='$JOBS_BUILD' REPO_DEPTH='$REPO_DEPTH' '$HOME/run-build.sh' 2>&1 | tee '$LOG'"
         sleep 3; tmux ls
         echo "started in tmux '$SESSION'; log: $LOG" ;;
 
@@ -2216,7 +2314,8 @@ build)
     adb_arg=1
     echo "ADB_KEY: copied $(basename "$ADB_KEY") to $NAME, build gets -adbkey suffix"
   fi
-  remote_exec build "$adb_arg" "$(ota_channel)" "${SKIP_SYNC:-0}"
+  install_idle_guard || true
+  remote_exec build "$adb_arg" "$(ota_channel)" "${SKIP_SYNC:-0}" "${BUILD_TARGET:-bacon}"
   if [ "${AUTO_FINISH:-0}" = 1 ]; then
     echo "AUTO_FINISH=1: waiting for the build and releasing it"
     "$0" finish
@@ -2231,6 +2330,7 @@ setup)
   # Remember which account owns the build state: `logs`, `state` and `finish`
   # then keep working after the local username changes (see resolve_vuser).
   gcloud_ compute instances add-metadata "$NAME" --metadata=doha-build-user="$VUSER" >/dev/null
+  install_idle_guard || true
   echo "build state owner: $VUSER (recorded in $NAME metadata; VUSER=... overrides)" ;;
 
 state|verify) remote_exec "$1" ;;
@@ -2364,6 +2464,7 @@ pipeline)
     printf 'export TAG_SPEC=%q TAG=%q GHR=%q OTAR=%q OTAB=%q SKIP_SYNC=%q SKIP_DEBLOAT=%q SKIP_VANILLA=%q WITH_VANILLA=%q\n' "$TAG_SPEC" "$TAG_SPEC" "$GH_REPO" "$OTA_REPO" "$OTA_BRANCH" "${SKIP_SYNC:-0}" "$DO_SKIP_DEBLOAT" "$DO_SKIP_VANILLA" "$DO_WITH_VANILLA"
     printf 'export DO_BACKUP=%q DO_DELETE=%q RESTIC_REPO=%q PASS_REMOTE=%q\n'       "$DO_BACKUP" "$DO_DELETE" "$RESTIC_REPO" "$PASS_REMOTE"
     printf 'export VM_NAME=%q VM_ZONE=%q VM_PROJECT=%q ONLY_VARIANT=%q RESUME_MODE=%q NOTIFY_URL=%q\n' "$NAME" "$ZONE" "$PROJECT" "${ONLY_VARIANT:-}" "${RESUME:-0}" "${NOTIFY_URL_VAL:-}"
+    printf 'export BACKUP_REMOTE=%q DELETE_ON_FAIL=%q FAIL_DELETE_GRACE_MIN=%q\n' "$BACKUP_REMOTE" "${DELETE_ON_FAIL:-1}" "${FAIL_DELETE_GRACE_MIN:-15}"
   } > "$tmpd/doha-pipeline.sh"
   cat >> "$tmpd/doha-pipeline.sh" <<'PIPELINE_SH'
 export PATH="$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
@@ -2395,13 +2496,45 @@ variant_summary() {
 
 fail() {
   echo "=== PIPELINE FAILED ($(date -u)): $* ==="
-  local tail_err
+  local tail_err ts tmp_log
   tail_err=$(tail -n 5 "$HOME/build.log" 2>/dev/null || true)
-  notify "FAILED ($TAG): $*
+  ts=$(date -u +%Y%m%d-%H%M%S)
+  if [ -n "${BACKUP_REMOTE:-}" ] && command -v rclone >/dev/null 2>&1 && [ -f "$HOME/.config/rclone/rclone.conf" ]; then
+    tmp_log=$(mktemp)
+    {
+      echo "=== PIPELINE FAILED ($ts UTC): $* ==="
+      echo "--- tail ~/doha-pipeline.log ---"
+      tail -n 150 "$HOME/doha-pipeline.log" 2>/dev/null || true
+      echo "--- tail ~/build.log ---"
+      tail -n 200 "$HOME/build.log" 2>/dev/null || true
+    } > "$tmp_log"
+    rclone copyto "$tmp_log" "${BACKUP_REMOTE}/logs/fail-${ts}.log" >/dev/null 2>&1 &&       echo ">>> Uploaded failure log to ${BACKUP_REMOTE}/logs/fail-${ts}.log" || true
+    rm -f "$tmp_log"
+  fi
+  local del_note=""
+  if [ "${DO_DELETE:-0}" = 1 ] && [ "${DELETE_ON_FAIL:-1}" = 1 ]; then
+    del_note=" (auto-deleting VM in ${FAIL_DELETE_GRACE_MIN:-15}m unless SSH/keep-vm)"
+  fi
+  notify "FAILED ($TAG)${del_note}: $*
 $tail_err"
   shred -u "$HOME/.gh_token_master" 2>/dev/null || rm -f "$HOME/.gh_token_master"
   rm -f "$HOME/.gh_token"
   echo 1 > "$HOME/pipeline.exit"
+  if [ "${DO_DELETE:-0}" = 1 ] && [ "${DELETE_ON_FAIL:-1}" = 1 ]; then
+    local grace_min="${FAIL_DELETE_GRACE_MIN:-15}"
+    echo ">>> Auto-deleting VM $VM_NAME in ${grace_min}m to prevent idle billing (SSH in or 'touch ~/keep-vm' to cancel)..."
+    local waited=0 limit=$(( grace_min * 60 ))
+    while [ "$waited" -lt "$limit" ]; do
+      if [ -f "$HOME/keep-vm" ] || who 2>/dev/null | grep -q .; then
+        echo ">>> Auto-delete on failure cancelled (interactive SSH or ~/keep-vm detected)."
+        exit 1
+      fi
+      sleep 30
+      waited=$(( waited + 30 ))
+    done
+    echo ">>> Grace period elapsed; self-deleting VM $VM_NAME in $VM_ZONE..."
+    gcloud compute instances delete "$VM_NAME" ${VM_PROJECT:+--project="$VM_PROJECT"} --zone="$VM_ZONE" --quiet ||       echo "warning: self-delete on failure failed (delete manually with tools/cloud.sh delete)"
+  fi
   exit 1
 }
 
@@ -2618,6 +2751,7 @@ else
 fi
 PIPELINE_SH
 
+  install_idle_guard || true
   gcloud_ compute scp --quiet "$tmpd/doha-remote.sh" "$VM:doha-remote.sh" >/dev/null
   gcloud_ compute scp --quiet "$tmpd/doha-pipeline.sh" "$VM:doha-pipeline.sh" >/dev/null
   printf '%s' "$tok" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.gh_token_master'

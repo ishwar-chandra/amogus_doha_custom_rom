@@ -6,6 +6,7 @@
 #
 # Environment:
 #   JOBS          parallel build jobs (default: nproc)
+#   BUILD_TARGET  mka target (default: bacon; e.g. bootimage, systemimage, vendorimage)
 #   SYNC_JOBS     parallel repo sync jobs (default: 8; auto-falls back to 4 on HTTP 429)
 #   REPO_DEPTH    shallow-clone depth for repo init (unset = full history).
 #                 REPO_DEPTH=1 downloads only each project's tip instead of
@@ -73,6 +74,7 @@ while [ $# -gt 0 ]; do
 done
 SRC=$(mkdir -p "${1:-$PWD/crdroid}" && cd "${1:-$PWD/crdroid}" && pwd)
 JOBS=${JOBS:-$(nproc)}
+BUILD_TARGET=${BUILD_TARGET:-bacon}
 # Start fast at 8 parallel sync jobs (fast local NVMe checkout after Drive
 # restore and fast US fetches). If android.googlesource.com / GitHub returns a
 # single HTTP 429 / RESOURCE_EXHAUSTED rate-limit error, repo_sync_smart()
@@ -186,10 +188,13 @@ import os, re, signal, subprocess, sys, time
 jobs = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 8
 rate_re = re.compile(r"(?i)(?:\b(?:http\s*)?429\b|resource_exhausted|too many requests|rate[- ]?limit)")
 
+checkout_jobs = max(jobs, os.cpu_count() or jobs)
+
 def run_sync(j: int, watch_429: bool) -> tuple[int, bool]:
     retries = "2" if watch_429 else "5"
     cmd = [
-        "repo", "sync", "-c", f"-j{j}", f"--retry-fetches={retries}",
+        "repo", "sync", "-c", f"--jobs-network={j}", f"--jobs-checkout={checkout_jobs}",
+        f"--retry-fetches={retries}",
         "--optimized-fetch", "--force-sync", "--force-checkout",
         "--no-tags", "--no-clone-bundle",
     ]
@@ -495,8 +500,14 @@ printf '%s\n' "$cur_flavor" > "$variant_stamp"
 # bacon alone: crDroid's OTA packaging uses the target-files staging
 # directory and deletes it afterwards. Asking for target-files-package as
 # well makes ninja zip that tree while it is being removed (lstat ENOENT).
-mka -j"$JOBS" bacon || exit 1
+mka -j"$JOBS" "$BUILD_TARGET" || exit 1
 set -eu
+
+if [ "$BUILD_TARGET" != "bacon" ]; then
+  echo "build.sh: fast target '$BUILD_TARGET' complete in $product"
+  ls -lh "$product"/*.img 2>/dev/null | tail -n 10 || true
+  exit 0
+fi
 
 # The launcher's preview path is used by Recents and the widget picker, and this
 # build has twice shipped it with a resources.arsc older than its own code: the
