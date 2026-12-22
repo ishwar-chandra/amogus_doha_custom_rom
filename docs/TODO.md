@@ -3,7 +3,7 @@
 Historical completed items live in [`CHANGELOG.md`](../CHANGELOG.md) and git history.
 
 ## Immediate (next EROFS build & verify)
-- [ ] Run first rebuild on `crdroid-build` with `FORCE_INSTALLCLEAN=1` (`BRANCH=erofs OTA_BRANCH=erofs SKIP_SYNC=1 NO_DELETE=1 FORCE_INSTALLCLEAN=1 tools/cloud.sh pipeline`) so stale non-core NikGapps APKs are purged from `out/` and both variants (`debloat`, `vanilla`) compile cleanly.
+- [ ] Run first rebuild on `crdroid-build` without `SKIP_SYNC=1` (so `repo` switches `kernel/motorola/msm-4.14` from `beta` to `erofs`) and with `FORCE_INSTALLCLEAN=1` in `build.sh` so stale non-core NikGapps APKs are purged from `out/` and both variants (`debloat`, `vanilla`) compile cleanly.
 - [ ] Verify Widevine L1 after flashing the build with `CONFIG_QCOM_SMCINVOKE=y` enabled: confirm `/dev/smcinvoke` exists, check `ueventd` ownership/mode and `vendor_hal_drm_widevine` SELinux access, and verify `WVCdm` initializes L1 instead of falling back to L3.
 - [ ] Confirm 4K EROFS `pcluster` + 2.5 GiB LZ4 ZRAM + LMKD PSI (`70 ms`) + SF client composition cache + USAP pool resolve `kswapd0` thrashing and UI lag.
 

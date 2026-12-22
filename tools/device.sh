@@ -680,7 +680,7 @@ cmd_perf() (
 #   governor        schedutil        post_boot.legacy.sh trinket block (soc_id 394/467/468)
 #   read_ahead_kb   $READAHEAD_KB     patches/device/qcom/common.patch (single owner)
 #   nr_requests     128              init.amogus.rc, kernel default
-#   SwapTotal       ~4096 MB         patches/device/motorola/amogus.patch (fstab zramsize)
+#   SwapTotal       ~2560 MB         patches/device/motorola/amogus.patch (fstab zramsize)
 #                                    override with ZRAM_MB=<n> when the kit value changes
 #   /data           nodiscard        patches/device/motorola/amogus.patch (fstab)
 #   swappiness, page-cluster, watermark_scale_factor
