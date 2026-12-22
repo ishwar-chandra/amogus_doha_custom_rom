@@ -409,22 +409,27 @@ fb_serial()  { fastboot devices 2>/dev/null | awk 'NF{print $1; exit}'; }
 
 # Wait for a device to reach $goal (recovery|sideload), up to $2 s.
 wait_adb() {
-  local goal=$1 secs=$2 start=$SECONDS st spin=0
+  local goal=$1 secs=$2 start=$SECONDS st spin=0 el
   while :; do
     st=$(adb_state)
     if [ "$st" = "$goal" ] || { [ "$goal" = recovery ] && [ "$st" = sideload ]; }; then
-      printf '\r%*s\r' "$W" '' >&2
+      [ -t 2 ] && printf '\r%*s\r' "$W" '' >&2
       ok "adb: $st"
       return 0
     fi
-    if [ $((SECONDS - start)) -ge "$secs" ]; then
-      printf '\r%*s\r' "$W" '' >&2
+    el=$((SECONDS - start))
+    if [ "$el" -ge "$secs" ]; then
+      [ -t 2 ] && printf '\r%*s\r' "$W" '' >&2
       err "adb stayed '${st:-none}' for ${secs}s"
       return 1
     fi
-    spin=$(((spin + 1) % 4))
-    printf '\r  %s%s%s waiting for %s  %s(%s)%s' "$DIM" "$(printf '|/-\\' | cut -c$((spin + 1)))" "$R" \
-      "$goal" "$DIM" "${st:-no device}, ${SECONDS}s" "$R" >&2
+    if [ -t 2 ]; then
+      spin=$(((spin + 1) % 4))
+      printf '\r  %s%s%s waiting for %s  %s(%s)%s' "$DIM" "$(printf '|/-\\' | cut -c$((spin + 1)))" "$R" \
+        "$goal" "$DIM" "${st:-no device}, ${el}s" "$R" >&2
+    elif [ $((el % 5)) -eq 0 ]; then
+      note "waiting for adb $goal (${st:-no device}, ${el}s / ${secs}s)..."
+    fi
     sleep 1
   done
 }
@@ -439,13 +444,29 @@ fi
 
 if [ "$SIDELOAD_ONLY" = 0 ]; then
   if [ "$DRY" = 0 ]; then
-    start=$SECONDS
-    until [ -n "$(fb_serial)" ]; do
-      [ $((SECONDS - start)) -ge "$WAIT_FB" ] && break
-      printf '\r%s  ⋯%s fastboot… %ss  %s' "$DIM" "$R" "$((SECONDS - start))" "" >&2
-      sleep 1
-    done
-    printf '\r%*s\r' "$W" '' >&2
+    if [ -z "$(fb_serial)" ]; then
+      st_now=$(adb_state)
+      if [ "$st_now" = "device" ]; then
+        step "adb device detected — rebooting into bootloader (fastboot)"
+        adb reboot bootloader || true
+      elif [ "$st_now" = "unauthorized" ]; then
+        warn "adb sees an unauthorized device — unlock phone & allow USB debugging, or boot fastboot manually (Power + Vol Down)"
+      fi
+    fi
+    if [ -z "$(fb_serial)" ] && [[ "$(adb_state)" != "recovery" && "$(adb_state)" != "sideload" ]]; then
+      start=$SECONDS
+      until [ -n "$(fb_serial)" ]; do
+        el=$((SECONDS - start))
+        [ "$el" -ge "$WAIT_FB" ] && break
+        if [ -t 2 ]; then
+          printf '\r%s  ⋯%s fastboot… %ss  %s' "$DIM" "$R" "$el" "" >&2
+        elif [ $((el % 5)) -eq 0 ]; then
+          note "waiting for fastboot device (${el}s / ${WAIT_FB}s) — Power + Vol Down if not in bootloader..."
+        fi
+        sleep 1
+      done
+      [ -t 2 ] && printf '\r%*s\r' "$W" '' >&2
+    fi
   fi
   if [ -z "$(fb_serial)" ] && [ "$DRY" = 0 ]; then
     case $(adb_state) in
@@ -453,7 +474,8 @@ if [ "$SIDELOAD_ONLY" = 0 ]; then
       *)
         err "no phone in fastboot"
         note "power + volume down → fastboot screen → plug USB, then re-run"
-        note "or, from recovery:  ./flash.sh --sideload-only"
+        note "on Linux: if 'fastboot devices' shows 'no permissions', install android-udev or check USB cable/port"
+        note "or, from recovery:  tools/device.sh flash --sideload-only"
         exit 1 ;;
     esac
   else
