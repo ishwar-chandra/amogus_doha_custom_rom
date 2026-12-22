@@ -21,7 +21,7 @@ Targets the Moto G8 Plus (`trinket` / SM6125, **3.5 GB usable RAM**, **eMMC 5.1*
 After flashing, connect via USB and run:
 
 ```sh
-tools/perf-audit.sh    # or "ADB Perf Audit" inside ./tools/tui.py
+tools/device.sh    # or "ADB Perf Audit" inside ./tools/studio.py
 ```
 
 Checks live sysfs/prop values for thermal ceiling, `lmkd` PSI, app freezer, `zram0`, `page-cluster`, `min_free_kbytes`, and network sysctls.

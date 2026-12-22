@@ -6,45 +6,6 @@ in-tree device `amogus_doha`), maintained by **Ishwar Chandra**
 the date in the heading is what `tools/cloud.sh release` matches to fill the
 GitHub release notes.
 
-## 2026-12-22
-
-EROFS performance tuning, Core-only NikGapps, Widevine L1 kernel support, and
-deep bugreport fixes (`bugreport-doha-CP2A.260605.016-2026-12-21-16-07-13.zip`).
-
-- **Kernel `erofs` branch (`ishwar-chandra/android_kernel_motorola_msm-4.14` `028d4bebc`).**
-  Branched `erofs` from `beta` and pinned it in `snippets/doha.xml`. Switched
-  default EROFS `cache_strategy` from `READAROUND` to `READAHEAD` (eliminates
-  4K double-caching on 3.5 GB usable RAM), raised `max_sync_decompress_pages`
-  from `3` to `8` (32 KiB synchronous decompression), and disabled unused
-  `CONFIG_EROFS_FS_POSIX_ACL`.
-- **EROFS image & eMMC 5.1 queue tuning (`amogus.patch`).** Lowered
-  `BOARD_EROFS_PCLUSTER_SIZE` from `262144` to `4096` (eliminating 64×
-  random-read decompression amplification) and upgraded `BOARD_EROFS_COMPRESSOR`
-  to `lz4hc,12`. Updated `fstab.qcom` `/system` and `/vendor` EROFS mount flags
-  to `ro,cache_strategy=readahead,nouser_xattr`, kept `mmcblk0` `iostats=0`, and
-  set `rq_affinity=2` after `sys.boot_completed=1`.
-- **Core-only NikGapps (`tools/studio.py`).** Filtered `--extract-nikgapps` to
-  `AppSet/Core/` by default (GMS, Play Store, GSF, Calendar & Contacts Sync) and
-  dropped the `NikGapps_` module prefix so Play Store updates survive dirty
-  flashes and OTAs.
-- **Memory, graphics & Widevine L1 (`amogus_doha.patch`, `amogus.patch`, `msm-4.14.patch`).**
-  Disabled `CONFIG_ZRAM_DEDUP` and tuned `zram0` from 4 GiB to 2.5 GiB
-  (`DEFAULT_ZRAM_MB=2560` in `build.sh`/`tools/device.sh`). Moved LMKD PSI
-  (`70`/`700` ms), app freezer, SurfaceFlinger client composition cache
-  (`disable_client_composition_cache=0`), and compact USAP pool (`1`–`2`) to
-  `PRODUCT_PRODUCT_PROPERTIES` so they override `/system` and `/vendor` defaults.
-  Enabled `CONFIG_QCOM_SMCINVOKE=y` for Widevine L1 (`/dev/smcinvoke`).
-- **SELinux & vendor prop fixes (`amogus_doha.patch`).** Replaced
-  `neverallow`-violating `amogus-sh` `sys_admin`/`mounton` rules in
-  `doha_fixes.te` with `dontaudit`, and moved 5 valid rejected vendor props
-  (`bluetooth.profile.tbs.server.enabled`, `bluetooth.profile.vc.server.enabled`,
-  `ril.subscription.types`, `persist.demo.hdmirotationlock`,
-  `persist.data.qmi.adb_logmask`) into `PRODUCT_PRODUCT_PROPERTIES`.
-- **Docs & backlog.** Updated `README.md`, `docs/GUIDE.md`, `docs/XDA.md`,
-  `docs/TODO.md`, and `docs/REMAINING_LOCAL_PATCHES.md` to match the current
-  `erofs` branch, `tools/studio.py`/`cloud.sh`/`device.sh` CLI, and remaining
-  tracked bugs (`aconfigd`, `imsrcsd` `RefBase`, `time_daemon`, `SubSettings` ANRs).
-
 ## 2026-12-19
 
 Fixes from the 2026-12-18 build bugreport (`bugreport-doha-CP2A.260605.016-2026-12-19-03-26-34.zip`).
@@ -79,7 +40,7 @@ Fixes from the 2026-12-18 build bugreport (`bugreport-doha-CP2A.260605.016-2026-
   Silenced `vendor_ims`, `vendor_sensors_qti`, and `vendor_hal_rcsservice`
   `vendor_diag_device` audit spam via `dontaudit`, and removed 4 Treble-denied
   `vendor_init` sysctl writes already handled by AOSP `init.rc`.
-- **Build tooling (`tools/gcp-build.sh`).** Fixed misplaced `validate)` case arm
+- **Build tooling (`tools/cloud.sh`).** Fixed misplaced `validate)` case arm
   so `setup`/`build`/`pipeline` dispatch properly.
 
 ## 2026-12-18
@@ -104,14 +65,14 @@ captured on the 2026-12-09 build after a `kernel_panic` reboot during USB tether
   `up_rate_limit_us` back to `0`. Fixed `write_irq_affinity()` in
   `device/qcom/common/vendor/init/init.aospa.perf.common.sh` so missing legacy
   `MDSS` IRQs on `doha` don't cause the script to exit `1`.
-- **Interactive Terminal UI (`tools/tui.py`).** Added a zero-dependency
+- **Interactive Terminal UI (`tools/studio.py`).** Added a zero-dependency
   `curses` TUI covering all 27 VM, build, release/OTA, Google Drive restic
   backup, ADB audit, bugreport scan, and Git actions in a 20/80 split layout
   with semantic color-coding, live `/` filtering, inline right-pane command
   and log streaming (`Start Build`, `Watch Build Logs`, `Backup/Restore`,
   `Status`, etc.), right-pane-only mouse drag-select copy, and clickable
   `[ Copy All ]` / `[ Full Raw | Clean ]` / `[ Zoom ]` / `[ ✕ ]` controls.
-- **Unattended VM-side `pipeline` (`tools/gcp-build.sh pipeline`).** Runs
+- **Unattended VM-side `pipeline` (`tools/cloud.sh pipeline`).** Runs
   both Standard + Debloat `user` builds, GitHub Release, both OTA feeds,
   incremental Google Drive `restic` backup, and optional VM self-delete
   inside VM `tmux 'pipeline'` without requiring the workstation to stay on.
@@ -119,8 +80,8 @@ captured on the 2026-12-09 build after a `kernel_panic` reboot during USB tether
   and `crdroidandroid/android_external_rust_crates_openssl` in `default.xml` and
   `snippets/crdroid.xml`; added clang prebuilts sync auto-heal in `build.sh`;
   added `--test`/`--release`/`stop` and `SYNC_JOBS=4` default in
-  `tools/gcp-build.sh`; added Drive passphrase backup/auto-recovery, `reset`,
-  and `--latest 1` in `tools/drive-backup.sh`.
+  `tools/cloud.sh`; added Drive passphrase backup/auto-recovery, `reset`,
+  and `--latest 1` in `tools/cloud.sh`.
 - **Legacy IPA hardware tether offload disabled (`vendor.ipacm`).** Active
   HIDL 1.0 tether offload (`tetheroffload.control@1.0`) under Android 17
   triggered modem IPA asserts (`ipa_hal.c:2393`, `IRQ_STTS: 0x01812080`)
@@ -167,7 +128,7 @@ captured on the 2026-12-09 build after a `kernel_panic` reboot during USB tether
   in `patches/vendor/qcom/opensource/media/sm8150.patch` (`media_codecs.xml`
   hunk count) and added `diagnostics` detectors (`Thermal Status >= 2`,
   `vendor_init` prop rejections, `dumpstate` `SIGKILL` failures) to
-  `tools/bugreport-scan.py`.
+  `tools/studio.py --bugreport`.
 
 - **DRY script consolidation (`tools/lib.sh`, `gcp-build.sh build-both`).**
   Extracted duplicated tuning defaults (`DEFAULT_SKIN_THROTTLE_C=45`,
@@ -175,14 +136,14 @@ captured on the 2026-12-09 build after a `kernel_panic` reboot during USB tether
   `pass`/`warn`/`fail`/`skip`/`info`/`head2` check reporters, `die`, ADB
   helpers, and `gcloud_`/`instance_status` into one shared Bash library
   (`tools/lib.sh`) sourced by `build.sh` and `tools/*.sh`—fixing a silent
-  `SKIN_THROTTLE_C` default drift between `build.sh` and `tools/perf-audit.sh`.
+  `SKIN_THROTTLE_C` default drift between `build.sh` and `tools/device.sh`.
   Folded the redundant `tools/gcp-build-both.sh` wrapper into
-  `tools/gcp-build.sh build-both` and disabled Python bytecode emission
+  `tools/cloud.sh build-both` and disabled Python bytecode emission
   (`sys.dont_write_bytecode = True`) in `bugreport-scan.py`/`logfmt.py`.
 
 - **Release/test variant defaults (`--release` / `--test`).** Added shared
   `resolve_build_variant()` in `tools/lib.sh` used by both `build.sh` and
-  `tools/gcp-build.sh`: `--release` / `RELEASE=1` (and `gcp-build.sh build-both`)
+  `tools/cloud.sh`: `--release` / `RELEASE=1` (and `gcp-build.sh build-both`)
   always builds `VARIANT=user` and rejects `DEV_BUILD=1`/`ADB_KEY`; `--test` /
   `TEST=1` / `OTA_CHANNEL=test` defaults to `VARIANT=userdebug`.
 - **Responsiveness, memory & GrapheneOS-inspired privacy hardening.** Set
@@ -199,7 +160,7 @@ captured on the 2026-12-09 build after a `kernel_panic` reboot during USB tether
 - **In-repo OTA feeds (`ota/`).** Merged the separate `doha-ota` repository
   directly into `ota/{standard,debloat}/` inside `amogus_doha_custom_rom`.
   `patches/packages/apps/Updater.patch` now renders `@OTA_BRANCH@/ota/@UPDATER_CHANNEL@/`,
-  and `tools/gcp-build.sh` defaults `OTA_REPO=$GH_REPO` / `OTA_BRANCH=$BRANCH`,
+  and `tools/cloud.sh` defaults `OTA_REPO=$GH_REPO` / `OTA_BRANCH=$BRANCH`,
   publishing both `ota/<channel>/doha.json` and `ota/<channel>/doha_changelog.txt`
   directly to the same repository.
 

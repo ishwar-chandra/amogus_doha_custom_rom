@@ -38,7 +38,7 @@ Manifest composition, all included by `default.xml` (1030 own projects, 7 remote
 |---|---|---|
 |`snippets/crdroid.xml`|64 crDroid forks (`refs/heads/17.0`)|never edit|
 |`snippets/lineage.xml`|158 LineageOS projects|never edit|
-|`snippets/doha.xml`|28 `local::doha` projects (27 SHA-pinned, kernel on `erofs`) + **2 `<remove-project>`**|owned here|
+|`snippets/doha.xml`|28 `local::doha` projects (27 SHA-pinned, kernel on `beta`) + **2 `<remove-project>`**|owned here|
 
 `doha.xml` removes AOSP `platform/external/fastrpc` (AOSPA copy wins) and LineageOS IPACM at
 `vendor/qcom/opensource/data-ipa-cfg-mgr-legacy-um` (removed by name **and** path so moto-common's
@@ -65,13 +65,13 @@ Rendered knobs (changing one re-applies exactly the affected patches):
 |`@SKIN_THROTTLE_MC@`|`SKIN_THROTTLE_C * 1000`|`patches/vendor/qcom/opensource/thermal.patch:26`|
 |`@DEBLOAT@`|`0`/`1`|`patches/device/motorola/targets.patch:60` (consumed as `DEBLOAT_BUILD` by `patches/vendor/lineage.patch`)|
 |`@READAHEAD_KB@`|`READAHEAD_KB`|`patches/device/motorola/amogus.patch:186`, `patches/device/qcom/common.patch:256,324`|
-|`@UPDATER_CHANNEL@`|`debloat`/`vanilla`|`patches/packages/apps/Updater.patch:13,30`|
+|`@UPDATER_CHANNEL@`|`standard`/`debloat`|`patches/packages/apps/Updater.patch:13,30`|
 
 Patch groups (30 total):
 
 |Area|Patches|Representative change|
 |---|---|---|
-|Device, storage, policy|8: `device/motorola/{amogus,amogus_doha,common,targets}`, `device/lineage/sepolicy`, `device/qcom/common`, `device/qcom/sepolicy_vndr/legacy-um`, `system/sepolicy`|EROFS 4K (`lz4hc,12`) system/vendor + `/metadata`, `nodiscard` on `/data`, zram 2.5 GiB, single read-ahead writer, `vendor.ipacm` disabled, `persist_block_device`, sepolicy dedupe + `amogus_doha/sepolicy/vendor` (`platform_app_36` Dolby, `vendor_location`, touch/health/init fixes), Dolby Atmos wiring (`vendor/motorola-dolby`, dms@2.0, AudioFX removed)|
+|Device, storage, policy|8: `device/motorola/{amogus,amogus_doha,common,targets}`, `device/lineage/sepolicy`, `device/qcom/common`, `device/qcom/sepolicy_vndr/legacy-um`, `system/sepolicy`|ext4 system + `/metadata`, `nodiscard` on `/data`, zram 4 GiB, single read-ahead writer, `vendor.ipacm` disabled, `persist_block_device`, sepolicy dedupe + `amogus_doha/sepolicy/vendor` (`platform_app_36` Dolby, `vendor_location`, touch/health/init fixes), Dolby Atmos wiring (`vendor/motorola-dolby`, dms@2.0, AudioFX removed)|
 |Android 17 on 4.14|6: `packages/modules/Connectivity`, `hardware/interfaces`, `system/zygote`, `frameworks/base`, `art`, `frameworks/av`|BPF gates→warn, capability-bound `EINVAL` no longer panics, AppOp registration, pre-reboot dexopt symlink, frozen-callback `ENOSYS`|
 |Vendor, HIDL, blobs|11: `vendor/motorola/*`, `vendor/qcom/common`, `vendor/qcom/opensource/{audio/sm8150,interfaces,media/sm8150,thermal}`, `frameworks/hardware/interfaces`, `system/tools/hidl`, `hardware/{motorola,nxp/nfc}`|OEMCrypto, camera blob delta, restored `displayservice@1.0`/`fmt@1.0`, QCC/wificfr removal, thermal HAL rename|
 |Product, OTA, debloat|3: `vendor/lineage`, `packages/apps/Updater`, `packages/apps/crDroidSettings`|`DEBLOAT_BUILD` gating, per-channel OTA JSON, dead-preference pruning|
@@ -121,7 +121,7 @@ unknown paths are created by `mkdir -p`. Only `DEBLOAT`, `OTA_CHANNEL`, `SKIN_TH
 |`VARIANT`|`userdebug`|`breakfast` variant; behaviorally equal to `user` (see below)|
 |`ZIP_DIR`|`<source parent>/zips`|Shared by both variants|
 |`DEBLOAT`|`0`|`1` drops extras, adds `-debloat`, selects the debloat OTA channel|
-|`OTA_CHANNEL`|from `DEBLOAT`|`debloat`/`vanilla`/`test` feed baked into the Updater; `test` requires `DEBLOAT=0`|
+|`OTA_CHANNEL`|from `DEBLOAT`|`standard`/`debloat`/`test` feed baked into the Updater; `test` requires `DEBLOAT=0`|
 |`SKIN_THROTTLE_C`|`40`|Whole °C, rendered ×1000|
 |`READAHEAD_KB`|`128`|Whole KB, rendered into two patches|
 |`CCACHE_SIZE`|`50G`|ccache limit|
@@ -147,7 +147,7 @@ Release/device operations: `tools/cloud.sh create|setup|gh-check|build|state|log
 from the gcloud project (`NAME`/`ZONE` select one of several; `create` labels
 new VMs `doha-build=1`). Also
 `tools/cloud.sh build-both` (both variants, one VM/TAG, separate OTA channels),
-`tools/drive-backup.sh backup|restore|status`, `tools/flash.sh gcp-out --list` then without
+`tools/cloud.sh backup|restore|status`, `tools/flash.sh gcp-out --list` then without
 `--list` to flash.
 
 ## Code Conventions & Common Patterns
@@ -171,7 +171,7 @@ new VMs `doha-build=1`). Also
   `device/qcom/sepolicy_vndr/legacy-um`, `frameworks/hardware/interfaces`, `hardware/nxp/nfc`,
   `vendor/qcom/opensource/interfaces`; AOSP for `system/tools/hidl`, `system/zygote`.
 - **Kernel**: kernel fixes land in `ishwar-chandra/android_kernel_motorola_msm-4.14`,
-  branch `erofs`; `snippets/doha.xml` pins that branch. There is no kernel patch in this kit.
+  branch `beta`; `snippets/doha.xml` pins that branch. There is no kernel patch in this kit.
   Never duplicate a kernel fix here.
 - **Comments**: state the device-specific trigger and why the workaround exists; cite the
   `doha_android#N` issue and sibling patch. Keep license headers, match module style.
@@ -210,11 +210,11 @@ Invariants:
 |`patches/device/motorola/amogus_doha.patch`|Dolby vendor-stack wiring (`vendor/motorola-dolby`: package list, VNDK copy, VINTF fragment, sepolicy dir, props), recovery touch, overlays; also the device tree's boot/config changes|
 |`patches/device/motorola/amogus.patch`|fstab/boot cmdline/ext4/zram/read-ahead — most device behavior|
 |`patches/device/qcom/common.patch`|Single surviving read-ahead writer; 11 emptied sepolicy files|
-|kernel fork (`erofs`)|Android-17 initramfs/`/proc/cmdline`, WPA3, touch, defconfig; not a patch in this kit|
+|kernel fork (`beta`)|Android-17 initramfs/`/proc/cmdline`, WPA3, touch, defconfig; not a patch in this kit|
 |`tools/cloud.sh`|Remote build → verify → GitHub release → OTA feed; discovers the project/VM from gcloud (`NAME`/`ZONE` override, `create` labels `doha-build=1`); `logs [--full]` formatted/raw; every ssh/scp addresses the VM as the account that ran `setup` (recorded in instance metadata, `VUSER` overrides) because `build.log`, `build.exit`, `build.channel` and the tmux socket live in that account's `$HOME`; `finish` polls the VM's `build.exit`, then deletes the VM (kept on failure); `promote` copies a tested `test/doha.json` entry to `standard/`|
 |`tools/logfmt.py`|`logs` formatter: width wrapping, repeat dedupe, noise filtering, progress bars, `--full` raw mode|
 |`vendor/motorola-dolby`|Pinned DAX3 3.6 Moto Dolby package (`userariii/vendor_motorola-dolby` v1.2): `DaxUI`/`daxService` APKs (platform-signed), dms@2.0 HAL, DAP effect libs, tuning XML, sepolicy, VINTF files; `device.mk` installs the audio subset, and the device tree carries only `dolby/manifest.xml`|
-|`tools/device-check.sh`, `tools/perf-audit.sh`, `tools/perf-multitask.sh`|Release-gating hardware checks|
+|`tools/device.sh`, `tools/device.sh`, `tools/perf-multitask.sh`|Release-gating hardware checks|
 |`tools/flash.sh`|Set discovery via `.sha256sum`, checksum verify, both-slot flash + sideload|
 |`tools/integrity-setup.sh`|TrickyStore keybox import; the repo never ships a keybox|
 
@@ -283,10 +283,10 @@ On-device verification — each tool proves only its own claim:
 
 |Tool|Exit / semantics|
 |---|---|
-|`tools/device-check.sh [--verbose]`|PASS/WARN/FAIL/SKIP per line; exit = FAIL count (cap 99); read-only except a 4-byte `/sdcard` probe|
-|`tools/perf-audit.sh`|Same FAIL-count exit; read-only; root-only I/O knobs report SKIP; override `READAHEAD_KB`/`ZRAM_MB`/`SKIN_THROTTLE_C` for older builds; `PERF_AUDIT_ROOT` runs against fixtures|
+|`tools/device.sh [--verbose]`|PASS/WARN/FAIL/SKIP per line; exit = FAIL count (cap 99); read-only except a 4-byte `/sdcard` probe|
+|`tools/device.sh`|Same FAIL-count exit; read-only; root-only I/O knobs report SKIP; override `READAHEAD_KB`/`ZRAM_MB`/`SKIN_THROTTLE_C` for older builds; `PERF_AUDIT_ROOT` runs against fixtures|
 |`tools/perf-multitask.sh [--repeat N]`|Cold/warm app probe; force-stops its app set; exit 2 bad args, 3 device lost|
-|`tools/bugreport-scan.py <br.zip> [--area A] [--max N]`|Always exits 0 even with findings — never use as a gate|
+|`tools/studio.py --bugreport <br.zip> [--area A] [--max N]`|Always exits 0 even with findings — never use as a gate|
 |`tools/app-trace.sh <pkg> [secs] [--no-launch]`|Writes `./app-trace/<pkg>-<ts>/`|
 |`tools/dexopt-all.sh [-m MODE] [--wait]`|`MODE`: `speed-profile` (default), `verify`, `speed`; `speed` is a measured regression|
 |`tools/gms-trim.sh` (`--list`, `--dry-run`, `--restore`)|State in gitignored `tools/.gms-trim.state`|

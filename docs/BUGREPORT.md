@@ -27,5 +27,5 @@ Condensed audit tracker across bugreport captures **A–L** (latest: **Capture L
 ## How to scan a new bugreport
 
 ```sh
-tools/bugreport-scan.py <bugreport.zip>   # or "Scan Bugreport" inside ./tools/tui.py
+tools/studio.py --bugreport <bugreport.zip>   # or "Scan Bugreport" inside ./tools/studio.py
 ```
