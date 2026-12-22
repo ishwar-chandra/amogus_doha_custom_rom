@@ -171,19 +171,22 @@ diff --git a/rootdir/vendor/etc/init/init.amogus.rc b/rootdir/vendor/etc/init/in
 index 879062c..68119e6 100644
 --- a/rootdir/vendor/etc/init/init.amogus.rc
 +++ b/rootdir/vendor/etc/init/init.amogus.rc
-@@ -16,10 +16,8 @@ on init
+@@ -16,10 +16,11 @@ on init
      start vendor.amogus
      # Boot time fs tune
      write /sys/block/mmcblk0/queue/iostats 0
 -    write /sys/block/mmcblk0/queue/read_ahead_kb 256
-+    write /sys/block/mmcblk0/queue/read_ahead_kb @READAHEAD_KB@
++    write /sys/block/mmcblk0/queue/read_ahead_kb 1024
      write /sys/block/mmcblk0/queue/nr_requests 256
++    # Boot-time CPU boost (restored to schedutil on sys.boot_completed=1)
++    write /sys/devices/system/cpu/cpufreq/policy0/scaling_governor performance
++    write /sys/devices/system/cpu/cpufreq/policy4/scaling_governor performance
 -    write /sys/block/dm-0/queue/read_ahead_kb 256
 -    write /sys/block/dm-1/queue/read_ahead_kb 256
  
  on boot
      # update foreground cpuset now that processors are up
-@@ -34,12 +32,14 @@ on boot
+@@ -34,12 +35,16 @@ on boot
      write /proc/irq/default_smp_affinity f
  
  on property:sys.boot_completed=1
@@ -194,6 +197,8 @@ index 879062c..68119e6 100644
 +    # trigger and init.aospa.perf.common.rc re-applies its own value on
 +    # vendor.post_boot.parsed=1, so a write here is silently overwritten
 +    # seconds later. Keep one owner for it (device/qcom/common).
++    write /sys/devices/system/cpu/cpufreq/policy0/scaling_governor schedutil
++    write /sys/devices/system/cpu/cpufreq/policy4/scaling_governor schedutil
      write /sys/block/mmcblk0/queue/nr_requests 128
 -    write /sys/block/mmcblk0/queue/iostats 1
 +    write /sys/block/mmcblk0/queue/iostats 0
@@ -203,7 +208,7 @@ index 879062c..68119e6 100644
  
  service vendor.amogus /vendor/bin/init.amogus.sh
      class core
-@@ -50,3 +49,24 @@
+@@ -50,3 +54,24 @@
  # DualSIM
  on property:ro.boot.dualsim=true
      setprop persist.radio.multisim.config dsds

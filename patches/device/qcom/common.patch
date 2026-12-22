@@ -255,8 +255,8 @@ index fc0d7046..e59b50d4 100644
 -    write /sys/block/sdd/queue/read_ahead_kb 2048
 -    write /sys/block/sde/queue/read_ahead_kb 2048
 -    write /sys/block/sdf/queue/read_ahead_kb 2048
-+    # Override readahead during boot (rendered from READAHEAD_KB).
-+    write /sys/block/mmcblk0/queue/read_ahead_kb @READAHEAD_KB@
++    # Higher sequential readahead during boot (post_boot resets to @READAHEAD_KB@).
++    write /sys/block/mmcblk0/queue/read_ahead_kb 1024
  
  on boot
      chown system system /dev/cpuset/cgroup.procs
