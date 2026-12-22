@@ -52,7 +52,7 @@ diff --git a/rom/lineage.mk b/rom/lineage.mk
 index 1fb3410..1091469 100644
 --- a/rom/lineage.mk
 +++ b/rom/lineage.mk
-@@ -12,12 +12,19 @@
+@@ -12,12 +12,31 @@
  # See the License for the specific language governing permissions and
  # limitations under the License.
  
@@ -65,9 +65,21 @@ index 1fb3410..1091469 100644
  # Inherit some common Lineage stuff.
  $(call inherit-product, vendor/lineage/config/common_full_phone.mk)
  
-+# AudioFX is superseded by the Dolby Atmos stack in vendor/motorola-dolby;
-+# do not ship two audio effect UIs.
-+PRODUCT_PACKAGES := $(filter-out AudioFX,$(PRODUCT_PACKAGES))
++# AudioFX and AOSP MusicFX are superseded by Dolby Atmos in vendor/motorola-dolby;
++# do not ship duplicate audio effect UIs.
++PRODUCT_PACKAGES := $(filter-out AudioFX MusicFX,$(PRODUCT_PACKAGES))
++
++# Extra debloat packages (keeps Print*, Chrome-friendly defaults, and optional apps).
++ifeq ($(DEBLOAT_BUILD),1)
++PRODUCT_PACKAGES := $(filter-out \
++    BasicDreams \
++    BluetoothMidiService \
++    BookmarkProvider \
++    EasterEgg \
++    Jelly \
++    PhotoTable \
++    Tag,$(PRODUCT_PACKAGES))
++endif
 +
  # Kernel
  $(call inherit-product, device/motorola/targets/include/kernel/source.mk)
