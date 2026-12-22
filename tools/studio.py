@@ -976,7 +976,7 @@ class LogStreamer:
 class State:
     def __init__(self) -> None:
         self.profile_idx = 0
-        self.sync_jobs = "4"
+        self.sync_jobs = "8"
         self.skip_sync = False
         self.branch = git_branch()
         self.tag = "auto"  # resolved on VM from build completion date unless overridden

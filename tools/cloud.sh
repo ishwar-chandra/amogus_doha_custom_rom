@@ -60,7 +60,7 @@
 #                 works from the phone's first boot. Test builds only: the
 #                 zip gets an -adbkey suffix and must never be distributed.
 #   JOBS          compile jobs         (default: MACHINE's vCPUs)
-#   SYNC_JOBS     repo sync jobs       (default: 4; avoids AOSP HTTP 429)
+#   SYNC_JOBS     repo sync jobs       (default: 8; auto-falls back to 4 on HTTP 429)
 #   REPO_DEPTH    shallow clone depth  (default: 1; empty = full history)
 #   REPO, OUT, GH_REPO, OTA_REPO, TAG
 #   BRANCH        branch to build (default: the branch checked out in this repo)
@@ -141,7 +141,7 @@ SYNC_MACHINE=${SYNC_MACHINE:-$MACHINE}
 DISK=${DISK:-50GB}
 DISK_TYPE=${DISK_TYPE:-pd-standard}
 SWAP_GB=${SWAP_GB:-32}
-SYNC_JOBS=${SYNC_JOBS:-4}
+SYNC_JOBS=${SYNC_JOBS:-8}
 REPO_DEPTH=${REPO_DEPTH-1}
 REPO=${REPO:-https://github.com/ishwar-chandra/amogus_doha_custom_rom.git}
 # Repo root, not $PWD: the script may be started from anywhere (tools/, or an

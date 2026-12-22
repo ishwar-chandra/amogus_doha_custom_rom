@@ -6,7 +6,7 @@
 #
 # Environment:
 #   JOBS          parallel build jobs (default: nproc)
-#   SYNC_JOBS     parallel repo sync jobs (default: 4)
+#   SYNC_JOBS     parallel repo sync jobs (default: 8; auto-falls back to 4 on HTTP 429)
 #   REPO_DEPTH    shallow-clone depth for repo init (unset = full history).
 #                 REPO_DEPTH=1 downloads only each project's tip instead of
 #                 ~100 GB of history, which also shrinks what the Drive
@@ -73,10 +73,11 @@ while [ $# -gt 0 ]; do
 done
 SRC=$(mkdir -p "${1:-$PWD/crdroid}" && cd "${1:-$PWD/crdroid}" && pwd)
 JOBS=${JOBS:-$(nproc)}
-# Most projects come from android.googlesource.com, which answers too many
-# parallel fetches with HTTP 429 / RESOURCE_EXHAUSTED. repo then retries each
-# failed fetch as a full fetch of every branch, which makes it worse.
-SYNC_JOBS=${SYNC_JOBS:-4}
+# Start fast at 8 parallel sync jobs (fast local NVMe checkout after Drive
+# restore and fast US fetches). If android.googlesource.com / GitHub returns a
+# single HTTP 429 / RESOURCE_EXHAUSTED rate-limit error, repo_sync_smart()
+# immediately kills the -j8 sync and falls back to -j4.
+SYNC_JOBS=${SYNC_JOBS:-8}
 MANIFEST_URL=${MANIFEST_URL:-$HERE}
 DEVICE=amogus_doha
 # Projects patched by the last run, as "<project> <patch blob> <tree>" lines.
@@ -179,8 +180,65 @@ if [ "${SKIP_SYNC:-0}" != 1 ]; then
   # --optimized-fetch skips fetching a project already at its pinned SHA.
   # --force-sync is deliberately omitted: it can discard local Git data,
   # and the patch application already hard-resets each patched project.
-  repo sync -c -j"$SYNC_JOBS" --retry-fetches=5 --optimized-fetch --force-sync --force-checkout \
-    --no-tags --no-clone-bundle
+  python3 -u - "$SYNC_JOBS" << 'PY_SYNC'
+import os, re, signal, subprocess, sys, time
+
+jobs = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 8
+rate_re = re.compile(r"(?i)(?:\b(?:http\s*)?429\b|resource_exhausted|too many requests|rate[- ]?limit)")
+
+def run_sync(j: int, watch_429: bool) -> tuple[int, bool]:
+    retries = "2" if watch_429 else "5"
+    cmd = [
+        "repo", "sync", "-c", f"-j{j}", f"--retry-fetches={retries}",
+        "--optimized-fetch", "--force-sync", "--force-checkout",
+        "--no-tags", "--no-clone-bundle",
+    ]
+    if not watch_429:
+        return subprocess.call(cmd), False
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        text=True,
+        bufsize=1,
+        errors="replace",
+    )
+    hit_429 = False
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        if rate_re.search(line):
+            hit_429 = True
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+            break
+    else:
+        proc.wait()
+    return proc.returncode or 0, hit_429
+
+if jobs > 4:
+    rc, hit_429 = run_sync(jobs, watch_429=True)
+    if hit_429:
+        print(f"build.sh: rate limit detected at -j{jobs} — immediately falling back to -j4", flush=True)
+        time.sleep(5)
+        rc, _ = run_sync(4, watch_429=False)
+    sys.exit(rc)
+else:
+    rc, _ = run_sync(jobs, watch_429=False)
+    sys.exit(rc)
+PY_SYNC
   # An interrupted sync can leave nested clang-r383902 in place while the parent
   # prebuilts/clang/host/linux-x86 checkout lacks Android.bp (breaking Soong on
   # trusty_dirgroup_prebuilts_clang_host_linux-x86). Self-heal automatically.
