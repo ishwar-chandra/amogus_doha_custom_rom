@@ -2067,8 +2067,10 @@ REMOTE
 # create/delete never log in (and create is the first call on a fresh VM, so
 # there is no metadata to read yet); everything that talks to the VM does.
 case "${1:-}" in
-  setup|build|state|stop|verify|release|ota|att|logs|ssh|ssh-warm|fetch|finish|auto-finish|delete|pipeline|pipeline-logs|pipeline-stop)
+  setup|build|state|stop|verify|release|ota|att|logs|ssh|ssh-warm|finish|auto-finish|delete|pipeline|pipeline-logs|pipeline-stop)
     resolve_instance; resolve_vuser ;;
+  fetch)
+    [ "${FROM_VM:-0}" = 1 ] && { resolve_instance; resolve_vuser; } || true ;;
   create|build-both|validate|backup-auth|rclone-status|backup|restore|backup-status|backup-watch|backup-reset|-h|--help|help|'')
     # create/build-both may run on a fresh project, so default name and zone.
     NAME=${NAME:-crdroid-build}
@@ -2405,7 +2407,15 @@ STOP_EOF
     SSH_TIMEOUT=25 gcloud_ compute ssh "$VM" --command "$stop_cmd" </dev/null
   fi ;;
 ssh)    gcloud_ compute ssh "$VM" ;;
-fetch)  fetch_artifacts ;;
+fetch)
+  # Default: fetch from GitHub Releases (all previous releases supported, no GCP VM required).
+  # Pass FROM_VM=1 to use the legacy direct-from-GCP-VM scp path.
+  if [ "${FROM_VM:-0}" = 1 ]; then
+    fetch_artifacts
+  else
+    shift
+    exec python3 "$ROOT/tools/studio.py" --gh-fetch "$@"
+  fi ;;
 delete) delete_instance ;;
 pipeline)
   # 100% unattended VM-side full pipeline in tmux 'pipeline':
