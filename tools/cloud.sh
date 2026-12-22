@@ -80,7 +80,22 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-PROJECT=${PROJECT:-$(gcloud config get-value project 2>/dev/null)}
+_read_gcloud_project_fast() {
+  local cfg_dir="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
+  local active="default"
+  [ -f "$cfg_dir/active_config" ] && active=$(tr -d '[:space:]' < "$cfg_dir/active_config" 2>/dev/null || echo default)
+  [ -n "$active" ] || active="default"
+  local cfg="$cfg_dir/configurations/config_${active}"
+  [ -f "$cfg" ] || return 1
+  awk -F'=' '
+    /^\[/ { sec=$0; next }
+    sec == "[core]" && $1 ~ /^[[:space:]]*project[[:space:]]*$/ {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2)
+      if ($2 != "") { print $2; exit }
+    }
+  ' "$cfg" 2>/dev/null
+}
+PROJECT=${PROJECT:-$(_read_gcloud_project_fast || true)}
 ZONE=${ZONE:-}
 NAME=${NAME:-}
 HOURS=${HOURS:-48}
@@ -198,14 +213,47 @@ die() {
 SSH_MUX_DIR="${DOHA_SSH_MUX_DIR:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/doha-ssh-mux}"
 mkdir -p -m 700 "$SSH_MUX_DIR" 2>/dev/null || true
 SSH_MUX_SOCK="$SSH_MUX_DIR/master.sock"
+SSH_MUX_LAST_OK="$SSH_MUX_DIR/last_ok"
 VM_CACHE="$SSH_MUX_DIR/vm.env"
+GCE_SSH_KEY="${GCE_SSH_KEY:-$HOME/.ssh/google_compute_engine}"
+GCE_KNOWN_HOSTS="${GCE_KNOWN_HOSTS:-$HOME/.ssh/google_compute_known_hosts}"
 
-ssh_mux_close() {
+_ssh_mux_drop() {
   if [ -S "$SSH_MUX_SOCK" ]; then
-    timeout 3 timeout 3 ssh -S "$SSH_MUX_SOCK" -O exit _ >/dev/null 2>&1 || true
+    timeout 2 ssh -S "$SSH_MUX_SOCK" -O exit _ >/dev/null 2>&1 || true
     rm -f "$SSH_MUX_SOCK" 2>/dev/null || true
   fi
+  rm -f "$SSH_MUX_LAST_OK" 2>/dev/null || true
+}
+
+ssh_mux_close() {
+  _ssh_mux_drop
   rm -f "$VM_CACHE" 2>/dev/null || true
+}
+
+_ssh_mux_touch() {
+  date +%s > "$SSH_MUX_LAST_OK" 2>/dev/null || true
+}
+
+# Verify an existing ControlMaster socket is genuinely responsive. After a
+# Wi-Fi/4G switch the local master process can stay alive for ~20-90s while the
+# underlying TCP socket is dead, causing every command to hang. Skip the probe
+# if another command succeeded within the last 15s (zero overhead in bursts).
+_ssh_mux_alive() {
+  local target_addr=$1
+  [ -S "$SSH_MUX_SOCK" ] || return 1
+  ssh -S "$SSH_MUX_SOCK" -O check "$target_addr" >/dev/null 2>&1 || { _ssh_mux_drop; return 1; }
+  local now last=0
+  now=$(date +%s)
+  [ -f "$SSH_MUX_LAST_OK" ] && last=$(cat "$SSH_MUX_LAST_OK" 2>/dev/null || echo 0)
+  if [ $((now - last)) -ge 15 ]; then
+    if ! timeout 4 ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "$target_addr" true >/dev/null 2>&1; then
+      _ssh_mux_drop
+      return 1
+    fi
+    _ssh_mux_touch
+  fi
+  return 0
 }
 
 guard_vm_idle() {
@@ -245,18 +293,62 @@ gcloud_() {
     done
     local mux_user="${VUSER:-$(id -un)}"
     case "$target" in *@*) mux_user="${target%@*}" ;; esac
-    if [ -n "${VM_IP:-}" ] && [ -S "$SSH_MUX_SOCK" ] && ssh -S "$SSH_MUX_SOCK" -O check "${mux_user}@${VM_IP}" >/dev/null 2>&1; then
+    local rc=0
+
+    # Fast path 1: reuse live ControlMaster socket (~50ms, zero gcloud overhead).
+    if [ -n "${VM_IP:-}" ] && _ssh_mux_alive "${mux_user}@${VM_IP}"; then
       if [ "$has_dd" = 1 ]; then
-        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${mux_user}@${VM_IP}" "${tail_args[@]}"
-        return $?
+        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "${tail_args[@]}"
+        rc=$?
       elif [ -n "$cmd" ]; then
-        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${mux_user}@${VM_IP}" "$cmd"
-        return $?
+        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "$cmd"
+        rc=$?
       else
-        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${mux_user}@${VM_IP}"
-        return $?
+        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${extra_ssh[@]}" "${mux_user}@${VM_IP}"
+        rc=$?
       fi
+      if [ "$rc" -ne 255 ]; then
+        _ssh_mux_touch
+        return "$rc"
+      fi
+      _ssh_mux_drop
     fi
+
+    # Fast path 2: direct OpenSSH to VM_IP using GCE key (~0.3s vs 3-5s gcloud).
+    # Falls back to `gcloud compute ssh` only on transport/auth failure (rc=255),
+    # e.g. first login to a brand-new VM before keys are synced or changed IP.
+    if [ -n "${VM_IP:-}" ] && [ -f "$GCE_SSH_KEY" ]; then
+      local direct_opts=(
+        -i "$GCE_SSH_KEY"
+        -o IdentitiesOnly=yes
+        -o ConnectTimeout=10
+        -o StrictHostKeyChecking=accept-new
+        -o UserKnownHostsFile="$GCE_KNOWN_HOSTS"
+        -o ControlMaster=auto
+        -o ControlPersist=30m
+        -o ControlPath="$SSH_MUX_SOCK"
+        -o ServerAliveInterval=10
+        -o ServerAliveCountMax=2
+      )
+      if [ "$has_dd" = 1 ]; then
+        ssh "${direct_opts[@]}" "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "${tail_args[@]}"
+        rc=$?
+      elif [ -n "$cmd" ]; then
+        ssh "${direct_opts[@]}" "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "$cmd"
+        rc=$?
+      else
+        ssh "${direct_opts[@]}" "${extra_ssh[@]}" "${mux_user}@${VM_IP}"
+        rc=$?
+      fi
+      if [ "$rc" -ne 255 ]; then
+        _ssh_mux_touch
+        return "$rc"
+      fi
+      ssh_mux_close
+    fi
+
+    # Fallback: full gcloud compute ssh (provisions keys/metadata if needed).
+    case ${PROJECT:-} in ''|'(unset)') PROJECT=$(gcloud config get-value project 2>/dev/null) ;; esac
     local pre=() post=() seen_dd=0 a
     for a in "${orig_args[@]}"; do
       if [ "$seen_dd" = 0 ] && [ "$a" = "--" ]; then
@@ -268,23 +360,60 @@ gcloud_() {
       fi
     done
     gcloud compute ssh "${pre[@]}" --project "$PROJECT" --zone "$ZONE" \
+      --ssh-flag="-o ConnectTimeout=10" \
       --ssh-flag="-o ControlMaster=auto" \
       --ssh-flag="-o ControlPersist=30m" \
       --ssh-flag="-o ControlPath=$SSH_MUX_SOCK" \
-      --ssh-flag="-o ServerAliveInterval=30" \
-      --ssh-flag="-o ServerAliveCountMax=3" \
+      --ssh-flag="-o ServerAliveInterval=10" \
+      --ssh-flag="-o ServerAliveCountMax=2" \
       "${post[@]}"
-    return $?
+    rc=$?
+    [ "$rc" -ne 255 ] && _ssh_mux_touch
+    return "$rc"
   elif [ "${1:-}" = compute ] && [ "${2:-}" = scp ]; then
     shift 2
-    gcloud compute scp "$@" --project "$PROJECT" --zone "$ZONE" \
+    local orig_scp=("$@")
+    if [ -n "${VM_IP:-}" ] && [ -f "$GCE_SSH_KEY" ]; then
+      local mux_user="${VUSER:-$(id -un)}"
+      local scp_args=(
+        -i "$GCE_SSH_KEY"
+        -o IdentitiesOnly=yes
+        -o ConnectTimeout=10
+        -o StrictHostKeyChecking=accept-new
+        -o UserKnownHostsFile="$GCE_KNOWN_HOSTS"
+        -o ControlMaster=auto
+        -o ControlPersist=30m
+        -o ControlPath="$SSH_MUX_SOCK"
+        -o ServerAliveInterval=10
+        -o ServerAliveCountMax=2
+      )
+      local a mapped
+      for a in "${orig_scp[@]}"; do
+        case "$a" in
+          --recurse) scp_args+=(-r) ;;
+          --quiet)   scp_args+=(-q) ;;
+          "$VM":*)   scp_args+=("${mux_user}@${VM_IP}:${a#"$VM":}") ;;
+          "$NAME":*) scp_args+=("${mux_user}@${VM_IP}:${a#"$NAME":}") ;;
+          *)         scp_args+=("$a") ;;
+        esac
+      done
+      if scp "${scp_args[@]}"; then
+        _ssh_mux_touch
+        return 0
+      fi
+      _ssh_mux_drop
+    fi
+    case ${PROJECT:-} in ''|'(unset)') PROJECT=$(gcloud config get-value project 2>/dev/null) ;; esac
+    gcloud compute scp "${orig_scp[@]}" --project "$PROJECT" --zone "$ZONE" \
+      --scp-flag="-o ConnectTimeout=10" \
       --scp-flag="-o ControlMaster=auto" \
       --scp-flag="-o ControlPersist=30m" \
       --scp-flag="-o ControlPath=$SSH_MUX_SOCK" \
-      --scp-flag="-o ServerAliveInterval=30" \
-      --scp-flag="-o ServerAliveCountMax=3"
+      --scp-flag="-o ServerAliveInterval=10" \
+      --scp-flag="-o ServerAliveCountMax=2"
     return $?
   fi
+  case ${PROJECT:-} in ''|'(unset)') PROJECT=$(gcloud config get-value project 2>/dev/null) ;; esac
   gcloud "$@" --project "$PROJECT" --zone "$ZONE"
 }
 
@@ -334,7 +463,7 @@ _load_vm_cache() {
   local now mtime
   now=$(date +%s)
   mtime=$(stat -c %Y "$VM_CACHE" 2>/dev/null || stat -f %m "$VM_CACHE" 2>/dev/null || echo 0)
-  [ $((now - mtime)) -lt 900 ] || return 1
+  [ $((now - mtime)) -lt 3600 ] || return 1
   local c_proj="" c_zone="" c_name="" c_vuser="" c_ip=""
   # shellcheck disable=SC1090
   source "$VM_CACHE" 2>/dev/null || return 1
@@ -361,6 +490,41 @@ _save_vm_cache() {
     "$PROJECT" "$ZONE" "$NAME" "${VUSER:-}" "$VM_IP" > "$VM_CACHE" 2>/dev/null || true
 }
 
+# Single-shot VM discovery: fetches name, zone, external IP, and doha-build-user
+# in one `gcloud compute instances list --format=json` call instead of 3-4 sequential
+# CLI invocations.
+_discover_instances_json() {
+  local filter=$1
+  gcloud compute instances list --project "$PROJECT" \
+    --filter="$filter" \
+    --format='json(name,zone,networkInterfaces[0].accessConfigs[0].natIP,metadata.items)' 2>/dev/null | \
+  python3 -c '
+import json, sys
+try:
+    items = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for inst in items or []:
+    name = inst.get("name", "")
+    zone = (inst.get("zone", "") or "").rsplit("/", 1)[-1]
+    ip = ""
+    for nic in inst.get("networkInterfaces") or []:
+        for ac in nic.get("accessConfigs") or []:
+            if ac.get("natIP"):
+                ip = ac["natIP"]
+                break
+        if ip:
+            break
+    vuser = ""
+    for md in (inst.get("metadata") or {}).get("items") or []:
+        if md.get("key") == "doha-build-user":
+            vuser = md.get("value", "") or ""
+            break
+    if name and zone:
+        print(f"{name}\t{zone}\t{ip}\t{vuser}")
+'
+}
+
 resolve_instance() {
   if _load_vm_cache; then return 0; fi
   case ${PROJECT:-} in ''|'(unset)')
@@ -371,10 +535,14 @@ resolve_instance() {
     exit 1 ;;
   esac
   if [ -n "${NAME:-}" ]; then
-    if [ -z "${ZONE:-}" ]; then
-      ZONE=$(gcloud compute instances list --project "$PROJECT" \
-               --filter="name=${NAME}" --format='value(zone)' 2>/dev/null | head -1)
-      ZONE=${ZONE##*/}
+    local rows
+    rows=$(_discover_instances_json "name=${NAME}")
+    if [ -n "$rows" ]; then
+      local r_name r_zone r_ip r_vuser
+      IFS=$'\t' read -r r_name r_zone r_ip r_vuser <<< "$(printf '%s\n' "$rows" | head -1)"
+      ZONE=${ZONE:-$r_zone}
+      [ -n "$r_ip" ] && VM_IP=$r_ip
+      [ -n "$r_vuser" ] && VUSER=${VUSER:-$r_vuser}
     fi
     [ -n "${ZONE:-}" ] || {
       echo "instance $NAME not found in project $PROJECT" >&2
@@ -383,36 +551,37 @@ resolve_instance() {
     return 0
   fi
   local rows n
-  rows=$(gcloud compute instances list --project "$PROJECT" \
-           --filter='labels.doha-build=1 AND status=RUNNING' \
-           --format='value(name,zone)' 2>/dev/null)
-  [ -n "$rows" ] || rows=$(gcloud compute instances list --project "$PROJECT" \
-           --filter='status=RUNNING' --format='value(name,zone)' 2>/dev/null)
+  rows=$(_discover_instances_json 'labels.doha-build=1 AND status=RUNNING')
+  [ -n "$rows" ] || rows=$(_discover_instances_json 'status=RUNNING')
   n=$(printf '%s\n' "$rows" | sed '/^$/d' | wc -l)
   case $n in
     0) echo "no running instance in $PROJECT; set NAME or create one" >&2; exit 1 ;;
     1) ;;
     *) echo "multiple running instances in $PROJECT; set NAME (and optionally ZONE) to choose one:" >&2
-       printf '%s\n' "$rows" | sed 's/^/  /' >&2
+       printf '%s\n' "$rows" | awk -F'\t' '{printf "  %s (%s)\n", $1, $2}' >&2
        exit 1 ;;
   esac
-  NAME=${rows%%$'\t'*}
-  ZONE=${rows##*$'\t'}
-  ZONE=${ZONE##*/}
+  local r_name r_zone r_ip r_vuser
+  IFS=$'\t' read -r r_name r_zone r_ip r_vuser <<< "$rows"
+  NAME=$r_name
+  ZONE=$r_zone
+  [ -n "$r_ip" ] && VM_IP=$r_ip
+  [ -n "$r_vuser" ] && VUSER=${VUSER:-$r_vuser}
 }
 
 resolve_vuser() {
-  if [ -z "$VUSER" ] || [ -z "${VM_IP:-}" ]; then
+  if [ -z "${VM_IP:-}" ]; then
     local desc
     desc=$(gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE" \
              --format='value(networkInterfaces[0].accessConfigs[0].natIP)' 2>/dev/null | head -1 || true)
     [ -n "$desc" ] && VM_IP=$desc
   fi
-  [ -n "$VUSER" ] ||
+  if [ -z "$VUSER" ]; then
     VUSER=$(gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE" \
               --format='flattened(metadata.items)' 2>/dev/null |
             awk -F': *' '$1 ~ /\.key$/ {k=$2; next}
                          $1 ~ /\.value$/ && k=="doha-build-user" {print $2; exit}' || true)
+  fi
   case ${VUSER:-} in ''|*[!A-Za-z0-9._-]*) VUSER=$(id -un) ;; esac
   VM=$VUSER@$NAME
   _save_vm_cache
