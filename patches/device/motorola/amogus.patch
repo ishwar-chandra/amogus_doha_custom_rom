@@ -48,7 +48,7 @@ index d7cdd2b..628afc1 100644
 -BOARD_EROFS_PCLUSTER_SIZE := 262144
 +# 4 KiB pclusters eliminate 64x random-read decompression amplification on eMMC 5.1.
 +BOARD_EROFS_PCLUSTER_SIZE := 4096
-+BOARD_EROFS_COMPRESSOR := lz4hc,9
++BOARD_EROFS_COMPRESSOR := lz4hc,12
  BOARD_RECOVERYIMAGE_PARTITION_SIZE := $(BOARD_BOOTIMAGE_PARTITION_SIZE)
  BOARD_SYSTEMIMAGE_FILE_SYSTEM_TYPE := erofs
 +# Android 17's aconfigd keeps its flag storage in /metadata/aconfig; without
@@ -119,9 +119,10 @@ index 269265a..5c1c30f 100644
  
  #<src>                                                 <mnt_point>               <type>  <mnt_flags and options>                            <fs_mgr_flags>
 -/dev/block/by-name/system                               /                        erofs    ro                                 wait,slotselect,first_stage_mount
-+/dev/block/by-name/system                               /system                  erofs    ro                                 wait,slotselect,first_stage_mount
++/dev/block/by-name/system                               /system                  erofs    ro,cache_strategy=readahead,nouser_xattr  wait,slotselect,first_stage_mount
 +/dev/block/by-name/system                               /system                  ext4     ro,barrier=1                       wait,slotselect,first_stage_mount
- /dev/block/by-name/vendor                               /vendor                  erofs    ro                                 wait,slotselect,first_stage_mount
+-/dev/block/by-name/vendor                               /vendor                  erofs    ro                                 wait,slotselect,first_stage_mount
++/dev/block/by-name/vendor                               /vendor                  erofs    ro,cache_strategy=readahead,nouser_xattr  wait,slotselect,first_stage_mount
 -/dev/block/bootdevice/by-name/userdata                  /data                    f2fs    rw,discard,nosuid,nodev,noatime,nodiratime,quota,nobarrier,reserve_root=32768,resgid=1065   latemount,wait,check,formattable,quota,reservedsize=128M
 +/dev/block/by-name/metadata                             /metadata                ext4    noatime,nosuid,nodev,discard                         wait,check,formattable,first_stage_mount
 +/dev/block/bootdevice/by-name/userdata                  /data                    f2fs    rw,nodiscard,nosuid,nodev,noatime,nodiratime,quota,nobarrier,reserve_root=32768,resgid=1065   latemount,wait,check,formattable,quota,reservedsize=128M
@@ -170,7 +171,7 @@ index 879062c..68119e6 100644
  
  on boot
      # update foreground cpuset now that processors are up
-@@ -34,12 +32,13 @@ on boot
+@@ -34,12 +32,14 @@ on boot
      write /proc/irq/default_smp_affinity f
  
  on property:sys.boot_completed=1
@@ -182,7 +183,9 @@ index 879062c..68119e6 100644
 +    # vendor.post_boot.parsed=1, so a write here is silently overwritten
 +    # seconds later. Keep one owner for it (device/qcom/common).
      write /sys/block/mmcblk0/queue/nr_requests 128
-     write /sys/block/mmcblk0/queue/iostats 1
+-    write /sys/block/mmcblk0/queue/iostats 1
++    write /sys/block/mmcblk0/queue/iostats 0
++    write /sys/block/mmcblk0/queue/rq_affinity 2
 -    write /sys/block/dm-0/queue/read_ahead_kb 2048
 -    write /sys/block/dm-1/queue/read_ahead_kb 2048
  

@@ -50,7 +50,7 @@ For local Docker/native builds, flashing steps, GApps, Magisk, and troubleshooti
 
 ## Current status
 
-- **Base**: crDroid 13.2 (`17.0` / Android 17), kernel `4.14.357-openela+` ([`ishwar-chandra/android_kernel_motorola_msm-4.14`](https://github.com/ishwar-chandra/android_kernel_motorola_msm-4.14), branch `beta`).
+- **Base**: crDroid 13.2 (`17.0` / Android 17), kernel `4.14.357-openela+` ([`ishwar-chandra/android_kernel_motorola_msm-4.14`](https://github.com/ishwar-chandra/android_kernel_motorola_msm-4.14), branch `erofs`).
 - **Working**: Boots clean, RIL/calls/VoLTE/mobile data, Wi-Fi, Bluetooth/A2DP, NFC, fingerprint (`ets`/`fpc`), camera, sensors, Dolby Atmos, USB/MTP, Play Integrity spoofing, in-repo OTA (`debloat` / `vanilla` / `test`).
 - **Key fixes in `patches/` (32 patches)**:
   - **Kernel 4.14 compatibility**: `dumpstate` `pidfd_open(2)` `ENOSYS` `waitpid` fallback, kernel IPA SSR `BUG()` panic guards (`ipa.c` & `ipa_nat.c`) with `vendor.ipacm` kept active for internet/hotspot/USB tethering, BPF/PSI/cgroup-freezer/zram/connmark/SYN-cookies config.
