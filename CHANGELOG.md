@@ -3,47 +3,8 @@
 Unofficial crDroid 13.2 (Android 17) for the Motorola Moto G8 Plus (`doha`,
 in-tree device `amogus_doha`), maintained by **Ishwar Chandra**
 ([@ishwar-chandra](https://github.com/ishwar-chandra)). One section per build;
-the date in the heading is what `tools/cloud.sh release` matches to fill the
+the date in the heading is what `tools/gcp-build.sh release` matches to fill the
 GitHub release notes.
-
-## 2026-12-22
-
-EROFS performance tuning, Core-only NikGapps, Widevine L1 kernel support, and
-deep bugreport fixes (`bugreport-doha-CP2A.260605.016-2026-12-21-16-07-13.zip`).
-
-- **Kernel `erofs` branch (`ishwar-chandra/android_kernel_motorola_msm-4.14` `028d4bebc`).**
-  Branched `erofs` from `beta` and pinned it in `snippets/doha.xml`. Switched
-  default EROFS `cache_strategy` from `READAROUND` to `READAHEAD` (eliminates
-  4K double-caching on 3.5 GB usable RAM), raised `max_sync_decompress_pages`
-  from `3` to `8` (32 KiB synchronous decompression), and disabled unused
-  `CONFIG_EROFS_FS_POSIX_ACL`.
-- **EROFS image & eMMC 5.1 queue tuning (`amogus.patch`).** Lowered
-  `BOARD_EROFS_PCLUSTER_SIZE` from `262144` to `4096` (eliminating 64×
-  random-read decompression amplification) and upgraded `BOARD_EROFS_COMPRESSOR`
-  to `lz4hc,12`. Updated `fstab.qcom` `/system` and `/vendor` EROFS mount flags
-  to `ro,cache_strategy=readahead,nouser_xattr`, kept `mmcblk0` `iostats=0`, and
-  set `rq_affinity=2` after `sys.boot_completed=1`.
-- **Core-only NikGapps (`tools/studio.py`).** Filtered `--extract-nikgapps` to
-  `AppSet/Core/` by default (GMS, Play Store, GSF, Calendar & Contacts Sync) and
-  dropped the `NikGapps_` module prefix so Play Store updates survive dirty
-  flashes and OTAs.
-- **Memory, graphics & Widevine L1 (`amogus_doha.patch`, `amogus.patch`, `msm-4.14.patch`).**
-  Disabled `CONFIG_ZRAM_DEDUP` and tuned `zram0` from 4 GiB to 2.5 GiB
-  (`DEFAULT_ZRAM_MB=2560` in `build.sh`/`tools/device.sh`). Moved LMKD PSI
-  (`70`/`700` ms), app freezer, SurfaceFlinger client composition cache
-  (`disable_client_composition_cache=0`), and compact USAP pool (`1`–`2`) to
-  `PRODUCT_PRODUCT_PROPERTIES` so they override `/system` and `/vendor` defaults.
-  Enabled `CONFIG_QCOM_SMCINVOKE=y` for Widevine L1 (`/dev/smcinvoke`).
-- **SELinux & vendor prop fixes (`amogus_doha.patch`).** Replaced
-  `neverallow`-violating `amogus-sh` `sys_admin`/`mounton` rules in
-  `doha_fixes.te` with `dontaudit`, and moved 5 valid rejected vendor props
-  (`bluetooth.profile.tbs.server.enabled`, `bluetooth.profile.vc.server.enabled`,
-  `ril.subscription.types`, `persist.demo.hdmirotationlock`,
-  `persist.data.qmi.adb_logmask`) into `PRODUCT_PRODUCT_PROPERTIES`.
-- **Docs & backlog.** Updated `README.md`, `docs/GUIDE.md`, `docs/XDA.md`,
-  `docs/TODO.md`, and `docs/REMAINING_LOCAL_PATCHES.md` to match the current
-  `erofs` branch, `tools/studio.py`/`cloud.sh`/`device.sh` CLI, and remaining
-  tracked bugs (`aconfigd`, `imsrcsd` `RefBase`, `time_daemon`, `SubSettings` ANRs).
 
 ## 2026-12-19
 

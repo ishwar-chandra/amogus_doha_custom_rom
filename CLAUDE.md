@@ -76,7 +76,7 @@ Environment variables (pass as `-e NAME=value` under Docker):
 | `VANILLA` | `0` | `1` sets `WITH_GAPPS=0` (no GApps); adds `-vanilla`; channel `vanilla` |
 | `WITH_GAPPS` | `1` (0 when `VANILLA=1`) | `1` bakes official crDroid NikGapps |
 | `DEBLOAT` | `0` | `1` drops optional crDroid extras, adds `-debloat`; needs `WITH_GAPPS=1` |
-| `OTA_CHANNEL` | from variant | `vanilla`/`debloat`/`vanilla`/`test` feed |
+| `OTA_CHANNEL` | from variant | `vanilla`/`standard`/`debloat`/`test` feed |
 | `SKIN_THROTTLE_C` | `45` | Whole °C thermal threshold, rendered ×1000 |
 | `READAHEAD_KB` | `128` | `read_ahead_kb`, rendered into two patches |
 | `CCACHE_SIZE` | `50G` | ccache limit |
@@ -116,7 +116,7 @@ from a local path.
 
 `snippets/` — `crdroid.xml` and `lineage.xml` are copied verbatim from crDroid;
 keep them so rebases are a re-copy. `snippets/doha.xml` is ours: 28
-`local::doha` projects (27 SHA-pinned, kernel on `erofs`) for device trees,
+`local::doha` projects (27 SHA-pinned, kernel on `beta`) for device trees,
 vendor blobs, HALs and AOSPA `device/qcom/*` + `vendor/qcom/common`. Starts
 with two `<remove-project>` entries:
 
@@ -202,7 +202,7 @@ that project's root. crDroid replaces ~64 core projects with forks (`system/core
 4. Commit the patch (and any manifest change) before building.
 
 Kernel work lives in fork `ishwar-chandra/android_kernel_motorola_msm-4.14`,
-branch `erofs` (pinned in `snippets/doha.xml`). Push kernel commits there and
+branch `beta` (pinned in `snippets/doha.xml`). Push kernel commits there and
 run a syncing build. `patches/kernel/motorola/msm-4.14.patch` currently carries
 IPA SSR guards and watchdog configs until those commits land on `beta`; never
 keep a fix in both places — delete the kit patch once `beta` carries it.
