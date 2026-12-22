@@ -330,6 +330,7 @@ gcloud_() {
         -o ServerAliveInterval=10
         -o ServerAliveCountMax=2
       )
+      [ -n "$cmd" ] && direct_opts+=(-o BatchMode=yes)
       if [ "$has_dd" = 1 ]; then
         ssh "${direct_opts[@]}" "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "${tail_args[@]}"
         rc=$?
@@ -359,7 +360,12 @@ gcloud_() {
         pre+=("$a")
       fi
     done
+    local g_extra=()
+    if [ -n "$cmd" ]; then
+      g_extra+=(--quiet --ssh-flag="-o BatchMode=yes")
+    fi
     gcloud compute ssh "${pre[@]}" --project "$PROJECT" --zone "$ZONE" \
+      "${g_extra[@]}" \
       --ssh-flag="-o ConnectTimeout=10" \
       --ssh-flag="-o ControlMaster=auto" \
       --ssh-flag="-o ControlPersist=30m" \
@@ -1408,16 +1414,24 @@ ensure_swap() {
 }
 
 install_deps() {
-  [ -x "$HOME/.deps-installed" ] && return
+  if [ -f "$HOME/.deps-installed" ]; then
+    echo ">>> [2/5] Build dependencies already installed (skipping apt)"
+    return
+  fi
+  echo ">>> [2/5] Installing Android build dependencies (waiting for apt lock if fresh boot)..."
   # A fresh image runs unattended-upgrades at boot and holds the dpkg lock.
-  sudo apt-get -o DPkg::Lock::Timeout=900 update
-  sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y \
+  # Redirect </dev/null so apt/dpkg/needrestart never read from bash -s stdin.
+  sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 update </dev/null
+  sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1 \
+    apt-get -o DPkg::Lock::Timeout=900 \
+    -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" \
+    install -y \
     bc bison build-essential ccache curl flex g++-multilib gcc-multilib git \
     git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32z1-dev libelf-dev \
     liblz4-tool libssl-dev libxml2 libxml2-utils lzop rsync schedtool \
-    squashfs-tools xsltproc zip zlib1g-dev tmux openjdk-21-jdk-headless python3
+    squashfs-tools xsltproc zip zlib1g-dev tmux openjdk-21-jdk-headless python3 </dev/null
   mkdir -p "$HOME/bin"
-  curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+  curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo" </dev/null
   chmod +x "$HOME/bin/repo"
   grep -q 'HOME/bin' "$HOME/.profile" || echo 'export PATH="$HOME/bin:$PATH"' >> "$HOME/.profile"
   touch "$HOME/.deps-installed"
@@ -1701,12 +1715,19 @@ release_assets() {
 
 case "$MODE" in
 
-setup)  install_deps
+setup)  echo ">>> [1/5] Storage mounted at $BUILD (cache: $CACHE)"
+        install_deps
         grow_root
         mkdir -p "$SRC" "$ZIPS" "$CCACHE"
+        echo ">>> [3/5] Configuring ZRAM + swap..."
         ensure_swap
         ensure_out_on_cache
-        [ -d "$MANIFEST/.git" ] || git clone -b "$BRANCH" "$REPO" "$MANIFEST"
+        echo ">>> [4/5] Syncing manifest repo ($BRANCH)..."
+        if [ ! -d "$MANIFEST/.git" ]; then
+          git clone -b "$BRANCH" "$REPO" "$MANIFEST" </dev/null
+        else
+          echo ">>> Manifest already present at $MANIFEST"
+        fi
         echo "setup done: $(nproc) cpus, $(free -g | awk 'NR==2{print $2}') GiB RAM, swap $(swapon --show=SIZE --noheadings | tr -d ' ')" ;;
 
 build)
@@ -2207,7 +2228,9 @@ build)
 auto-finish)
   exec "$0" pipeline ;;
 setup)
+  echo ">>> Connecting to $VM (${VM_IP:-resolving}) in $ZONE..."
   remote_exec setup
+  echo ">>> [5/5] Recording VM metadata (doha-build-user=$VUSER)..."
   # Remember which account owns the build state: `logs`, `state` and `finish`
   # then keep working after the local username changes (see resolve_vuser).
   gcloud_ compute instances add-metadata "$NAME" --metadata=doha-build-user="$VUSER" >/dev/null

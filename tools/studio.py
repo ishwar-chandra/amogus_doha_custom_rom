@@ -45,6 +45,7 @@ import datetime
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -737,14 +738,43 @@ class LogStreamer:
         def _reader(p: subprocess.Popen) -> None:
             try:
                 assert p.stdout is not None
-                for raw in p.stdout:
-                    clean = ANSI_RE.sub("", raw.rstrip("\n")).expandtabs(4)
-                    with self._lock:
-                        self._append_locked(clean)
+                fd = p.stdout.fileno()
+                buf = ""
+                post_exit_deadline: float | None = None
+                while True:
+                    # Wait briefly so we detect child exit even if a background
+                    # grandchild (e.g. ssh ControlPersist master) kept the pipe open.
+                    rlist, _, _ = select.select([fd], [], [], 0.20)
+                    if rlist:
+                        chunk = os.read(fd, 4096)
+                        if not chunk:
+                            break
+                        buf += chunk.decode("utf-8", errors="replace")
+                        while "\n" in buf:
+                            raw, buf = buf.split("\n", 1)
+                            clean = ANSI_RE.sub("", raw.rstrip("\r")).expandtabs(4)
+                            with self._lock:
+                                self._append_locked(clean)
+                    else:
+                        if p.poll() is not None:
+                            if post_exit_deadline is None:
+                                post_exit_deadline = time.monotonic() + 0.35
+                            elif time.monotonic() >= post_exit_deadline:
+                                break
+                if buf:
+                    clean = ANSI_RE.sub("", buf.rstrip("\r\n")).expandtabs(4)
+                    if clean:
+                        with self._lock:
+                            self._append_locked(clean)
             except Exception as exc:
                 with self._lock:
                     self._append_locked(f"ERROR: Stream interrupted ({exc})")
             finally:
+                try:
+                    if p.stdout is not None:
+                        p.stdout.close()
+                except Exception:
+                    pass
                 try:
                     rc = p.wait(timeout=2)
                 except Exception:
@@ -2677,10 +2707,10 @@ def tui_main(stdscr) -> None:
                     break
                 if key != -1:
                     break
-                if not streamer.running:
-                    continue
                 if streamer.version_token() != last_stream_ver:
                     break
+                if not streamer.running:
+                    continue
                 if (time.monotonic() - last_spin_ts) >= 0.20:
                     break
             if key == -2:
