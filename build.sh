@@ -17,7 +17,7 @@
 #   MANIFEST_URL  manifest repo to init from (default: this checkout)
 #   MANIFEST_BRANCH  manifest branch (default: this checkout's current
 #                 branch, or main when MANIFEST_URL is set)
-#   CCACHE_SIZE   ccache size limit (default: 50G)
+#   CCACHE_SIZE   ccache size limit (default: 80G)
 #   SKIN_THROTTLE_C  skin temperature (°C) at which the thermal HAL reports
 #                 throttling (default: 45)
 #   OTA_CHANNEL   Updater feed baked into the build: debloat (default),
@@ -407,14 +407,14 @@ if command -v ccache >/dev/null; then
   # Soong strips CCACHE_MAXSIZE/CCACHE_COMPRESS* from ninja's environment,
   # and build/make/core/ccache.mk overrides CCACHE_SLOPPINESS/BASEDIR, so
   # these must be written to ccache.conf instead of exported.
-  ccache --set-config=max_size="${CCACHE_SIZE:-60G}" >/dev/null
+  ccache --set-config=max_size="${CCACHE_SIZE:-80G}" >/dev/null
   ccache --set-config=compression=true >/dev/null
   ccache --set-config=compression_level=1 >/dev/null
   ccache --set-config=compiler_check=content >/dev/null
   ccache --set-config=inode_cache=true >/dev/null 2>&1 || true
   ccache --set-config=base_dir=/ >/dev/null
   ccache --set-config=hash_dir=false >/dev/null
-  ccache --set-config=sloppiness=time_macros,include_file_mtime,include_file_ctime >/dev/null 2>&1 || true
+  ccache --set-config=sloppiness=time_macros,include_file_mtime,include_file_ctime,pch_defines,file_macro,locale,random_seed >/dev/null 2>&1 || true
 fi
 
 # RAM-aware Soong/Siso memory-stall protection (Android 17 soong_build + R8 spikes):
