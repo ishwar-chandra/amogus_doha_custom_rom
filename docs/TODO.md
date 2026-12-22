@@ -1,16 +1,26 @@
-# Open TODOs (`amogus_doha`)
+# Open TODOs (`amogus_doha` — `erofs` branch)
 
 Historical completed items live in [`CHANGELOG.md`](../CHANGELOG.md) and git history.
 
-## Immediate (next flash — 2026-12-19 rebuild)
-- [ ] Run incremental **Full Pipeline (VM)** on `crdroid-build` (`TAG=crdroid-20261219 SKIP_SYNC=1 NO_DELETE=1 tools/gcp-build.sh pipeline`) to publish the single updated Standard + Debloat `crdroid-20261219` release and refresh both OTA feeds.
-- [ ] Flash the rebuilt `crdroid-20261219` zip on `doha` and verify:
-  - Internet (Wi-Fi + mobile data), Hotspot, USB tethering, and VPN work cleanly (`vendor.ipacm` running, `rp_filter=0`).
-  - Dolby Atmos in-app power button toggles on/off reliably and repaints its icon live (including after using the Quick Settings tile).
-  - Settings → About Phone displays `Ishwar Chandra (@ishwar-chandra)` under Device maintainer.
-  - `tools/perf-audit.sh` shows `45°C` thermal ceiling, `lmkd` PSI (`70`/`700`), app freezer, `zram0`, `page-cluster=0`, and `min_free_kbytes=16384`.
-- [ ] Capture a fresh bugreport (`adb bugreport`) and verify zero `dms@2.0-service` crashes, zero Settings ANRs, and clean SELinux logs.
+## Immediate (next EROFS build & verify)
+- [ ] Run first rebuild on `crdroid-build` without `SKIP_SYNC=1` (so `repo` switches `kernel/motorola/msm-4.14` from `beta` to `erofs`) and with `FORCE_INSTALLCLEAN=1` in `build.sh` so stale non-core NikGapps APKs are purged from `out/` and both variants (`debloat`, `vanilla`) compile cleanly.
+- [ ] Verify Widevine L1 after flashing the build with `CONFIG_QCOM_SMCINVOKE=y` enabled: confirm `/dev/smcinvoke` exists, check `ueventd` ownership/mode and `vendor_hal_drm_widevine` SELinux access, and verify `WVCdm` initializes L1 instead of falling back to L3.
+- [ ] Confirm 4K EROFS `pcluster` + 2.5 GiB LZ4 ZRAM + LMKD PSI (`70 ms`) + SF client composition cache + USAP pool resolve `kswapd0` thrashing and UI lag.
 
-## Optional / Future
-- [ ] Clean up cosmetic vendor sensor-config copy / rejected vendor prop warnings (see `docs/REMAINING_LOCAL_PATCHES.md`).
-- [ ] Evaluate contributing `doha` fixes to upstream mainline SM6125 (`#87`) once calls/VoLTE, camera, and fingerprint mature.
+## High-Priority Bugs (From 2026-12-21 Bugreport Deep Scan)
+- [ ] **`aconfigd` socket daemons exiting at boot (4,336 errors in 13 min)**: `system_aconfigd_socket_service` and `mainline_aconfigd_socket_service` start at ~8.6 s and immediately stop (`init.svc_debug_pid.*` empty), causing `SettingsToPropertiesMapper` to spam `java.io.IOException: No such file or directory` on every `DeviceConfig` change. Capture unfiltered boot `dmesg`/`logcat` around `aconfigd` (disable ratelimiting) to find the exact exit reason.
+- [ ] **`/vendor/bin/imsrcsd` 32× crash loop (`SIGABRT`/`SIGSEGV`)**: Legacy QTI `/vendor/lib64/lib-imsrcs-v2.so` (`ImsCallInfoService::~ImsCallInfoService()`) hits Android 17 `libutils.so` stricter `RefBase` double-ownership check (`strong count 2 deleted`). Causes `vendor.qti.ims.callinfo@1.0::IService/default` to show `N/A` in `lshal` and `RILJ` `updateAllowedImsServices` failures on both SIMs. Investigate binary shim, newer QTI IMS blob, or disabling `vendor.imsrcsservice` if unused.
+- [ ] **Missing `time_daemon` (RTC / boot clock drift)**: `init.svc.time_daemon` is absent, causing 12× `QC-time-services: Lib:time_genoff_operation: Connection failed !!` from `system_server` and `rild`, and boot timestamps starting at `04-27` before NITZ/NTP sync. Restore `vendor.time_daemon` binary/rc/sepolicy or check whether `timekeep` is needed.
+- [ ] **`com.android.settings.SubSettings` 4× ANR (5 s freeze)**: Main thread deadlocks in `TetherScreen.getTitle()` → `Utils.getTetheringLabel()` → `TetheringManager.getTetherableUsbRegexs()` → `waitForStarted()`. Also investigate `PackageSettings: Couldn't write -1 to /config/sdcardfs/com.android.tethering/appid`.
+
+## Medium-Priority Bugs (SELinux, Media, Telephony & Framework)
+- [ ] **Build-time sensor config copy (replace `init.amogus.sh` bind-mount)**: Audit `vendor/motorola/amogus*` on the build VM for overlapping filenames in `/vendor/etc/sensors/config/` vs `config-doha/`, copy `config-doha/*` directly into `$(TARGET_COPY_OUT_VENDOR)/etc/sensors/config/` at build time in `device.mk`, remove the runtime `mount --bind` from `init.amogus.sh`, and drop the `amogus-sh` `dontaudit` rules in `doha_fixes.te`.
+- [ ] **`mediacodeclist_generator` SELinux denial on `vendor_sys_video_prop` (7×)**: Expose `vendor_sys_video_prop` via `vendor_public_prop` / `system_vendor_config_prop` in `sepolicy_vndr` (cannot be granted from vendor `.te` directly because `mediacodeclist_generator` is a private coredomain).
+- [ ] **Codec2 (`QC2`) video pipeline errors**: Investigate missing `libqc2vppfilter.so` (`QC2Registry: dlopen failed`), `QC2V4l2Driver: Invalid device driver fd:-1` (90×), and `VendorCaps` platform VT/LTR/preprocess query failures (91×).
+- [ ] **KeyMint / Play Integrity / TrickyStore path**: Resolve `gmscore_app` / `priv_app` / `untrusted_app` → `hal_keymint_service` denials (7×), `keystore2: Error::Km(-10003)` (`UNIMPLEMENTED`) on attestation key generation, and missing `aidl/trickystore_cert_processor.service` (6×).
+- [ ] **Legacy vendor init & `dumpstate` polish**: Clean up `init` → `qti-testscripts:process { transition }` (2× — remove or disable unused `qti-testscripts` service), `fsck.f2fs` → `sysfs` `getattr` (2×), `aflags` / `derive_sdk` / `perfetto` `dumpstate` denials, and `lshal debug -E vendor.qti.gnss@4.3::ILocHidlGnss/gnss_vendor` unkillable hang during bugreports.
+- [ ] **Telephony & Framework cleanup**: Investigate `MotoExtTM: motoExtTelephony is null` (6×), `RilRatcheter: Same cell cannot have different RAT Families` (13×), `EmergencyNumberTracker` missing `/data/misc/emergencynumberdb/emergency_number_db`, `LineageHardwareManager` `am_wtf` (`Unable to get LineageHardwareService`) / missing `vendor.lineage.livedisplay`, `droid.launcher3: Invalid resource ID 0x00000000` (13×), and `TransitionChain` warnings (46×).
+
+## Low-Priority / Kernel 4.14 Legacy Gaps
+- [ ] **ART CMC GC (`CONFIG_USERFAULTFD`)**: Evaluate backporting/enabling `CONFIG_USERFAULTFD` on 4.14 (`ro.dalvik.vm.enable_uffd_gc` is currently `false`).
+- [ ] **4.14 cgroup / BPF gaps**: `/dev/stune/nnapi-hal` hits 4.14 schedtune cgroup cap (`No space left on device`), `uclamp` is unsupported, and `/sys/fs/bpf/dmabuf/prog_dmabufIter_iter_dmabuf` / DMA-BUF heaps are absent (15× `statsd` puller failures). Track as expected 4.14 limitations until mainline bring-up.
