@@ -43,13 +43,13 @@ index 17a02f4..5dbcf6b 100644
 @@ -43,15 +43,21 @@ PRODUCT_SYSTEM_EXT_PROPERTIES += \
  # Extra packages
  PRODUCT_PACKAGES += \
-     Sandbox \
 -    BatteryStatsViewer \
 -    GameSpace \
 -    LMOFreeform \
 -    LMOFreeformSidebar \
      OmniJaws \
      OmniStyle \
+     Sandbox \
      ThemeStore
  
 +# Optional extras: left out of the debloat variant.
