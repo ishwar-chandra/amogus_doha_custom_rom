@@ -52,7 +52,7 @@ diff --git a/rom/lineage.mk b/rom/lineage.mk
 index 1fb3410..1091469 100644
 --- a/rom/lineage.mk
 +++ b/rom/lineage.mk
-@@ -12,12 +12,31 @@
+@@ -12,12 +12,37 @@
  # See the License for the specific language governing permissions and
  # limitations under the License.
  
@@ -69,14 +69,20 @@ index 1fb3410..1091469 100644
 +# do not ship duplicate audio effect UIs.
 +PRODUCT_PACKAGES := $(filter-out AudioFX MusicFX,$(PRODUCT_PACKAGES))
 +
-+# Extra debloat packages (keeps Print*, Chrome-friendly defaults, and optional apps).
++# Extra debloat packages (keeps OmniJaws, HTMLViewer, SystemUIClocks, Etar, Seedvault, Stk).
 +ifeq ($(DEBLOAT_BUILD),1)
 +PRODUCT_PACKAGES := $(filter-out \
 +    BasicDreams \
 +    BluetoothMidiService \
 +    BookmarkProvider \
++    ColumbusService \
++    DeviceDiagnostics \
++    DynamicSystemInstallationService \
 +    EasterEgg \
++    EyeDropper \
++    FM2 \
 +    Jelly \
++    LiveWallpapersPicker \
 +    PhotoTable \
 +    Tag,$(PRODUCT_PACKAGES))
 +endif
