@@ -2,30 +2,107 @@
 
 Unofficial **crDroid 13.2 (Android 17)** build kit for the **Motorola Moto G8 Plus** (`doha`, XT2019-1/2, Snapdragon 665 / SM6125 `trinket`, 4 GB RAM / 3.5 GB usable, eMMC 5.1), maintained by **Ishwar Chandra** ([@ishwar-chandra](https://github.com/ishwar-chandra)).
 
-The device tree and vendor blobs come from the community `doha` port (Aldair402 / moto-common). This repo holds the pinned manifest, the 32-patch set that makes it build, boot, and run smoothly on Android 17 + kernel `4.14.357-openela+`, the in-repo OTA feeds (`debloat`, `vanilla`, `test`), and the GCP/TUI automation tooling.
+The device tree and vendor blobs come from the community `doha` port (Aldair402 / moto-common). This repo holds the pinned manifest, the 33-patch set that makes it build, boot, and run smoothly on Android 17 + kernel `4.14.357-openela+`, the in-repo OTA feeds (`debloat`, `vanilla`, `test`), and the interactive TUI + GCP/device automation tooling.
 
 ## Repository layout
 
 | Path | Purpose |
 | --- | --- |
 | `default.xml`, `snippets/` | crDroid 17.0 manifest + pinned `doha` projects (`snippets/doha.xml`, kernel pinned to `erofs`) + crDroid overrides (`snippets/crdroid.xml`) |
-| `patches/` | 32 project patches (`patches/<project path>.patch`) applied automatically by `build.sh` |
-| `build.sh` | Syncs sources (`--force-sync`), auto-heals interrupted clang syncs, extracts Core-only NikGapps, applies patches, and builds the ROM |
-| `tools/studio.py` | Interactive TUI + embedded utilities (`--check-patches`, `--logfmt`, `--bugreport`, `--extract-nikgapps`) |
-| `tools/cloud.sh` | GCP VM lifecycle, `debloat`-default builds (`WITH_VANILLA=1` opt-in for `vanilla`), unattended VM-side `tmux` `pipeline`, GitHub Release, OTA, and Google Drive `restic` backup/restore |
-| `tools/device.sh` | On-device ADB performance/hardening audit and smoke tests |
+| `patches/` | 33 project patches (`patches/<project path>.patch`) applied automatically by `build.sh` |
+| `build.sh` | Syncs sources (`--jobs-network` / `--jobs-checkout` split with 429 fallback), extracts Core-only NikGapps, applies patches, manages `80G` `ccache`, and builds the ROM (`BUILD_TARGET=bacon\|bootimage\|systemimage\|vendorimage`) |
+| `tools/studio.py` | Interactive multi-color TUI + embedded CLI utilities (`--gh-fetch`, `--stock-fw`, `--check-patches`, `--logfmt`, `--bugreport`, `--extract-nikgapps`) |
+| `tools/cloud.sh` | GCP VM lifecycle with 3-layer idle-billing protection (`HOURS=10`, fail-delete grace + log upload, 30m idle cron watchdog), unattended VM-side `tmux` `pipeline`, GitHub Releases fetch/publish, OTA, and Google Drive `restic` backup/restore |
+| `tools/device.sh` | Interactive fastboot/ADB flasher, device smoke checks, and ADB performance/hardening audit |
 | `ota/` | In-repo OTA JSON feeds and changelogs (`ota/debloat/`, `ota/vanilla/`, `ota/test/`) |
-| `docs/` | Step-by-step guide, optimization spec, bugreport tracker, open TODOs, and XDA post template |
+| `docs/` | Step-by-step guide, optimization spec, bugreport tracker, open TODOs, XDA template, and TUI screenshots |
 
-## Quick start
+---
 
-Launch the interactive TUI (recommended — covers VM, pipeline, build, log, OTA, Drive backup, ADB, and Git actions):
+## Interactive Studio TUI (`tools/studio.py`)
+
+`tools/studio.py` is a zero-dependency (Python 3 stdlib + `curses`) command center for the entire ROM lifecycle — Git, GCP VM, Drive cache, unattended pipeline, clean/raw build logs, GitHub Releases, one-click flashing, Lolinet stock firmware recovery, and ADB diagnostics. Everything runs **100% interactively inside the TUI** (modals + inline 80% right-pane streaming), switching to the main console only for manual VM `SSH` / `tmux` sessions.
 
 ```sh
 ./tools/studio.py
+# or
+python3 tools/studio.py
 ```
 
-Or use the CLI directly:
+### Runtime Screenshots
+
+#### 1. Main Dashboard & Multi-Color Action Menu
+Category-colored sections (`Prep & VM`, `Drive Cache`, `Ship Pipeline`, `Manual Build & Logs`, `Release & Device`), 6-step pipeline progress dots, live `Active Configuration` table, and a color-coded status bar.
+
+![amogus_doha Studio — Main Dashboard](docs/screenshots/tui-dashboard.png)
+
+#### 2. In-TUI GitHub Releases Picker (`Fetch Releases (GH)` / `Flash ROM (1-Click)`)
+Browse all published GitHub Releases (latest + all previous tags, dates, variants, sizes, and `[LOCAL]` badges) directly in a centered modal — no GCP VM or `gcloud` required.
+
+![amogus_doha Studio — GitHub Releases Picker Modal](docs/screenshots/tui-gh-releases.png)
+
+#### 3. Live Process Stream & Blinking Status Dot (`● LIVE`)
+Whenever any process runs inline, a **blinking `●` / `○` live dot** pulses in three places at once — the **top header** (`● LIVE: <process>`), the **left menu row** (`● ... LIVE`), and the **right log pane header** — with live progress bars, mouse drag-to-copy, zoom, and one-key stop (`x`).
+
+![amogus_doha Studio — Live Process Stream & Blinking Status Dot](docs/screenshots/tui-live-stream.png)
+
+#### 4. Full Fresh Install — Lolinet Stock Firmware Auto-Detect & Picker
+Auto-detects your connected Moto G8 Plus codename and country/carrier over ADB or Fastboot, pre-selects the matching official Lolinet channel (all 28 channels supported), verifies MD5 checksums from `flashfile.xml`, and flashes stock partitions while keeping the bootloader unlocked.
+
+![amogus_doha Studio — Lolinet Stock Firmware Auto-Detect & Picker](docs/screenshots/tui-stock-firmware.png)
+
+---
+
+### Full TUI Usage Guide
+
+#### Workflow Sections (Tabs `1`–`5`)
+
+| Tab | Section | Key Actions |
+| --- | --- | --- |
+| `1` | **Prep & VM** | `1. Commit & Push` (audits patches + commits + pushes), `2. GH Token Check`, `3. Create VM`, `4. Setup VM` |
+| `2` | **Drive Cache** | `5. Restore Drive`, `Backup to Drive`, `Watch Backup/Restore`, `Backup Status`, `Rclone & Drive Status`, `Reset Repo` |
+| `3` | **Ship Pipeline** | `6. Full Pipeline` (unattended VM-side build → verify → GitHub Release → OTA → Drive backup → auto-delete), `7. Resume Pipeline`, `Pipeline Logs`, `Validate Pipeline`, `Stop Pipeline` |
+| `4` | **Manual Build & Logs** | `Start Build`, `Logs (Clean)` (filtered progress/phase/errors), `Logs (Full Raw)`, `Build State`, `Verify Zips`, `Stop Build` |
+| `5` | **Release & Device** | `Fetch Releases (GH)`, `Publish Release`, `Update OTA Feed`, `Promote Test→Std`, `Flash ROM (1-Click)`, `Stock Firmware (Fresh)`, `Device Check (ADB)`, `ADB Perf Audit`, `Scan Bugreport`, `SSH into VM`, `Attach tmux`, `Delete VM` |
+
+#### One-Click Flashing & Stock Firmware Flows
+
+- **Download any release (`Fetch Releases (GH)`)**: Opens the GitHub Releases modal → pick any release (latest or previous) → pick variant (`Debloat`, `Vanilla`, or `All`) → streams resumable download + SHA-256 verification into `./gcp-out/<tag>/`.
+- **One-click ROM flash (`Flash ROM (1-Click)`)**: Same in-TUI release + variant picker → red in-TUI confirmation bar (`[y] run inline`) → auto-downloads & SHA-256 verifies (skips if already local) → flashes `boot`/`dtbo`/`vbmeta` on both slots and sideloads via `tools/device.sh flash` live in the right pane.
+- **Full fresh install (`Stock Firmware (Fresh)`)**: Auto-detects connected device country/carrier (`ro.carrier` / `ro.boot.carrier` / `fastboot getvar ro.carrier`) → selects matching official Lolinet channel (`RETIN`, `RETBR`, `RETEU`, `RETGB`, etc.) → pick Android 10 `QPIS30` build → choose **Full Fresh Flash** (MD5 verifies every image, skips `oem lock` so bootloader stays unlocked, wipes userdata & flashes `flashfile.xml`) or **Download Stock Zip Only**.
+- **Termux support**: Launching `./tools/studio.py` on Termux works natively for VM management, builds, logs, Drive backups, and browsing/downloading GitHub Releases & Lolinet stock zips. USB-only actions (`Flash ROM (1-Click)`, `Device Check (ADB)`, `ADB Perf Audit`) are cleanly guarded as desktop-only, and `Stock Firmware (Fresh)` automatically runs in download-only mode on Termux.
+
+#### Keyboard & Mouse Shortcuts
+
+| Key / Input | Action |
+| --- | --- |
+| `↑` / `↓` or `j` / `k` | Move menu selection / scroll active pane or modal |
+| `1`–`5` or `Tab` / `Shift+Tab` | Jump between sprint sections |
+| `←` / `→` or `h` / `l` | Switch tabs or focus left/right pane |
+| `/` | Live fuzzy search across all actions (`Esc` clears) |
+| `Enter` | Run selected action / pick modal item |
+| `Space` | Toggle step completion checkmark (`1`–`6`) |
+| `c` | Open **Build Configuration** drawer (or close active log pane) |
+| `z` / `f` / `w` | Zoom log pane / toggle auto-follow / toggle Clean vs. Full Raw build logs |
+| `y` / Mouse drag | Copy full log (`y`) or drag-select text in the right log pane |
+| `x` | Stop the currently running live process |
+| `g` / `v` | Cycle color theme (`Command`, `Catppuccin`, `Nord`, etc.) / workspace layout |
+| `p` `t` `s` `n` `a` `d` `r` `o` | Direct config hotkeys: Profile, Release Tag, `SKIP_SYNC`, `SYNC_JOBS`, `WITH_VANILLA`, `NO_DELETE`, `NO_RELEASE`, `NO_OTA` |
+| `?` / `q` | Show keyboard shortcuts modal / quit TUI |
+
+#### Embedded CLI Utilities (Headless / Scriptable)
+
+```sh
+python3 tools/studio.py --gh-fetch [--list] [--tag TAG] [--variant debloat|vanilla|all] [--flash]
+python3 tools/studio.py --stock-fw [--list-channels] [--channel RETIN] [--list] [--download-only] [--dry-run]
+python3 tools/studio.py --check-patches                # Audit all patches/**/*.patch hunk headers
+python3 tools/studio.py --bugreport [--area X] <zip>   # Deep Android 17 bugreport scanner
+python3 tools/studio.py --logfmt [args...]             # Build log formatter used by cloud.sh logs
+```
+
+---
+
+## CLI Quick Start
 
 ```sh
 # 1. Provision & prepare a GCP build VM (12 vCPU, 64 GB RAM, 2x 375 GB local NVMe)
@@ -42,9 +119,12 @@ tools/cloud.sh pipeline
 tools/cloud.sh pipeline-logs
 tools/cloud.sh logs          # clean formatted build log
 tools/cloud.sh logs --full   # full raw ~/build.log as-is
+
+# 5. Fetch any published build from GitHub Releases (no GCP VM needed)
+tools/cloud.sh fetch         # interactive release picker (pass FROM_VM=1 for legacy GCP SCP)
 ```
 
-For local Docker/native builds, flashing steps, GApps, Magisk, and troubleshooting, see [`docs/GUIDE.md`](docs/GUIDE.md).
+For local Docker/native builds, flashing steps, GApps, rooting (FolkPatch/APatch/KernelSU-Next), and troubleshooting, see [`docs/GUIDE.md`](docs/GUIDE.md).
 
 ## Current status
 
