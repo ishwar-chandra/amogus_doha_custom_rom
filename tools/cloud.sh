@@ -2092,7 +2092,21 @@ run() {
 }
 
 wait_build() {
-  while [ ! -f "$HOME/build.exit" ]; do sleep 30; done
+  local miss=0
+  while [ ! -f "$HOME/build.exit" ]; do
+    if ! tmux has-session -t "$SESS" 2>/dev/null; then
+      miss=$((miss + 1))
+      if [ "$miss" -ge 2 ] && [ ! -f "$HOME/build.exit" ]; then
+        echo ">>> ERROR: tmux session '$SESS' died without writing ~/build.exit!"
+        echo ">>> Last 15 lines of ~/build.log:"
+        tail -n 15 "$HOME/build.log" 2>/dev/null || true
+        return 1
+      fi
+    else
+      miss=0
+    fi
+    sleep 30
+  done
   local code
   code=$(tr -d '[:space:]' < "$HOME/build.exit")
   echo ">>> build.exit=$code ($(date -u +%H:%M))"
@@ -2299,7 +2313,7 @@ PIPELINE_SH
     fi
   fi
 
-  gcloud_ compute ssh "$VM" --command 'chmod +x "$HOME/doha-pipeline.sh"; rm -f "$HOME/doha-pipeline.log" "$HOME/pipeline.exit"; tmux kill-session -t pipeline 2>/dev/null || true; tmux new-session -d -s pipeline "$HOME/doha-pipeline.sh"; sleep 2; tmux ls; tail -n 5 "$HOME/doha-pipeline.log" 2>/dev/null || true'
+  gcloud_ compute ssh "$VM" --command 'sudo loginctl enable-linger "$USER" 2>/dev/null || true; chmod +x "$HOME/doha-pipeline.sh"; rm -f "$HOME/doha-pipeline.log" "$HOME/pipeline.exit"; tmux kill-session -t pipeline 2>/dev/null || true; tmux new-session -d -s pipeline "bash $HOME/doha-pipeline.sh"; sleep 2; tmux has-session -t pipeline 2>/dev/null || { echo "ERROR: tmux pipeline died immediately on launch!" >&2; tail -n 20 "$HOME/doha-pipeline.log" 2>/dev/null || true; exit 1; }; tmux ls; tail -n 5 "$HOME/doha-pipeline.log" 2>/dev/null || true'
   echo ""
   echo "✓ Unattended VM pipeline started in tmux 'pipeline' on $NAME (tag: ${TAG_SPEC} — auto resolves at build completion)."
   echo "  Safe to close your laptop — everything runs on the VM (log: ~/doha-pipeline.log)." ;;
@@ -2314,6 +2328,18 @@ pipeline-logs)
     exit 1 ;;
   esac
   printf -- '-- pipeline log: %s (%s KiB) --\n' "$NAME" "$((size / 1024))" >&2
+  _alive=$(gcloud_ compute ssh "$VM" --command '
+    p=$(tmux has-session -t pipeline 2>/dev/null && echo 1 || echo 0)
+    d=$(tmux has-session -t '"$SESSION"' 2>/dev/null && echo 1 || echo 0)
+    pe=$(cat "$HOME/pipeline.exit" 2>/dev/null || echo none)
+    be=$(cat "$HOME/build.exit" 2>/dev/null || echo none)
+    echo "p=$p d=$d pe=$pe be=$be"
+  ' 2>/dev/null | tr -d '\r' | tail -1 || true)
+  case "$_alive" in
+    *"p=0 d=0"*"pe=none"*)
+      printf '\n[ERROR] Pipeline and build tmux sessions are NOT running on %s (no exit file written)!\n' "$NAME" >&2
+      printf '[ERROR] The VM is idle — check ~/build.log or restart with SYNC_JOBS=4.\n\n' >&2 ;;
+  esac
   off=0
   [ "$full" = 0 ] && [ "$size" -gt 16384 ] && off=$((size - 16384))
   stream_remote_log '"$HOME/doha-pipeline.log"' "$off" 0 ;;
