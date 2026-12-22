@@ -577,6 +577,7 @@ class LogStreamer:
         self.running = False
         self.stopped = False
         self.title = ""
+        self.active_action = ""
         self.cmd_str = ""
         self.rc: int | None = None
         self.follow = True
@@ -2107,21 +2108,50 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
 
     return full
 
-def draw_welcome_box(win, y: int, x: int, w: int, st: State, total_actions: int) -> tuple[int, dict[str, tuple[int, int, int]]]:
-    """Ultra-clean single-row Claude-Code header with inline progress & quiet status dots."""
+def _live_blink() -> bool:
+    """Smooth ~2.5 Hz pulse for live-process dots (works on every terminal & Termux)."""
+    return (int(time.monotonic() * 2.5) % 2) == 0
+
+
+def _item_is_live(item: dict, streamer: LogStreamer) -> bool:
+    """Return True if this menu ACTION corresponds to the currently running inline process."""
+    if not streamer.running:
+        return False
+    lbl = item.get("label", "")
+    if not lbl:
+        return False
+    if streamer.active_action and streamer.active_action == lbl:
+        return True
+    tl = (streamer.title or "").lower()
+    ll = lbl.lower()
+    if tl and (ll == tl or ll in tl or tl in ll):
+        return True
+    return False
+
+
+def draw_welcome_box(win, y: int, x: int, w: int, st: State, total_actions: int, streamer: LogStreamer | None = None) -> tuple[int, dict[str, tuple[int, int, int]]]:
+    """Multi-color header with blinking live-process dot, progress & status indicators."""
     hdr_btns: dict[str, tuple[int, int, int]] = {}
     compact = (w < 68)
     nxt = st.next_step()
     done_n = st.core_done_count()
 
     # Row 0: Brand · branch · 6-dot progress (left) | status dots + theme/layout (right)
+    blink = _live_blink()
     cx = x
     cx += safe_put(win, y, cx, f"{ICONS['brand']} ", w, curses.color_pair(C_CORAL) | curses.A_BOLD)
     cx += safe_put(win, y, cx, "doha", max(0, w - (cx - x)), curses.color_pair(C_TEXT) | curses.A_BOLD)
     cx += safe_put(win, y, cx, " · ", max(0, w - (cx - x)), curses.color_pair(C_LINE))
-    cx += safe_put(win, y, cx, st.branch, max(0, w - (cx - x)), curses.color_pair(C_MUTED))
+    cx += safe_put(win, y, cx, st.branch, max(0, w - (cx - x)), curses.color_pair(C_PURPLE) | curses.A_BOLD)
 
-    if st.query and w >= 52:
+    if streamer is not None and streamer.running and w >= 52:
+        live_dot = "●" if blink else "○"
+        dot_attr = curses.color_pair(C_GREEN if blink else C_TEAL) | curses.A_BOLD
+        cx += safe_put(win, y, cx, "  ", max(0, w - (cx - x)), 0)
+        cx += safe_put(win, y, cx, live_dot, max(0, w - (cx - x)), dot_attr)
+        live_lbl = truncate_w(f" LIVE: {streamer.title}", max(10, min(28, w - (cx - x) - 24)))
+        cx += safe_put(win, y, cx, live_lbl, max(0, w - (cx - x)), curses.color_pair(C_GREEN) | curses.A_BOLD)
+    elif st.query and w >= 52:
         cx += safe_put(win, y, cx, f"  / {st.query}", max(0, w - (cx - x)), curses.color_pair(C_CORAL) | curses.A_BOLD)
     elif w >= 78:
         cx += safe_put(win, y, cx, "  ", max(0, w - (cx - x)), 0)
@@ -2131,22 +2161,23 @@ def draw_welcome_box(win, y: int, x: int, w: int, st: State, total_actions: int)
             is_n = (sid == nxt)
             dc = C_GREEN if is_d else (C_CORAL if is_n else C_LINE)
             cx += safe_put(win, y, cx, "●" if is_d else ("◉" if is_n else "○"), max(0, w - (cx - x)), curses.color_pair(dc))
-        nxt_txt = f" {done_n}/6" + (f" · {STEP_LABELS[nxt]}" if (nxt and w >= 106) else "")
-        cx += safe_put(win, y, cx, nxt_txt, max(0, w - (cx - x)), curses.color_pair(C_MUTED))
+        cx += safe_put(win, y, cx, f" {done_n}/6", max(0, w - (cx - x)), curses.color_pair(C_TEAL) | curses.A_BOLD)
+        if nxt and w >= 106:
+            cx += safe_put(win, y, cx, f" · {STEP_LABELS[nxt]}", max(0, w - (cx - x)), curses.color_pair(C_AMBER))
 
     right_edge = x + w
     if not compact:
         l_lbl = f"{ICONS['layout']} {st.layout_label}"
         lx = right_edge - disp_width(l_lbl)
         if lx > cx + 3:
-            safe_put(win, y, lx, l_lbl, disp_width(l_lbl), curses.color_pair(C_MUTED))
+            safe_put(win, y, lx, l_lbl, disp_width(l_lbl), curses.color_pair(C_BLUE))
             hdr_btns["layout"] = (y, lx, lx + disp_width(l_lbl) - 1)
             right_edge = lx - 2
 
     t_lbl = f"{ICONS['theme']} {st.theme_name}" if not compact else ICONS["theme"]
     tx = right_edge - disp_width(t_lbl)
     if tx > cx + 2:
-        safe_put(win, y, tx, t_lbl, disp_width(t_lbl), curses.color_pair(C_SUB))
+        safe_put(win, y, tx, t_lbl, disp_width(t_lbl), curses.color_pair(C_CORAL) | curses.A_BOLD)
         hdr_btns["theme"] = (y, tx, tx + disp_width(t_lbl) - 1)
         right_edge = tx - 2
 
@@ -2410,7 +2441,19 @@ def draw_log_pane(
     btn_total = sum(disp_width(lbl) + 1 for _, lbl, _ in btn_specs)
     right_reserve = btn_total + disp_width(badge) + 3
 
-    safe_put(win, y, x, f"● {title}", max(8, w - right_reserve), curses.color_pair(C_TEXT) | curses.A_BOLD)
+    blink = _live_blink()
+    if running:
+        ldot = "●" if blink else "○"
+        ldot_attr = curses.color_pair(C_GREEN if blink else C_TEAL) | curses.A_BOLD
+        title_attr = curses.color_pair(C_GREEN if blink else C_TEXT) | curses.A_BOLD
+    elif stopped:
+        ldot, ldot_attr, title_attr = "■", curses.color_pair(C_AMBER) | curses.A_BOLD, curses.color_pair(C_AMBER) | curses.A_BOLD
+    elif rc == 0:
+        ldot, ldot_attr, title_attr = "●", curses.color_pair(C_GREEN) | curses.A_BOLD, curses.color_pair(C_TEXT) | curses.A_BOLD
+    else:
+        ldot, ldot_attr, title_attr = "●", curses.color_pair(C_RED) | curses.A_BOLD, curses.color_pair(C_RED) | curses.A_BOLD
+    safe_put(win, y, x, f"{ldot} ", 2, ldot_attr)
+    safe_put(win, y, x + 2, title, max(6, w - right_reserve - 2), title_attr)
 
     bx = x + w - btn_total + 1
     badge_x = bx - disp_width(badge) - 2
@@ -2445,7 +2488,7 @@ def draw_log_pane(
     else:
         sub_r = f"  [{n_raw} lines]"
         sub_col = C_MUTED
-    safe_put(win, y + 1, x, sub, max(6, w - disp_width(sub_r) - 1), curses.color_pair(C_MUTED))
+    safe_put(win, y + 1, x, sub, max(6, w - disp_width(sub_r) - 1), curses.color_pair(C_BLUE))
     safe_put(win, y + 1, x + w - disp_width(sub_r), sub_r, disp_width(sub_r), curses.color_pair(sub_col))
 
     # Row 2: Live progress bar (determinate % or animated pulse while running)
@@ -2727,7 +2770,7 @@ def tui_main(stdscr) -> None:
 
             # ── 1. SPRINT TABBED DASHBOARD HEADER ─────────────────────────
             top_y = 0 if (st.layout_id == "zen" or IS_TERMUX or h < 24) else 1
-            hdr_h, hdr_btns = draw_welcome_box(stdscr, top_y, mx, uw, st, 29)
+            hdr_h, hdr_btns = draw_welcome_box(stdscr, top_y, mx, uw, st, len(selectable), streamer)
             body_y = top_y + hdr_h
 
             # ── 2. DYNAMIC LAYOUT WORKSPACE (20/80, 30/70, Stacked, Zen) ──
@@ -2793,36 +2836,58 @@ def tui_main(stdscr) -> None:
                     if item["type"] == "SPACER":
                         continue
                     elif item["type"] == "HEADER":
-                        safe_put(stdscr, ry, list_x, item["label"].upper(), list_w, curses.color_pair(C_MUTED) | curses.A_BOLD)
+                        h_meta = CAT_META.get(item.get("cat", ""), {"icon": "▸", "color": C_CORAL})
+                        h_txt = f"{h_meta['icon']} {item['label'].upper()}"
+                        safe_put(stdscr, ry, list_x, h_txt, list_w, curses.color_pair(h_meta["color"]) | curses.A_BOLD)
                     else:
                         menu_row_map[ry] = selectable.index(m_idx)
                         is_sel = (m_idx == cur_idx)
+                        is_live = _item_is_live(item, streamer)
+                        blink = _live_blink()
+                        cat_col = CAT_META.get(item.get("cat", ""), {"color": C_TEAL})["color"]
                         step_id = item.get("step")
                         is_done = bool(step_id and step_id in st.done_steps)
                         is_next = bool(step_id and step_id == st.next_step())
                         if is_sel:
-                            pfx = "▎ "
-                            if item["danger"] and not is_done:
-                                safe_put(stdscr, ry, list_x, pfx, 2, curses.color_pair(C_SEL_RED) | curses.A_BOLD)
-                                safe_put(stdscr, ry, list_x + 2, pad_w(item["label"], list_w - 2), list_w - 2, curses.color_pair(C_SEL_RED) | curses.A_BOLD)
+                            pfx = ("● " if blink else "○ ") if is_live else "▎ "
+                            pfx_attr = (
+                                curses.color_pair(C_GREEN if blink else C_TEAL) | curses.A_BOLD
+                                if is_live else
+                                (curses.color_pair(C_SEL_RED if (item["danger"] and not is_done) else C_SEL_BAR) | curses.A_BOLD)
+                            )
+                            row_attr = curses.color_pair(C_SEL_RED if (item["danger"] and not is_done) else C_SEL_BG) | curses.A_BOLD
+                            safe_put(stdscr, ry, list_x, pfx, 2, pfx_attr)
+                            if is_live and list_w >= 16:
+                                lbl_w = list_w - 7
+                                safe_put(stdscr, ry, list_x + 2, pad_w(truncate_w(item["label"], lbl_w), lbl_w), lbl_w, row_attr)
+                                safe_put(stdscr, ry, list_x + 2 + lbl_w, " LIVE", 5, curses.color_pair(C_GREEN if blink else C_TEAL) | curses.A_BOLD)
                             else:
-                                safe_put(stdscr, ry, list_x, pfx, 2, curses.color_pair(C_SEL_BAR) | curses.A_BOLD)
-                                safe_put(stdscr, ry, list_x + 2, pad_w(item["label"], list_w - 2), list_w - 2, curses.color_pair(C_SEL_BG) | curses.A_BOLD)
+                                safe_put(stdscr, ry, list_x + 2, pad_w(item["label"], list_w - 2), list_w - 2, row_attr)
                         else:
-                            if is_done:
+                            if is_live:
+                                ldot = "●" if blink else "○"
+                                lcol = C_GREEN if blink else C_TEAL
+                                safe_put(stdscr, ry, list_x, ldot, 1, curses.color_pair(lcol) | curses.A_BOLD)
+                                if list_w >= 16:
+                                    lbl_w = list_w - 7
+                                    safe_put(stdscr, ry, list_x + 2, truncate_w(item["label"], lbl_w), lbl_w, curses.color_pair(C_GREEN) | curses.A_BOLD)
+                                    safe_put(stdscr, ry, list_x + 2 + lbl_w, " LIVE", 5, curses.color_pair(lcol) | curses.A_BOLD)
+                                else:
+                                    safe_put(stdscr, ry, list_x + 2, item["label"], list_w - 3, curses.color_pair(C_GREEN) | curses.A_BOLD)
+                            elif is_done:
                                 safe_put(stdscr, ry, list_x, ICONS["done"], 1, curses.color_pair(C_GREEN) | curses.A_BOLD)
                                 safe_put(stdscr, ry, list_x + 2, item["label"], list_w - 3, curses.color_pair(C_GREEN))
                             elif is_next:
                                 safe_put(stdscr, ry, list_x, ICONS["next"], 1, curses.color_pair(C_CORAL) | curses.A_BOLD)
                                 safe_put(stdscr, ry, list_x + 2, item["label"], list_w - 3, curses.color_pair(C_TEXT) | curses.A_BOLD)
                             elif step_id:
-                                safe_put(stdscr, ry, list_x, ICONS["pending"], 1, curses.color_pair(C_RED if item["danger"] else C_MUTED))
+                                safe_put(stdscr, ry, list_x, ICONS["pending"], 1, curses.color_pair(C_RED if item["danger"] else cat_col))
                                 safe_put(stdscr, ry, list_x + 2, item["label"], list_w - 3, curses.color_pair(C_RED if item["danger"] else C_SUB))
                             elif item["danger"]:
-                                safe_put(stdscr, ry, list_x, "·", 1, curses.color_pair(C_RED))
-                                safe_put(stdscr, ry, list_x + 2, item["label"], list_w - 3, curses.color_pair(C_SUB))
+                                safe_put(stdscr, ry, list_x, "◆", 1, curses.color_pair(C_RED))
+                                safe_put(stdscr, ry, list_x + 2, item["label"], list_w - 3, curses.color_pair(C_AMBER))
                             else:
-                                safe_put(stdscr, ry, list_x, "·", 1, curses.color_pair(C_MUTED))
+                                safe_put(stdscr, ry, list_x, "•", 1, curses.color_pair(cat_col))
                                 safe_put(stdscr, ry, list_x + 2, item["label"], list_w - 3, curses.color_pair(C_SUB))
 
                 if len(menu) > left_h:
@@ -3081,15 +3146,36 @@ def tui_main(stdscr) -> None:
                     safe_put(stdscr, prompt_y, in_x + in_w - disp_width(p_right), p_right, disp_width(p_right), curses.color_pair(C_MUTED))
 
             # Quiet monochrome bottom /statusline
-            s_left = (
-                f"  {st.profile['name']} · jobs {st.sync_jobs} · {st.tag}"
-                f" · skip-sync {'on' if st.skip_sync else 'off'}"
-                f" · auto-del {'off' if st.no_delete else 'on'}"
-            )
-            s_right = f"g {st.theme_name} · v {st.layout_label} · steps {st.core_done_count()}/6  "
-            safe_put(stdscr, status_y, mx, s_left, max(8, uw - disp_width(s_right) - 2), curses.color_pair(C_MUTED))
-            if uw > disp_width(s_right) + 12:
-                safe_put(stdscr, status_y, mx + uw - disp_width(s_right), s_right, disp_width(s_right), curses.color_pair(C_MUTED))
+            s_right_parts = [
+                (f"g {st.theme_name}", C_CORAL),
+                (" · ", C_LINE),
+                (f"v {st.layout_label}", C_BLUE),
+                (" · ", C_LINE),
+                (f"steps {st.core_done_count()}/6  ", C_GREEN if st.core_done_count() == 6 else C_TEAL),
+            ]
+            s_right_w = sum(disp_width(t) for t, _ in s_right_parts)
+            s_left_parts = [
+                ("  ", C_MUTED),
+                (st.profile["name"], C_GREEN),
+                (" · ", C_LINE),
+                (f"jobs {st.sync_jobs}", C_BLUE),
+                (" · ", C_LINE),
+                (st.tag, C_PURPLE),
+                (" · ", C_LINE),
+                (f"skip-sync {'on' if st.skip_sync else 'off'}", C_AMBER if st.skip_sync else C_MUTED),
+                (" · ", C_LINE),
+                (f"auto-del {'off' if st.no_delete else 'on'}", C_AMBER if st.no_delete else C_GREEN),
+            ]
+            sx = mx
+            max_sx = mx + max(8, uw - s_right_w - 2)
+            for txt_s, col_s in s_left_parts:
+                if sx >= max_sx:
+                    break
+                sx += safe_put(stdscr, status_y, sx, txt_s, max_sx - sx, curses.color_pair(col_s))
+            if uw > s_right_w + 12:
+                rx = mx + uw - s_right_w
+                for txt_s, col_s in s_right_parts:
+                    rx += safe_put(stdscr, status_y, rx, txt_s, max(0, mx + uw - rx), curses.color_pair(col_s))
 
             if pending_picker is not None:
                 draw_picker_modal(stdscr, h, w, pending_picker)
@@ -3229,7 +3315,10 @@ def tui_main(stdscr) -> None:
             if pending_confirm is not None:
                 if key in (ord("y"), ord("Y")):
                     fn_run = pending_confirm["fn"]
+                    act_lbl = pending_confirm.get("action_label", "")
                     pending_confirm = None
+                    if act_lbl:
+                        streamer.active_action = act_lbl
                     fn_run()
                     focus = "right"
                 elif key in (ord("n"), ord("N"), 27):
@@ -3594,8 +3683,9 @@ def tui_main(stdscr) -> None:
                     inp = cur_item["input"]
                     pending_input = {"label": inp["label"], "value": inp.get("default", ""), "on_submit": inp["on_submit"], "focus_right": True}
                 elif cur_item.get("confirm"):
-                    pending_confirm = {"prompt": cur_item["confirm"], "fn": cur_item["fn"]}
+                    pending_confirm = {"prompt": cur_item["confirm"], "fn": cur_item["fn"], "action_label": cur_item.get("label", "")}
                 elif cur_item.get("inline"):
+                    streamer.active_action = cur_item.get("label", "")
                     cur_item["fn"]()
                     focus = "right"
                 else:
