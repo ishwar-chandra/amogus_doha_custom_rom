@@ -79,12 +79,6 @@ PROFILES = [
         "flag": "--release",
         "env": {"OTA_CHANNEL": "vanilla", "VANILLA": "1", "DEBLOAT": "0"},
     },
-    {
-        "name": "Test (userdebug)",
-        "detail": "userdebug · ota/test · rebuilds 100k+ targets vs user!",
-        "flag": "--test",
-        "env": {"OTA_CHANNEL": "test", "DEBLOAT": "1"},
-    },
 ]
 
 # Semantic Color Psychology Palette (each hue carries ONE clear meaning)
@@ -1016,7 +1010,6 @@ class State:
         self.no_release = False
         self.no_ota = False
         self.no_delete = (self.branch == "erofs")
-        self.only_variant = ""
         self.with_vanilla = False
         self.query = ""
         self.filtering = False
@@ -1053,7 +1046,7 @@ class State:
         return (
             self.profile_idx, self.sync_jobs, self.skip_sync, self.branch,
             self.tag, self.no_release, self.no_ota, self.no_delete,
-            self.only_variant, self.with_vanilla, self.query, self.tab_idx, frozenset(self.done_steps),
+            self.with_vanilla, self.query, self.tab_idx, frozenset(self.done_steps),
         )
 
     def mark_done(self, step_id: str) -> None:
@@ -1130,8 +1123,6 @@ class State:
             env["NO_DELETE"] = "1"
         if self.with_vanilla:
             env["WITH_VANILLA"] = "1"
-        if self.only_variant:
-            env["ONLY_VARIANT"] = self.only_variant
         return env
 
     def finish_env(self) -> dict:
@@ -1325,16 +1316,6 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         if dry:
             argv.append("--dry-run")
         streamer.start(f"Update OTA ({tag})", argv, extra_env=b_env)
-
-    def _run_promote(raw: str) -> None:
-        parts = raw.strip().split()
-        if not parts:
-            return
-        tag = parts[0]
-        argv = ["tools/cloud.sh", "promote", tag]
-        if "--dry-run" in parts:
-            argv.append("--dry-run")
-        streamer.start(f"Promote OTA ({tag})", argv)
 
     def _run_bugreport(raw: str) -> None:
         parts = shlex.split(raw.strip()) if raw.strip() else []
@@ -1767,7 +1748,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cmd": fmt_cmd(["tools/cloud.sh", "pipeline"], p_env),
             "danger": True,
             "inline": True,
-            "confirm": f"FRESH Full Pipeline ({st.only_variant or ('debloat + vanilla' if st.with_vanilla else 'debloat only')}) WIPES /mnt/build/zips/*! Launch for '{st.tag}' ({'keep VM' if st.no_delete else 'auto-delete VM'})?",
+            "confirm": f"FRESH Full Pipeline ({'debloat + vanilla' if st.with_vanilla else 'debloat only'}) WIPES /mnt/build/zips/*! Launch for '{st.tag}' ({'keep VM' if st.no_delete else 'auto-delete VM'})?",
             "fn": lambda: streamer.start(
                 "Full Pipeline (VM)",
                 ["tools/cloud.sh", "pipeline"],
@@ -1839,13 +1820,9 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "type": "ACTION",
             "cat": "BUILD",
             "label": "Start Build",
-            "desc": "Pulls latest pushed commits on the VM, syncs sources, applies all 32 patches, and launches crDroid build in tmux 'doha'.",
-            "warn": (
-                "USERDEBUG WARNING: Test profile builds userdebug! Running Full Pipeline (user) afterward invalidates ~100k+ Java/Kotlin/SEPolicy targets (+1.5-2h). Switch [p] to 'Release Debloat' or run '6. Full Pipeline' directly."
-                if st.profile["flag"] == "--test" else
-                "REUSE TIP: Builds VARIANT=user and saves ~/build.prop.<variant>. When done, run 'Resume Pipeline' (NOT fresh Full Pipeline) so Stage 1 is reused in seconds."
-            ),
-            "warn_level": "danger" if st.profile["flag"] == "--test" else "caution",
+            "desc": "Pulls latest pushed commits on the VM, syncs sources, applies all 33 patches, and launches crDroid build in tmux 'doha'.",
+            "warn": "REUSE TIP: Builds VARIANT=user and saves ~/build.prop.<variant>. When done, run 'Resume Pipeline' (NOT fresh Full Pipeline) so Stage 1 is reused in seconds.",
+            "warn_level": "caution",
             "tip": "Streams launch output directly in the right pane without switching screens.",
             "cmd": fmt_cmd(["tools/cloud.sh", st.profile["flag"], "build"], b_env),
             "danger": False,
@@ -1951,18 +1928,6 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         },
         {
             "type": "ACTION",
-            "cat": "PIPELINE",
-            "label": "Promote Test→Std",
-            "desc": "Copies the tested ota/test/doha.json entry into ota/debloat/doha.json without rebuilding.",
-            "tip": "Remove --dry-run to push to GitHub. Streams inline.",
-            "cmd": f"tools/cloud.sh promote {shlex.quote(st.tag)} [--dry-run]",
-            "danger": False,
-            "inline": True,
-            "input": {"label": "Promote tag [--dry-run]", "default": f"{st.tag} --dry-run", "on_submit": _run_promote},
-            "fn": lambda: None,
-        },
-        {
-            "type": "ACTION",
             "cat": "VM",
             "label": "SSH into VM",
             "desc": "Opens an interactive SSH terminal on the GCP build VM.",
@@ -1971,17 +1936,6 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "danger": False,
             "inline": False,
             "fn": lambda: run_cmd(["tools/cloud.sh", "ssh"], pause=False),
-        },
-        {
-            "type": "ACTION",
-            "cat": "VM",
-            "label": "Attach tmux",
-            "desc": "Attaches directly to the live 'doha' tmux session on the VM.",
-            "tip": "Opens VM tmux (press Ctrl-B then D to detach back to TUI).",
-            "cmd": fmt_cmd(["tools/cloud.sh", "att"]),
-            "danger": False,
-            "inline": False,
-            "fn": lambda: run_cmd(["tools/cloud.sh", "att"], pause=False),
         },
         {
             "type": "ACTION",
@@ -2229,10 +2183,7 @@ def _draw_modal_frame(win, h: int, w: int, mw: int, mh: int, title: str, subtitl
 
 def _config_modal_items(st: State) -> list[tuple[str, str, str, str]]:
     """Return (key_hint, label, value, tone) rows for the [c] Config Drawer."""
-    variants = (
-        f"{st.only_variant} only" if st.only_variant
-        else ("debloat + vanilla" if st.with_vanilla else "debloat only")
-    )
+    variants = "debloat + vanilla" if st.with_vanilla else "debloat only"
     return [
         ("p", "Build Profile", st.profile["name"], "text"),
         ("t", "Release Tag", "auto (build date)" if st.tag == "auto" else st.tag, "text"),
@@ -2299,7 +2250,7 @@ def draw_help_modal(win, h: int, w: int) -> None:
                 break
             safe_put(win, ry, cx, pad_w(k_txt, 11), 11, curses.color_pair(C_TEXT) | curses.A_BOLD)
             safe_put(win, ry, cx + 12, desc, max(6, col_w - 12), curses.color_pair(C_SUB))
-    safe_put(win, my + mh - 2, mx + 2, "Direct config hotkeys also work anywhere: p t s n a w d r o", mw - 4, curses.color_pair(C_MUTED))
+    safe_put(win, my + mh - 2, mx + 2, "Direct config hotkeys also work anywhere: p t s n a d r o", mw - 4, curses.color_pair(C_MUTED))
 
 
 def draw_picker_pane(win, y: int, x: int, h: int, w: int, picker: dict) -> None:
@@ -2975,8 +2926,6 @@ def tui_main(stdscr) -> None:
                 meta_parts = [cat_key.lower(), st.branch, st.profile["name"]]
                 if st.with_vanilla:
                     meta_parts.append("+vanilla")
-                if st.only_variant:
-                    meta_parts.append(f"{st.only_variant} only")
                 if cat_key == "BACKUP" and st.rclone_state != "ok":
                     meta_parts.append("rclone setup needed")
                 g_rows.append((" · ".join(meta_parts), curses.color_pair(C_MUTED)))
@@ -3072,7 +3021,7 @@ def tui_main(stdscr) -> None:
                     ["Release Tag", "auto (completion date)" if st.tag == "auto" else st.tag, "[t] override tag"],
                     ["Sync", "SKIP_SYNC=1" if st.skip_sync else f"SYNC_JOBS={st.sync_jobs}", "[s] skip · [n] jobs"],
                     ["VM Policy", "Keep (NO_DELETE=1)" if st.no_delete else "Auto-delete after pipeline", "[d] toggle NO_DELETE"],
-                    ["Variants", (f"{st.only_variant} only (test)" if st.only_variant else ("debloat + vanilla (WITH_VANILLA=1)" if st.with_vanilla else "debloat only (vanilla OFF)")), "[a] vanilla · [w] single"],
+                    ["Variants", ("debloat + vanilla (WITH_VANILLA=1)" if st.with_vanilla else "debloat only (vanilla OFF)"), "[a] toggle vanilla"],
                     ["Rclone / Drive", "configured (gdrive:)" if st.rclone_state == "ok" else ("installed, not configured" if st.rclone_state == "unconfigured" else "not installed"), "click ● rclone"],
                     ["Theme / Layout", f"{st.theme_name} · {st.layout_label}", "[g] theme · [v] layout"],
                     ["Pipeline Steps", f"{st.core_done_count()}/6 complete", "Next: " + (STEP_LABELS[st.next_step()] if st.next_step() else "All done")],
@@ -3353,14 +3302,7 @@ def tui_main(stdscr) -> None:
                                 st.sync_jobs = v
                         pending_input = {"label": "SYNC_JOBS", "value": st.sync_jobs, "on_submit": _set_jobs_m, "focus_right": False}
                     elif cfg_sel == 4:
-                        if st.only_variant:
-                            st.only_variant = ""
-                            st.with_vanilla = False
-                        elif not st.with_vanilla:
-                            st.with_vanilla = True
-                        else:
-                            st.with_vanilla = False
-                            st.only_variant = "debloat"
+                        st.with_vanilla = not st.with_vanilla
                     elif cfg_sel == 5:
                         st.no_delete = not st.no_delete
                     elif cfg_sel == 6:
@@ -3704,14 +3646,8 @@ def tui_main(stdscr) -> None:
                         guide_scroll = 9999
                 elif selectable:
                     sel_pos = len(selectable) - 1
-            elif key in (ord("b"), ord("B")):
-                st.branch = "erofs"
             elif key in (ord("a"), ord("A")):
                 st.with_vanilla = not st.with_vanilla
-            elif key in (ord("w"), ord("W")):
-                opts = ("", "debloat", "vanilla")
-                idx = opts.index(st.only_variant) if st.only_variant in opts else 0
-                st.only_variant = opts[(idx + 1) % len(opts)]
             elif key in (ord("p"), ord("P")):
                 st.profile_idx = (st.profile_idx + 1) % len(PROFILES)
             elif key in (ord("s"), ord("S")):
