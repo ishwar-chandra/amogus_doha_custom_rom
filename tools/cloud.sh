@@ -745,7 +745,7 @@ cmd_drive_backup() (
 #                    (rclone's built-in client is deprecated)
 #   BACKUP_WAIT=1    wait for tmux doha/publish to finish cleanly before uploading
 #   FULL_TREE=1      snapshot all of src/, not only src/.repo
-#   NAME/PROJECT/ZONE  VM to use (default: crdroid-build / customrom-514215 / asia-south1-a)
+#   NAME/PROJECT/ZONE  VM to use (default: crdroid-build / customrom-514215 / us-central1-a)
 #
 # Restoring needs the VM created and set up first:
 #   tools/cloud.sh create && tools/cloud.sh setup
@@ -753,7 +753,7 @@ cmd_drive_backup() (
 set -euo pipefail
 
 PROJECT=${PROJECT:-customrom-514215}
-ZONE=${ZONE:-asia-south1-a}
+ZONE=${ZONE:-us-central1-a}
 NAME=${NAME:-crdroid-build}
 SESSION=doha
 RCLONE_CONF=${RCLONE_CONF:-$HOME/.config/rclone/rclone.conf}
@@ -1973,7 +1973,7 @@ case "${1:-}" in
   create|build-both|validate|backup-auth|rclone-status|backup|restore|backup-status|backup-watch|backup-reset|-h|--help|help|'')
     # create/build-both may run on a fresh project, so default name and zone.
     NAME=${NAME:-crdroid-build}
-    ZONE=${ZONE:-asia-south1-a} ;;
+    ZONE=${ZONE:-us-central1-a} ;;
 esac
 
 case "${1:-}" in
