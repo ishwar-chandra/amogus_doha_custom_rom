@@ -208,3 +208,44 @@ index fbb2b3c..fba9521 100644
      </hal>
 -    <kernel target-level="5"/>
  </manifest>
+diff --git a/common-prop.mk b/common-prop.mk
+index b3919a8..6b72e6f 100644
+--- a/common-prop.mk
++++ b/common-prop.mk
+@@ -159,9 +159,7 @@ PRODUCT_VENDOR_PROPERTIES += \
+     ro.recovery.usb.adb.pid=2E81 \
+     ro.recovery.usb.fastboot.pid=2E81
+ 
+-# RIL
+-PRODUCT_PROPERTY_OVERRIDES += \
+-    ril.subscription.types=NV,RUIM
++# RIL (GSM/LTE DSDS — omit legacy CDMA NV,RUIM subscription type)
+ 
+ ## Enable advanced power saving for data connectivity
+ PRODUCT_PROPERTY_OVERRIDES += \
+@@ -187,7 +185,13 @@ PRODUCT_PROPERTY_OVERRIDES += \
+     persist.vendor.radio.unicode_op_names=true \
+     persist.vendor.radio.sib16_support=1 \
+     persist.vendor.radio.oem_socket=true \
+-    persist.vendor.radio.msgtunnel.start=true
++    persist.vendor.radio.msgtunnel.start=true \
++    persist.vendor.radio.rat_on=combine \
++    persist.vendor.radio.data_ltd_sys_ind=1 \
++    persist.vendor.radio.data_con_rprt=1 \
++    persist.vendor.radio.force_on_dc=true \
++    persist.vendor.radio.hw_mbn_update=1 \
++    persist.vendor.radio.sw_mbn_update=1
+ 
+ ## Platform specific default properties
+ PRODUCT_PROPERTY_OVERRIDES += \
+@@ -209,8 +213,9 @@ PRODUCT_PROPERTY_OVERRIDES += \
+ PRODUCT_PRODUCT_PROPERTIES += \
+     masterclear.allow_retain_esim_profiles_after_fdr=true
+ 
+-## VoLTE / VT / WFC
++## VoLTE / VT / WFC (Dual-VoLTE / multi-sub IMS on any SIM slot)
+ PRODUCT_PROPERTY_OVERRIDES += \
++    persist.dbg.ims_volte_enable=1 \
+     persist.dbg.volte_avail_ovr=1 \
+     persist.dbg.vt_avail_ovr=1  \
+     persist.dbg.wfc_avail_ovr=1
