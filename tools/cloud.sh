@@ -358,7 +358,7 @@ gcloud_() {
     done
     local g_extra=()
     if [ -n "$cmd" ]; then
-      g_extra+=(--quiet --ssh-flag="-o BatchMode=yes")
+      g_extra+=(--quiet --ssh-flag="-o BatchMode=yes" --ssh-flag="-o StrictHostKeyChecking=accept-new")
     fi
     rc=0
     gcloud compute ssh "${pre[@]}" --project "$PROJECT" --zone "$ZONE" \
@@ -567,8 +567,9 @@ resolve_instance() {
   IFS=$'\t' read -r r_name r_zone r_ip r_vuser <<< "$rows"
   NAME=$r_name
   ZONE=$r_zone
-  [ -n "$r_ip" ] && VM_IP=$r_ip
-  [ -n "$r_vuser" ] && VUSER=${VUSER:-$r_vuser}
+  if [ -n "${r_ip:-}" ]; then VM_IP=$r_ip; fi
+  if [ -n "${r_vuser:-}" ]; then VUSER=${VUSER:-$r_vuser}; fi
+  return 0
 }
 
 resolve_vuser() {
