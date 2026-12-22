@@ -29,3 +29,18 @@ delta 74
 zcmdn8+i=Tn!wog5lMgU*OrDauWby%afyp|I9L)}C?G9;-K+FWh%s|Wn#H>Kf2E^<@
 R%mKulK+Lt>A&tA_I{+zE8ifD=
 
+diff --git a/proprietary/vendor/etc/init/imsrcsd.rc b/proprietary/vendor/etc/init/imsrcsd.rc
+--- a/proprietary/vendor/etc/init/imsrcsd.rc
++++ b/proprietary/vendor/etc/init/imsrcsd.rc
+@@ -2,7 +2,11 @@
+ # All Rights Reserved.
+ # Confidential and Proprietary - Qualcomm Technologies, Inc.
+ #
++# Disabled on Android 17: legacy lib-imsrcs-v2.so triggers libutils RefBase
++# double-ownership SIGABRT (32x crash loop). VoLTE/VoWiFi use imsqmidaemon +
++# imsdatadaemon, and Google Messages uses Jibe RCS without imsrcsd.
+ service vendor.imsrcsservice /vendor/bin/imsrcsd
+     class main
+     user radio
+     group radio vendor_qti_diag log inet wakelock
++    disabled
