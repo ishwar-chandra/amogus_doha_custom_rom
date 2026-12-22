@@ -9,19 +9,20 @@
   `waitpid(..., WNOHANG)` polling fallback on `ENOSYS`).
 - [x] **Wi-Fi `power_profile.xml` audit** — verified `doha_overlay/res/xml/power_profile.xml`
   values (`wifi.on=0.597`, `wifi.active=41.623`, `wifi.scan=65.088`) are already realistic.
+- [x] **Widevine L1 `CONFIG_QCOM_SMCINVOKE=y`** — enabled in `patches/kernel/motorola/msm-4.14.patch`
+  (`arch/arm64/configs/vendor/amogus_defconfig`) so `/dev/smcinvoke` is available for `WVCdm` L1.
+- [x] **Rejected Vendor Props** — moved `bluetooth.profile.tbs.server.enabled`,
+  `bluetooth.profile.vc.server.enabled`, `ril.subscription.types`,
+  `persist.demo.hdmirotationlock`, and `persist.data.qmi.adb_logmask` into
+  `PRODUCT_PRODUCT_PROPERTIES` in `patches/device/motorola/amogus_doha.patch` (`device.mk`);
+  `persist.debug.wfd.enable=1` is already in `PRODUCT_PROPERTY_OVERRIDES`; dropped typo `ro.lmk.threshold_decay`.
 
 ## Still Optional / Pending
-### 1. Sensor Config Build-Time Copy & Rejected Vendor Props (Cosmetic)
-- Copy `/vendor/etc/sensors/config-doha/*` into `$(TARGET_COPY_OUT_VENDOR)/etc/sensors/config/`
-  at build time in `device/motorola/amogus_doha/device.mk` and remove the runtime
-  `mount --bind` in `device/motorola/amogus/rootdir/vendor/bin/init.amogus.sh`
-  (avoids granting `sys_admin` to `amogus-sh`, which violates AOSP `neverallow`).
-- Move these 5 rejected vendor props out of `device/motorola/common/common-prop.mk`
-  (plus `persist.demo.hdmirotationlock`) into `PRODUCT_SYSTEM_PROPERTIES` or
-  `PRODUCT_PRODUCT_PROPERTIES`:
-  - `bluetooth.profile.tbs.server.enabled`
-  - `bluetooth.profile.vc.server.enabled`
-  - `ro.lmk.threshold_decay`
-  - `ril.subscription.types`
-  - `persist.data.qmi.adb_logmask`
-  - `persist.demo.hdmirotationlock`
+### 1. Sensor Config Build-Time Copy (Cosmetic)
+- Audit `vendor/motorola/amogus*` on the build VM for duplicate filenames in
+  `/vendor/etc/sensors/config/`, then copy `/vendor/etc/sensors/config-doha/*` into
+  `$(TARGET_COPY_OUT_VENDOR)/etc/sensors/config/` at build time in
+  `device/motorola/amogus_doha/device.mk`, remove the runtime `mount --bind` in
+  `device/motorola/amogus/rootdir/vendor/bin/init.amogus.sh`, and drop the `amogus-sh`
+  `dontaudit` lines in `sepolicy/vendor/doha_fixes.te`.
+- See [`docs/TODO.md`](TODO.md) for the full list of remaining bugs tracked from the 2026-12-21 bugreport deep scan.
