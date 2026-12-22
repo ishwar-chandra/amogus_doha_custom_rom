@@ -842,7 +842,9 @@ if [ "$FULL_TREE" = 1 ]; then
 else
   paths=("$BUILD/src/.repo" "$CACHE/ccache")
 fi
-RESTIC_PROGRESS_FPS=0.5 restic backup --json --tag doha --one-file-system "${paths[@]}" 2>&1 \
+RESTIC_PACK_OPT=""
+restic --help 2>&1 | grep -q -- '--pack-size' && RESTIC_PACK_OPT="--pack-size 64"
+RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=16 -o rclone.args="serve restic --stdio --drive-chunk-size 128M --buffer-size 64M" $RESTIC_PACK_OPT backup --json --tag doha --one-file-system "${paths[@]}" 2>&1 \
   | python3 -u -c '
 import json, sys, time
 def fmt_b(b):
@@ -941,7 +943,7 @@ snap=$(restic snapshots --tag doha --latest 1 --json | sed -n 's/.*"short_id":"\
 echo "restoring snapshot $snap..."
 RESTIC_JSON=""
 restic restore --help 2>&1 | grep -q -- '--json' && RESTIC_JSON="--json"
-RESTIC_PROGRESS_FPS=0.5 restic restore "$snap" --target / $RESTIC_JSON 2>&1 \
+RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=16 -o rclone.args="serve restic --stdio --drive-chunk-size 128M --buffer-size 64M" restore "$snap" --target / $RESTIC_JSON 2>&1 \
   | python3 -u -c '
 import json, sys, time
 def fmt_b(b):
@@ -2215,7 +2217,9 @@ if [ "$DO_BACKUP" = 1 ]; then
   esac
   [ -d "$HOME/.cache/restic" ] && sudo chown -R "$(id -un):$(id -gn)" "$HOME/.cache/restic" 2>/dev/null || true
   restic snapshots --no-lock >/dev/null 2>&1 || restic init || fail "restic init failed"
-  RESTIC_PROGRESS_FPS=0.5 restic backup --json --tag doha --one-file-system "$BUILD/src/.repo" "$CACHE/ccache" 2>&1 \
+  RESTIC_PACK_OPT=""
+  restic --help 2>&1 | grep -q -- '--pack-size' && RESTIC_PACK_OPT="--pack-size 64"
+  RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=16 -o rclone.args="serve restic --stdio --drive-chunk-size 128M --buffer-size 64M" $RESTIC_PACK_OPT backup --json --tag doha --one-file-system "$BUILD/src/.repo" "$CACHE/ccache" 2>&1 \
     | python3 -u -c '
 import json, sys, time
 def fmt_b(b):
