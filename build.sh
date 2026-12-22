@@ -477,6 +477,162 @@ if [ "$DEV_BUILD" = 1 ]; then
          PRODUCT_MINIMIZE_JAVA_DEBUG_INFO=true
 fi
 
+# Optional build-time bootanimation footer stamp (keeps crDroid's official animation
+# intact and adds maintainer name + GitHub profile cleanly at the bottom of each frame).
+# Idempotent via .orig backup; skips gracefully if Pillow or archive is unavailable.
+if [ "${STAMP_BOOTANIM:-1}" = 1 ]; then
+  if ! python3 -c "import PIL" 2>/dev/null; then
+    if command -v apt-get >/dev/null 2>&1; then
+      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-pil fonts-dejavu-core >/dev/null 2>&1 || true
+    fi
+  fi
+  if python3 -c "import PIL" 2>/dev/null; then
+    python3 - "$SRC" "${BOOTANIM_LINE1:-Maintained by Ishwar Chandra}" "${BOOTANIM_LINE2:-github.com/ishwar-chandra}" <<'BOOTANIM_PY' || echo "build.sh: bootanimation stamp skipped (non-fatal)"
+import io, os, shutil, sys, tarfile, zipfile
+from pathlib import Path
+from PIL import Image, ImageDraw, ImageFont
+
+src_root = Path(sys.argv[1])
+line1 = sys.argv[2]
+line2 = sys.argv[3]
+
+FONT_BOLD_CANDS = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+]
+FONT_REG_CANDS = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+]
+
+def load_font(cands, size):
+    for c in cands:
+        if os.path.isfile(c):
+            try:
+                return ImageFont.truetype(c, size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+def stamp_image_bytes(data: bytes, name: str) -> bytes:
+    im = Image.open(io.BytesIO(data))
+    orig_fmt = im.format or ("PNG" if name.lower().endswith(".png") else "JPEG")
+    orig_mode = im.mode
+    w, h = im.size
+    if w < 180 or h < 180:
+        return data
+    work = im.convert("RGBA")
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    # Scale typography cleanly to frame width (works for both 1080x1080 square and 1080x2280 portrait)
+    s1 = max(14, int(round(w * 0.030)))
+    s2 = max(12, int(round(w * 0.023)))
+    f1 = load_font(FONT_BOLD_CANDS, s1)
+    f2 = load_font(FONT_REG_CANDS, s2)
+
+    w1 = draw.textlength(line1, font=f1)
+    w2 = draw.textlength(line2, font=f2)
+    bottom_pad = max(24, int(round(h * 0.055)))
+    gap = max(6, int(round(s1 * 0.35)))
+    y2 = h - bottom_pad - s2
+    y1 = y2 - gap - s1
+    x1 = (w - w1) / 2.0
+    x2 = (w - w2) / 2.0
+
+    # Subtle dark shadow for contrast + crisp soft white/silver caption
+    for dx, dy in ((1, 1), (0, 2)):
+        draw.text((x1 + dx, y1 + dy), line1, font=f1, fill=(0, 0, 0, 170))
+        draw.text((x2 + dx, y2 + dy), line2, font=f2, fill=(0, 0, 0, 160))
+    draw.text((x1, y1), line1, font=f1, fill=(235, 240, 248, 235))
+    draw.text((x2, y2), line2, font=f2, fill=(155, 185, 215, 220))
+
+    out_im = Image.alpha_composite(work, overlay)
+    if orig_fmt.upper() in ("JPEG", "JPG") or orig_mode == "RGB":
+        out_im = out_im.convert("RGB")
+    elif orig_mode != "RGBA":
+        out_im = out_im.convert(orig_mode)
+    buf = io.BytesIO()
+    if orig_fmt.upper() in ("JPEG", "JPG"):
+        out_im.save(buf, format="JPEG", quality=92)
+    else:
+        out_im.save(buf, format="PNG")
+    return buf.getvalue()
+
+def process_zip(path: Path) -> int:
+    orig = path.with_name(path.name + ".doha-orig")
+    if not orig.is_file():
+        shutil.copy2(path, orig)
+    tmp = path.with_name(path.name + ".tmp")
+    count = 0
+    with zipfile.ZipFile(orig, "r") as zin, zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED) as zout:
+        for info in zin.infolist():
+            raw = zin.read(info.filename)
+            if not info.is_dir() and info.filename.lower().endswith((".png", ".jpg", ".jpeg")):
+                raw = stamp_image_bytes(raw, info.filename)
+                count += 1
+            zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+            zi.compress_type = zipfile.ZIP_STORED
+            zi.external_attr = info.external_attr
+            zout.writestr(zi, raw)
+    tmp.replace(path)
+    return count
+
+def process_tar(path: Path) -> int:
+    orig = path.with_name(path.name + ".doha-orig")
+    if not orig.is_file():
+        shutil.copy2(path, orig)
+    tmp = path.with_name(path.name + ".tmp")
+    mode_w = "w:gz" if path.name.endswith((".tar.gz", ".tgz")) else "w"
+    count = 0
+    with tarfile.open(orig, "r:*") as tin, tarfile.open(tmp, mode_w) as tout:
+        for m in tin.getmembers():
+            if m.isfile():
+                raw = tin.extractfile(m).read()
+                if m.name.lower().endswith((".png", ".jpg", ".jpeg")):
+                    raw = stamp_image_bytes(raw, m.name)
+                    count += 1
+                ti = tarfile.TarInfo(m.name)
+                ti.size = len(raw)
+                ti.mode = m.mode
+                ti.mtime = m.mtime
+                tout.addfile(ti, io.BytesIO(raw))
+            else:
+                tout.addfile(m)
+    tmp.replace(path)
+    return count
+
+search_dirs = [
+    src_root / "vendor" / "lineage" / "bootanimation",
+    src_root / "vendor" / "crdroid" / "bootanimation",
+]
+targets = []
+for d in search_dirs:
+    if not d.is_dir():
+        continue
+    for p in sorted(d.iterdir()):
+        if not p.is_file() or p.name.endswith(".doha-orig"):
+            continue
+        low = p.name.lower()
+        if low.endswith((".tar", ".tar.gz", ".tgz")) and "bootanimation" in low:
+            targets.append(("tar", p))
+        elif low.endswith(".zip") and ("1080" in low or low == "bootanimation.zip"):
+            targets.append(("zip", p))
+
+if not targets:
+    print("build.sh: no crDroid bootanimation archive found to stamp; skipping")
+else:
+    for kind, p in targets:
+        n = process_tar(p) if kind == "tar" else process_zip(p)
+        print(f"build.sh: stamped {n} bootanimation frame(s) in {p.relative_to(src_root)} ('{line1}' / '{line2}')")
+BOOTANIM_PY
+  fi
+fi
+
 # envsetup.sh, breakfast and mka aren't errexit/nounset-clean, so check
 # their results by hand.
 set +eu
