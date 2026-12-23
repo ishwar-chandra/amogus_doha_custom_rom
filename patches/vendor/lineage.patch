@@ -1,3 +1,19 @@
+diff --git a/config/common.mk b/config/common.mk
+--- a/config/common.mk
++++ b/config/common.mk
+@@ -141,8 +141,11 @@ endif
+ # Lineage packages
+ ifeq ($(PRODUCT_IS_ATV),)
+ PRODUCT_PACKAGES += \
+-    ExactCalculator \
++    ExactCalculator
++ifneq ($(DEBLOAT_BUILD),1)
++PRODUCT_PACKAGES += \
+     Jelly
+ endif
++endif
+ 
+ ifeq ($(PRODUCT_IS_AUTOMOTIVE),)
 diff --git a/config/common_mobile.mk b/config/common_mobile.mk
 index 6dac632..b09f850 100644
 --- a/config/common_mobile.mk
