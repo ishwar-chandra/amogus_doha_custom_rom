@@ -145,6 +145,12 @@ SSD_COUNT=${SSD_COUNT:-2}
 DISK_MODE=${DISK_MODE:-local}
 DATA_DISK_GB=${DATA_DISK_GB:-400}
 DATA_DISK_TYPE=${DATA_DISK_TYPE:-pd-ssd}
+# SPOT=1 : GCP Spot VM (~65-80% cheaper than on-demand). With DISK_MODE=pd,
+# preemption STOPs the VM keeping the data disk intact; with DISK_MODE=local,
+# GCP requires DELETE on termination.
+SPOT=${SPOT:-0}
+case $SPOT in 0|1) ;; *) echo "SPOT must be 0 or 1" >&2; exit 1 ;; esac
+export SPOT
 SYNC_MACHINE=${SYNC_MACHINE:-$MACHINE}
 DISK=${DISK:-50GB}
 DISK_TYPE=${DISK_TYPE:-pd-standard}
@@ -2081,7 +2087,16 @@ case "${1:-}" in
 create)
   ssh_mux_close
   extra=()
-  [ "$HOURS" != 0 ] && extra=(--max-run-duration="$((HOURS * 3600))s" --instance-termination-action=DELETE)
+  term_action=DELETE
+  if [ "$SPOT" = 1 ]; then
+    extra+=(--provisioning-model=SPOT)
+    [ "$DISK_MODE" = pd ] && term_action=STOP
+  fi
+  if [ "$HOURS" != 0 ]; then
+    extra+=(--max-run-duration="$((HOURS * 3600))s" --instance-termination-action="$term_action")
+  elif [ "$SPOT" = 1 ]; then
+    extra+=(--instance-termination-action="$term_action")
+  fi
   case "${SSD_COUNT:-0}" in
     0|2|4|8|16|24) ;;
     *) echo "SSD_COUNT=${SSD_COUNT:-0} is not allowed: GCP takes 0, 2, 4, 8, 16 or 24 local SSDs." >&2
