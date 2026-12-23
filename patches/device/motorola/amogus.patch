@@ -208,7 +208,7 @@ index 879062c..68119e6 100644
  
  service vendor.amogus /vendor/bin/init.amogus.sh
      class core
-@@ -50,3 +54,23 @@
+@@ -50,3 +54,14 @@
  # DualSIM
  on property:ro.boot.dualsim=true
      setprop persist.radio.multisim.config dsds
@@ -223,15 +223,6 @@ index 879062c..68119e6 100644
 +    write /proc/sys/net/ipv4/conf/all/accept_redirects 0
 +    write /proc/sys/net/ipv4/conf/all/send_redirects 0
 +    write /proc/sys/net/ipv6/conf/all/use_tempaddr 2
-+
-+# Disable QCOM IPA hardware tethering offload daemons (ipacm / ipacm-diag):
-+# OffloadController is disabled in Connectivity.patch to avoid msm-4.14 modem
-+# ipa_hal.c:2393 IPA Assert Root PD SSR crashes during SoftAP/RNDIS tethering.
-+on property:init.svc.vendor.ipacm=running
-+    stop vendor.ipacm
-+
-+on property:init.svc.vendor.ipacm-diag=running
-+    stop vendor.ipacm-diag
 diff --git a/sepolicy/file.te b/sepolicy/file.te
 index 4e0bc64..20473d5 100644
 --- a/sepolicy/file.te
