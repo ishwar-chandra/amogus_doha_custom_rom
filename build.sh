@@ -464,6 +464,58 @@ if pool_sym:
 PYEOF
 fi
 
+# Fix BSNL India default APN selection in vendor/lineage apns-conf.xml:
+# Legacy WAP APN "bsnllive" (proxy 10.220.67.131:8080) is listed before
+# "bsnlnet" (no proxy) and both carry type="default", causing Android to
+# auto-select the dead WAP proxy on BSNL 4G LTE (0 RX packets / timeouts).
+# Strip "default" from proxy-bearing bsnllive entries whenever a proxy-less
+# bsnlnet default APN exists for the same MCC+MNC.
+if [ -f "$SRC/vendor/lineage/prebuilt/common/etc/apns-conf.xml" ]; then
+  python3 - "$SRC/vendor/lineage/prebuilt/common/etc/apns-conf.xml" <<'PYEOF'
+import re, sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8", errors="surrogateescape")
+
+bsnlnet_pairs = set()
+apn_tag_re = re.compile(r'<apn\b[^>]*/>', re.S)
+attr_re = re.compile(r'(\w+)="([^"]*)"')
+
+for m in apn_tag_re.finditer(txt):
+    attrs = dict(attr_re.findall(m.group(0)))
+    if (
+        attrs.get("mcc") == "404"
+        and attrs.get("apn", "").lower() == "bsnlnet"
+        and not attrs.get("proxy", "").strip()
+        and "default" in [t.strip().lower() for t in attrs.get("type", "").split(",")]
+    ):
+        bsnlnet_pairs.add((attrs.get("mcc", ""), attrs.get("mnc", "")))
+
+changed = [0]
+def _fix_bsnllive(m):
+    tag = m.group(0)
+    attrs = dict(attr_re.findall(tag))
+    if (
+        (attrs.get("mcc", ""), attrs.get("mnc", "")) in bsnlnet_pairs
+        and attrs.get("apn", "").lower() == "bsnllive"
+        and attrs.get("proxy", "").strip()
+    ):
+        types = [t.strip() for t in attrs.get("type", "").split(",") if t.strip()]
+        new_types = [t for t in types if t.lower() != "default"]
+        if len(new_types) != len(types):
+            changed[0] += 1
+            replacement = ",".join(new_types) if new_types else "wap"
+            return re.sub(r'type="[^"]*"', f'type="{replacement}"', tag, count=1)
+    return tag
+
+new_txt = apn_tag_re.sub(_fix_bsnllive, txt)
+if changed[0]:
+    p.write_text(new_txt, encoding="utf-8", errors="surrogateescape")
+    print(f"build.sh: stripped 'default' from {changed[0]} legacy proxy bsnllive APN(s) so bsnlnet is default")
+PYEOF
+fi
+
 # Optional hybrid Siso + local bazel-remote cache (if daemon is listening on 127.0.0.1:9092)
 if [ "${USE_BAZEL_REMOTE:-auto}" != "0" ] && (exec 3<>/dev/tcp/127.0.0.1/9092) 2>/dev/null; then
   exec 3>&- 2>/dev/null || true

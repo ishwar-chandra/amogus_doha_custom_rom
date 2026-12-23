@@ -239,14 +239,13 @@ index b3919a8..6b72e6f 100644
  
  ## Platform specific default properties
  PRODUCT_PROPERTY_OVERRIDES += \
-@@ -209,8 +213,9 @@ PRODUCT_PROPERTY_OVERRIDES += \
+@@ -209,8 +213,4 @@ PRODUCT_PROPERTY_OVERRIDES += \
  PRODUCT_PRODUCT_PROPERTIES += \
      masterclear.allow_retain_esim_profiles_after_fdr=true
  
 -## VoLTE / VT / WFC
-+## VoLTE / VT / WFC (Dual-VoLTE / multi-sub IMS on any SIM slot)
- PRODUCT_PROPERTY_OVERRIDES += \
-+    persist.dbg.ims_volte_enable=1 \
-     persist.dbg.volte_avail_ovr=1 \
-     persist.dbg.vt_avail_ovr=1  \
-     persist.dbg.wfc_avail_ovr=1
+-PRODUCT_PROPERTY_OVERRIDES += \
+-    persist.dbg.volte_avail_ovr=1 \
+-    persist.dbg.vt_avail_ovr=1  \
+-    persist.dbg.wfc_avail_ovr=1
++## VoLTE / VT / WFC props moved to PRODUCT_PRODUCT_PROPERTIES in device.mk (vendor_init rejects persist.dbg.*).
