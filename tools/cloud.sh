@@ -607,7 +607,7 @@ install_idle_guard() {
   local idle_min="${IDLE_DELETE_MIN:-30}"
   local nurl="${NOTIFY_URL:-}"
   [ -z "$nurl" ] && [ -s "$HOME/.doha-notify-url" ] && nurl=$(tr -d '\r\n' < "$HOME/.doha-notify-url")
-  gcloud_ compute ssh "$VM" --command "bash -s -- '$idle_min' '$NAME' '$ZONE' '$PROJECT' '$BACKUP_REMOTE' '$nurl'" </dev/null <<'IDLE_INSTALL'
+  gcloud_ compute ssh "$VM" --command "bash -s -- '$idle_min' '$NAME' '$ZONE' '$PROJECT' '${BACKUP_REMOTE:-gdrive:doha-backup/crdroid-17.0}' '$nurl'" </dev/null <<'IDLE_INSTALL'
 set -euo pipefail
 IDLE_MIN=$1; VM_NAME=$2; VM_ZONE=$3; VM_PROJECT=$4; BACKUP_REMOTE=$5; NOTIFY_URL=$6
 {
