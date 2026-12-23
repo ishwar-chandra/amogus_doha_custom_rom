@@ -1020,7 +1020,7 @@ class State:
         self.no_ota = False
         self.no_delete = (self.branch == "erofs")
         self.with_vanilla = False
-        self.spot_vm = True
+        self.nvme_fallback = False
         self.query = ""
         self.filtering = False
         self.theme_idx, self.layout_idx, self.done_steps = load_prefs()
@@ -1056,7 +1056,7 @@ class State:
         return (
             self.profile_idx, self.sync_jobs, self.skip_sync, self.branch,
             self.tag, self.no_release, self.no_ota, self.no_delete,
-            self.with_vanilla, self.spot_vm, self.query, self.tab_idx, frozenset(self.done_steps),
+            self.with_vanilla, self.nvme_fallback, self.query, self.tab_idx, frozenset(self.done_steps),
         )
 
     def mark_done(self, step_id: str) -> None:
@@ -1137,19 +1137,20 @@ class State:
         return env
 
     def vm_env(self) -> dict:
-        if self.spot_vm:
+        if self.nvme_fallback:
             return {
-                "SPOT": "1",
-                "MACHINE": "e2-custom-12-49152",
-                "DISK_MODE": "pd",
-                "DATA_DISK_TYPE": "pd-standard",
-                "DATA_DISK_KEEP": "1",
+                "SPOT": "0",
+                "MACHINE": "n2-custom-12-65536",
+                "DISK_MODE": "local",
+                "SSD_COUNT": "2",
             }
         return {
             "SPOT": "0",
-            "MACHINE": "n2-custom-12-65536",
-            "DISK_MODE": "local",
-            "SSD_COUNT": "2",
+            "MACHINE": "e2-custom-12-49152",
+            "DISK_MODE": "pd",
+            "DATA_DISK_GB": "400",
+            "DATA_DISK_TYPE": "pd-standard",
+            "DATA_DISK_KEEP": "1",
         }
 
     def finish_env(self) -> dict:
@@ -1656,13 +1657,13 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cat": "VM",
             "step": "create",
             "label": "3. Create VM",
-            "desc": "Provisions a new GCP compute instance (default n2-custom-12-49152) with two 375 GB local NVMe SSDs and cloud-platform scope.",
+            "desc": "Provisions an on-demand GCP VM (default e2-custom-12-49152 + reusable 400 GB pd-standard disk; press [u] for n2 + 2x NVMe fallback).",
             "tip": "Run once at the start of a build session, then run 4. Setup VM. Streams inline.",
             "cmd": fmt_cmd(["tools/cloud.sh", "create"], v_env),
             "danger": False,
             "inline": True,
             "fn": lambda: streamer.start(
-                "Create GCP VM (Spot)" if st.spot_vm else "Create GCP VM",
+                "Create GCP VM (NVMe)" if st.nvme_fallback else "Create GCP VM (e2+PD)",
                 ["tools/cloud.sh", "create"],
                 extra_env=v_env or None,
                 on_success=lambda: st.mark_done("create"),
@@ -2230,7 +2231,7 @@ def _config_modal_items(st: State) -> list[tuple[str, str, str, str]]:
         ("g", "Color Theme", st.theme_name, "coral"),
         ("v", "Workspace Layout", st.layout_label, "text"),
         ("0", "Pipeline Progress", f"{st.core_done_count()}/6 done (Enter resets)", "muted"),
-        ("u", "GCP Spot VM", "ON (SPOT=1, e2-48G + pd-standard)" if st.spot_vm else "OFF (on-demand n2 + NVMe)", "green" if st.spot_vm else "amber"),
+        ("u", "GCP VM Profile", "Fallback (on-demand n2-64G + 2x NVMe)" if st.nvme_fallback else "Default (on-demand e2-48G + 400G PD)", "amber" if st.nvme_fallback else "green"),
     ]
 
 
@@ -3115,7 +3116,7 @@ def tui_main(stdscr) -> None:
                     ["Release Tag", "auto (completion date)" if st.tag == "auto" else st.tag, "[t] override tag"],
                     ["Sync", "SKIP_SYNC=1" if st.skip_sync else f"SYNC_JOBS={st.sync_jobs}", "[s] skip · [n] jobs"],
                     ["VM Policy", "Keep (NO_DELETE=1)" if st.no_delete else "Auto-delete after pipeline", "[d] toggle NO_DELETE"],
-                    ["Spot VM", "ON (SPOT=1, e2-48G + pd-standard)" if st.spot_vm else "OFF (on-demand n2 + NVMe)", "[u] toggle SPOT"],
+                    ["VM Profile", "Fallback (on-demand n2-64G + 2x NVMe)" if st.nvme_fallback else "Default (on-demand e2-48G + 400G PD)", "[u] toggle NVMe fallback"],
                     ["Variants", ("debloat + vanilla (WITH_VANILLA=1)" if st.with_vanilla else "debloat only (vanilla OFF)"), "[a] toggle vanilla"],
                     ["Rclone / Drive", "configured (gdrive:)" if st.rclone_state == "ok" else ("installed, not configured" if st.rclone_state == "unconfigured" else "not installed"), "click ● rclone"],
                     ["Theme / Layout", f"{st.theme_name} · {st.layout_label}", "[g] theme · [v] layout"],
@@ -3414,7 +3415,7 @@ def tui_main(stdscr) -> None:
                     elif cfg_sel == 10:
                         st.reset_steps()
                     elif cfg_sel == 11:
-                        st.spot_vm = not st.spot_vm
+                        st.nvme_fallback = not st.nvme_fallback
                 continue
 
             if pending_confirm is not None:
@@ -3756,7 +3757,7 @@ def tui_main(stdscr) -> None:
             elif key in (ord("d"), ord("D")):
                 st.no_delete = not st.no_delete
             elif key in (ord("u"), ord("U")):
-                st.spot_vm = not st.spot_vm
+                st.nvme_fallback = not st.nvme_fallback
             elif key in (ord("n"), ord("N")):
                 def _set_jobs(v: str) -> None:
                     v = v.strip()

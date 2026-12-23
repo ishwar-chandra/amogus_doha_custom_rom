@@ -140,15 +140,15 @@ MACHINE=${MACHINE:-e2-custom-12-49152}
 # holds the tree/out, the second holds ccache and swap. GCP attaches local
 # SSDs in pairs, so 2 is the smallest usable count.
 SSD_COUNT=${SSD_COUNT:-2}
-# DISK_MODE=local : local NVMe (default).
-# DISK_MODE=pd    : optional separate 400 GB data disk at /mnt/build.
+# DISK_MODE=pd    : persistent 400 GB data disk at /mnt/build (default; reused across VMs).
+# DISK_MODE=local : 2x 375 GB local NVMe fallback (ephemeral).
 DISK_MODE=${DISK_MODE:-pd}
 DATA_DISK_GB=${DATA_DISK_GB:-400}
 DATA_DISK_TYPE=${DATA_DISK_TYPE:-pd-standard}
-# SPOT=1 : GCP Spot VM (~65-80% cheaper than on-demand). With DISK_MODE=pd,
-# preemption STOPs the VM keeping the data disk intact; with DISK_MODE=local,
-# GCP requires DELETE on termination.
-SPOT=${SPOT:-1}
+DATA_DISK_KEEP=${DATA_DISK_KEEP:-1}
+# SPOT=0 : on-demand VM (default; never preempted/reclaimed by GCP).
+# SPOT=1 : opt-in GCP Spot VM.
+SPOT=${SPOT:-0}
 case $SPOT in 0|1) ;; *) echo "SPOT must be 0 or 1" >&2; exit 1 ;; esac
 export SPOT
 SYNC_MACHINE=${SYNC_MACHINE:-$MACHINE}
@@ -1430,6 +1430,12 @@ mount_ssds() {
         sudo mount -o noatime,nodiratime,barrier=0,commit=60 /dev/disk/by-id/google-data "$mnt"
         sudo chown "$(id -u):$(id -g)" "$mnt"
       fi
+      # Reusing a persistent data disk on a recreated VM can leave files owned
+      # by the previous VM's numeric UID, triggering git dubious-ownership errors.
+      if [ -d "$mnt/manifest" ] && [ "$(stat -c '%u' "$mnt/manifest" 2>/dev/null || echo 0)" != "$(id -u)" ]; then
+        sudo chown -R "$(id -u):$(id -g)" "$mnt"
+      fi
+      git config --global --add safe.directory "$mnt/manifest" 2>/dev/null || true
     else
       # Default single-disk setup: /mnt/build is a directory on the 500 GB
       # boot disk. Create and own it here so setup can write as the user.
@@ -2143,7 +2149,11 @@ create)
   if [ "$DISK_MODE" = pd ]; then
     # A data disk has no pair rule: exactly the size asked for, and it can outlive
     # the instance (DATA_DISK_KEEP=1) so a later VM resumes without a re-sync.
-    gcloud_ compute disks create "$NAME-data" --size "${DATA_DISK_GB}GB" --type "$DATA_DISK_TYPE"
+    if gcloud_ compute disks describe "$NAME-data" >/dev/null 2>&1; then
+      echo "Reusing existing persistent data disk: $NAME-data"
+    else
+      gcloud_ compute disks create "$NAME-data" --size "${DATA_DISK_GB}GB" --type "$DATA_DISK_TYPE"
+    fi
     gcloud_ compute instances attach-disk "$NAME" --disk "$NAME-data" \
       --device-name data --mode rw
     if [ "${DATA_DISK_KEEP:-0}" = 1 ]; then
