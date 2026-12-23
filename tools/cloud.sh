@@ -135,20 +135,20 @@ esac
 # CPUS_ALL_REGIONS is 12 on this project (the regional limit of 32 does not
 # help: the global cap is what a create trips over), so 12 vCPU is the widest
 # machine that can be created today. Raise the quota, then MACHINE=n2-custom-16-49152.
-MACHINE=${MACHINE:-n2-custom-12-65536}
+MACHINE=${MACHINE:-e2-custom-12-49152}
 # Two 375 GB local NVMe devices (750 GB) are the build volume: the first
 # holds the tree/out, the second holds ccache and swap. GCP attaches local
 # SSDs in pairs, so 2 is the smallest usable count.
 SSD_COUNT=${SSD_COUNT:-2}
 # DISK_MODE=local : local NVMe (default).
 # DISK_MODE=pd    : optional separate 400 GB data disk at /mnt/build.
-DISK_MODE=${DISK_MODE:-local}
+DISK_MODE=${DISK_MODE:-pd}
 DATA_DISK_GB=${DATA_DISK_GB:-400}
-DATA_DISK_TYPE=${DATA_DISK_TYPE:-pd-ssd}
+DATA_DISK_TYPE=${DATA_DISK_TYPE:-pd-standard}
 # SPOT=1 : GCP Spot VM (~65-80% cheaper than on-demand). With DISK_MODE=pd,
 # preemption STOPs the VM keeping the data disk intact; with DISK_MODE=local,
 # GCP requires DELETE on termination.
-SPOT=${SPOT:-0}
+SPOT=${SPOT:-1}
 case $SPOT in 0|1) ;; *) echo "SPOT must be 0 or 1" >&2; exit 1 ;; esac
 export SPOT
 SYNC_MACHINE=${SYNC_MACHINE:-$MACHINE}

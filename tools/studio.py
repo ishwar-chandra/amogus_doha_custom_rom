@@ -1142,10 +1142,15 @@ class State:
                 "SPOT": "1",
                 "MACHINE": "e2-custom-12-49152",
                 "DISK_MODE": "pd",
-                "DATA_DISK_TYPE": "pd-balanced",
+                "DATA_DISK_TYPE": "pd-standard",
                 "DATA_DISK_KEEP": "1",
             }
-        return {}
+        return {
+            "SPOT": "0",
+            "MACHINE": "n2-custom-12-65536",
+            "DISK_MODE": "local",
+            "SSD_COUNT": "2",
+        }
 
     def finish_env(self) -> dict:
         env = self.build_env()
@@ -2225,7 +2230,7 @@ def _config_modal_items(st: State) -> list[tuple[str, str, str, str]]:
         ("g", "Color Theme", st.theme_name, "coral"),
         ("v", "Workspace Layout", st.layout_label, "text"),
         ("0", "Pipeline Progress", f"{st.core_done_count()}/6 done (Enter resets)", "muted"),
-        ("u", "GCP Spot VM", "ON (SPOT=1, e2-48G + pd-balanced)" if st.spot_vm else "OFF (on-demand n2 + NVMe)", "green" if st.spot_vm else "amber"),
+        ("u", "GCP Spot VM", "ON (SPOT=1, e2-48G + pd-standard)" if st.spot_vm else "OFF (on-demand n2 + NVMe)", "green" if st.spot_vm else "amber"),
     ]
 
 
@@ -3110,7 +3115,7 @@ def tui_main(stdscr) -> None:
                     ["Release Tag", "auto (completion date)" if st.tag == "auto" else st.tag, "[t] override tag"],
                     ["Sync", "SKIP_SYNC=1" if st.skip_sync else f"SYNC_JOBS={st.sync_jobs}", "[s] skip · [n] jobs"],
                     ["VM Policy", "Keep (NO_DELETE=1)" if st.no_delete else "Auto-delete after pipeline", "[d] toggle NO_DELETE"],
-                    ["Spot VM", "ON (SPOT=1, e2-48G + pd-balanced)" if st.spot_vm else "OFF (on-demand n2 + NVMe)", "[u] toggle SPOT"],
+                    ["Spot VM", "ON (SPOT=1, e2-48G + pd-standard)" if st.spot_vm else "OFF (on-demand n2 + NVMe)", "[u] toggle SPOT"],
                     ["Variants", ("debloat + vanilla (WITH_VANILLA=1)" if st.with_vanilla else "debloat only (vanilla OFF)"), "[a] toggle vanilla"],
                     ["Rclone / Drive", "configured (gdrive:)" if st.rclone_state == "ok" else ("installed, not configured" if st.rclone_state == "unconfigured" else "not installed"), "click ● rclone"],
                     ["Theme / Layout", f"{st.theme_name} · {st.layout_label}", "[g] theme · [v] layout"],
