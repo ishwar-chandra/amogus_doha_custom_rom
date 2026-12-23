@@ -1,8 +1,8 @@
 diff --git a/res/values/cr_strings.xml b/res/values/cr_strings.xml
-index 31d98da..ca16b2b 100644
+index 00dfe6e..f78357b 100644
 --- a/res/values/cr_strings.xml
 +++ b/res/values/cr_strings.xml
-@@ -1790,6 +1790,8 @@ A small donation helps keep this project alive and improving. You can dismiss th
+@@ -1644,6 +1644,8 @@ A small donation helps keep this project alive and improving. You can dismiss th
      <string name="play_integrity_fix_summary">Manage PIF configuration and device fingerprints for basic integrity</string>
      <string name="tricky_store_title">TrickyStore</string>
      <string name="tricky_store_summary">Manage keybox and target apps for attestation for strong integrity</string>
@@ -21,7 +21,7 @@ index 31d98da..ca16b2b 100644
      <string name="build_maintainer_donate_url" translatable="false">https://crdroid.net/donate</string>
  
 diff --git a/src/com/crdroid/settings/fragments/LockScreen.java b/src/com/crdroid/settings/fragments/LockScreen.java
-index 29409d3..0fa06fd 100644
+index 1bb9fb1..2beeb7b 100644
 --- a/src/com/crdroid/settings/fragments/LockScreen.java
 +++ b/src/com/crdroid/settings/fragments/LockScreen.java
 @@ -37,6 +37,7 @@ import com.android.settingslib.search.SearchIndexable;
@@ -41,8 +41,17 @@ index 29409d3..0fa06fd 100644
  
          PreferenceCategory gestCategory = (PreferenceCategory) findPreference(LOCKSCREEN_GESTURES_CATEGORY);
  
+@@ -196,6 +199,8 @@ public class LockScreen extends SettingsPreferenceFragment
+                         keys.add(KEY_FP_SUCCESS);
+                         keys.add(KEY_FP_ERROR);
+                     }
++                    PreferenceAvailability.addMissingPackageKeys(
++                            context, R.xml.crdroid_settings_lockscreen, keys);
+                     return keys;
+                 }
+             };
 diff --git a/src/com/crdroid/settings/fragments/Miscellaneous.java b/src/com/crdroid/settings/fragments/Miscellaneous.java
-index cfe1b48..a66e222 100644
+index cfe1b48..61be474 100644
 --- a/src/com/crdroid/settings/fragments/Miscellaneous.java
 +++ b/src/com/crdroid/settings/fragments/Miscellaneous.java
 @@ -39,6 +39,7 @@ import com.android.settingslib.search.SearchIndexable;
@@ -63,6 +72,73 @@ index cfe1b48..a66e222 100644
          final Resources res = getResources();
  
          mPocketJudge = (Preference) prefScreen.findPreference(POCKET_JUDGE);
+@@ -163,6 +167,8 @@ public class Miscellaneous extends SettingsPreferenceFragment implements
+                             com.android.internal.R.bool.config_pocketModeSupported);
+                     if (!mPocketJudgeSupported)
+                         keys.add(POCKET_JUDGE);
++                    PreferenceAvailability.addMissingPackageKeys(
++                            context, R.xml.crdroid_settings_misc, keys);
+ 
+                     return keys;
+                 }
+diff --git a/src/com/crdroid/settings/fragments/StatusBar.java b/src/com/crdroid/settings/fragments/StatusBar.java
+index 7c03230..7f0db96 100644
+--- a/src/com/crdroid/settings/fragments/StatusBar.java
++++ b/src/com/crdroid/settings/fragments/StatusBar.java
+@@ -52,6 +52,7 @@ import com.crdroid.settings.fragments.statusbar.DynamicBar;
+ import com.crdroid.settings.fragments.statusbar.NetworkTrafficSettings;
+ import com.crdroid.settings.preferences.SystemSettingSeekBarPreference;
+ import com.crdroid.settings.utils.DeviceUtils;
++import com.crdroid.settings.utils.PreferenceAvailability;
+ import com.crdroid.settings.utils.TelephonyUtils;
+ 
+ import lineageos.preference.LineageSystemSettingListPreference;
+@@ -92,6 +93,7 @@ public class StatusBar extends SettingsPreferenceFragment implements
+         Context mContext = getActivity().getApplicationContext();
+ 
+         final PreferenceScreen prefScreen = getPreferenceScreen();
++        PreferenceAvailability.hideEntriesForMissingPackages(prefScreen, mContext);
+ 
+         mStatusBarClock =
+                 (LineageSystemSettingListPreference) findPreference(STATUS_BAR_CLOCK_STYLE);
+@@ -299,6 +301,8 @@ public class StatusBar extends SettingsPreferenceFragment implements
+                         keys.add(CARRIER_NAME);
+                         keys.add(CUSTOM_CARRIER_LABEL);
+                     }
++                    PreferenceAvailability.addMissingPackageKeys(
++                            context, R.xml.crdroid_settings_statusbar, keys);
+                     return keys;
+                 }
+             };
+diff --git a/src/com/crdroid/settings/fragments/UserInterface.java b/src/com/crdroid/settings/fragments/UserInterface.java
+index 3c14e24..bff460b 100644
+--- a/src/com/crdroid/settings/fragments/UserInterface.java
++++ b/src/com/crdroid/settings/fragments/UserInterface.java
+@@ -42,6 +42,7 @@ import com.crdroid.settings.fragments.ui.GradientSettings;
+ import com.crdroid.settings.fragments.ui.MonetSettings;
+ import com.crdroid.settings.fragments.ui.SettingsIcon;
+ import com.crdroid.settings.fragments.ui.SmartPixels;
++import com.crdroid.settings.utils.PreferenceAvailability;
+ 
+ import java.util.List;
+ 
+@@ -63,6 +64,7 @@ public class UserInterface extends SettingsPreferenceFragment implements
+ 
+         Context mContext = getActivity().getApplicationContext();
+         final PreferenceScreen prefScreen = getPreferenceScreen();
++        PreferenceAvailability.hideEntriesForMissingPackages(prefScreen, mContext);
+ 
+ 	    final String displayCutout =
+             mContext.getResources().getString(com.android.internal.R.string.config_mainBuiltInDisplayCutout);
+@@ -120,6 +122,8 @@ public class UserInterface extends SettingsPreferenceFragment implements
+                     if (TextUtils.isEmpty(displayCutout)) {
+                         keys.add(KEY_FORCE_FULL_SCREEN);
+                     }
++                    PreferenceAvailability.addMissingPackageKeys(
++                            context, R.xml.crdroid_settings_ui, keys);
+ 
+                     return keys;
+                 }
 diff --git a/src/com/crdroid/settings/fragments/misc/KeyboxMonitor.kt b/src/com/crdroid/settings/fragments/misc/KeyboxMonitor.kt
 index d0ae1e6..2c1ca36 100644
 --- a/src/com/crdroid/settings/fragments/misc/KeyboxMonitor.kt
@@ -201,10 +277,10 @@ index d0ae1e6..2c1ca36 100644
              cancelAll(ctx)
 diff --git a/src/com/crdroid/settings/utils/PreferenceAvailability.java b/src/com/crdroid/settings/utils/PreferenceAvailability.java
 new file mode 100644
-index 0000000..0345de2
+index 0000000..318b91a
 --- /dev/null
 +++ b/src/com/crdroid/settings/utils/PreferenceAvailability.java
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,170 @@
 +/*
 + * Copyright (C) 2026 crDroid Android Project
 + *
@@ -226,21 +302,34 @@ index 0000000..0345de2
 +import android.content.Context;
 +import android.content.Intent;
 +import android.content.pm.PackageManager;
++import android.content.res.Resources;
++import android.content.res.XmlResourceParser;
++import android.text.TextUtils;
 +
++import androidx.annotation.XmlRes;
 +import androidx.preference.Preference;
 +import androidx.preference.PreferenceGroup;
 +import androidx.preference.PreferenceScreen;
 +
++import org.xmlpull.v1.XmlPullParser;
++
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
 +/**
-+ * Hides preferences that launch an app that is not installed.
++ * Hides preferences (and excludes them from Settings search) when they launch
++ * an app that is not installed.
 + *
-+ * crDroid Settings carries entries for optional packages (Gaming mode,
-+ * Sidebar, OmniJaws weather). A debloat build removes those packages from
-+ * PRODUCT_PACKAGES, but the preference XML is shared, so the entries stayed
-+ * visible and tapping them did nothing. Hiding them here keeps one XML for
-+ * both variants instead of gating the resources at build time.
++ * crDroid Settings carries entries for optional packages (ThemeStore, Gaming
++ * mode, Sidebar, OmniJaws weather). A debloat build removes those packages from
++ * PRODUCT_PACKAGES, but the preference XML is shared, so tapping them would
++ * throw ActivityNotFoundException. Hiding and de-indexing them here keeps one
++ * XML for both variants instead of gating the resources at build time.
 + */
 +public final class PreferenceAvailability {
++
++    private static final String ANDROID_NS = "http://schemas.android.com/apk/res/android";
 +
 +    private PreferenceAvailability() {
 +    }
@@ -252,6 +341,57 @@ index 0000000..0345de2
 +        }
 +        prune(screen, context);
 +        pruneEmptyGroups(screen, context);
++    }
++
++    /**
++     * Call from BaseSearchIndexProvider.getNonIndexableKeys() so removed
++     * packages do not remain searchable in Settings search.
++     */
++    public static void addMissingPackageKeys(Context context, @XmlRes int xmlResId,
++            List<String> keys) {
++        if (context == null || keys == null || xmlResId == 0) {
++            return;
++        }
++        final Resources res = context.getResources();
++        final Map<Integer, String> keyByDepth = new HashMap<>();
++        try (XmlResourceParser parser = res.getXml(xmlResId)) {
++            int eventType = parser.getEventType();
++            while (eventType != XmlPullParser.END_DOCUMENT) {
++                if (eventType == XmlPullParser.START_TAG) {
++                    final int depth = parser.getDepth();
++                    if ("intent".equals(parser.getName())) {
++                        final String targetPkg = parser.getAttributeValue(
++                                ANDROID_NS, "targetPackage");
++                        if (!TextUtils.isEmpty(targetPkg)
++                                && !isPackageInstalled(context, targetPkg)) {
++                            final String parentKey = keyByDepth.get(depth - 1);
++                            if (!TextUtils.isEmpty(parentKey) && !keys.contains(parentKey)) {
++                                keys.add(parentKey);
++                            }
++                        }
++                    } else {
++                        String key = null;
++                        final int keyResId = parser.getAttributeResourceValue(
++                                ANDROID_NS, "key", 0);
++                        if (keyResId != 0) {
++                            key = res.getString(keyResId);
++                        } else {
++                            key = parser.getAttributeValue(ANDROID_NS, "key");
++                        }
++                        if (!TextUtils.isEmpty(key)) {
++                            keyByDepth.put(depth, key);
++                        } else {
++                            keyByDepth.remove(depth);
++                        }
++                    }
++                } else if (eventType == XmlPullParser.END_TAG) {
++                    keyByDepth.remove(parser.getDepth());
++                }
++                eventType = parser.next();
++            }
++        } catch (Exception ignored) {
++            // Never break Settings search indexing if XML parsing fails.
++        }
 +    }
 +
 +    private static void prune(PreferenceGroup group, Context context) {
@@ -294,12 +434,17 @@ index 0000000..0345de2
 +
 +    private static boolean isTargetInstalled(Intent intent, Context context) {
 +        ComponentName component = intent.getComponent();
-+        if (component == null || component.getPackageName() == null) {
++        String pkg = (component != null) ? component.getPackageName() : intent.getPackage();
++        if (TextUtils.isEmpty(pkg)) {
 +            // Action-only intents resolve to something else; leave them alone.
 +            return true;
 +        }
++        return isPackageInstalled(context, pkg);
++    }
++
++    private static boolean isPackageInstalled(Context context, String packageName) {
 +        try {
-+            context.getPackageManager().getPackageInfo(component.getPackageName(), 0);
++            context.getPackageManager().getPackageInfo(packageName, 0);
 +            return true;
 +        } catch (PackageManager.NameNotFoundException e) {
 +            return false;
