@@ -102,7 +102,7 @@ _read_gcloud_project_fast() {
 PROJECT=${PROJECT:-$(_read_gcloud_project_fast || true)}
 ZONE=${ZONE:-}
 NAME=${NAME:-}
-HOURS=${HOURS:-10}
+HOURS=${HOURS:-16}
 IDLE_DELETE_MIN=${IDLE_DELETE_MIN:-30}
 DELETE_ON_FAIL=${DELETE_ON_FAIL:-1}
 FAIL_DELETE_GRACE_MIN=${FAIL_DELETE_GRACE_MIN:-15}
@@ -639,27 +639,27 @@ CONF="$HOME/.idle-guard.conf"
 . "$CONF"
 
 IDLE_MIN="${IDLE_DELETE_MIN:-30}"
-[ "$IDLE_MIN" -gt 0 ] 2>/dev/null || { rm -f /tmp/doha-idle-since; exit 0; }
-[ -f "$HOME/keep-vm" ] && { rm -f /tmp/doha-idle-since; exit 0; }
+[ "$IDLE_MIN" -gt 0 ] 2>/dev/null || { rm -f $HOME/.doha-idle-since; exit 0; }
+[ -f "$HOME/keep-vm" ] && { rm -f $HOME/.doha-idle-since; exit 0; }
 
 # Active if any build/pipeline/backup/restore tmux session, heavy process, or SSH login exists.
 if tmux ls 2>/dev/null | grep -qE '^(doha|pipeline|backup|restore):'; then
-  rm -f /tmp/doha-idle-since; exit 0
+  rm -f $HOME/.doha-idle-since; exit 0
 fi
-if pgrep -f 'doha-pipeline\.sh|run-build\.sh|build\.sh|soong_ui|soong_build|ckati|siso|ninja|repo/main\.py|restic|rclone' >/dev/null 2>&1; then
-  rm -f /tmp/doha-idle-since; exit 0
+if pgrep -f 'doha-pipeline\.sh|run-build\.sh|build\.sh|soong_ui|soong_build|ckati|siso|ninja|repo/main\.py|restic|rclone|chown -R' >/dev/null 2>&1; then
+  rm -f $HOME/.doha-idle-since; exit 0
 fi
 if who 2>/dev/null | grep -q .; then
-  rm -f /tmp/doha-idle-since; exit 0
+  rm -f $HOME/.doha-idle-since; exit 0
 fi
 
 now=$(date +%s)
-if [ ! -f /tmp/doha-idle-since ]; then
+if [ ! -f $HOME/.doha-idle-since ]; then
   printf '%s
-' "$now" > /tmp/doha-idle-since
+' "$now" > $HOME/.doha-idle-since
   exit 0
 fi
-since=$(cat /tmp/doha-idle-since 2>/dev/null || echo "$now")
+since=$(cat $HOME/.doha-idle-since 2>/dev/null || echo "$now")
 elapsed=$(( now - since ))
 limit=$(( IDLE_MIN * 60 ))
 [ "$elapsed" -lt "$limit" ] && exit 0
@@ -687,7 +687,7 @@ if command -v gcloud >/dev/null 2>&1 && [ -n "${VM_NAME:-}" ] && [ -n "${VM_ZONE
 fi
 GUARD_EOF
 chmod +x "$HOME/doha-idle-guard.sh"
-rm -f /tmp/doha-idle-since
+rm -f $HOME/.doha-idle-since
 
 cron_line="*/5 * * * * $HOME/doha-idle-guard.sh >/dev/null 2>&1"
 ( crontab -l 2>/dev/null | grep -v 'doha-idle-guard\.sh' || true; echo "$cron_line" ) | crontab -
@@ -1435,9 +1435,11 @@ mount_ssds() {
       fi
       # Reusing a persistent data disk on a recreated VM can leave files owned
       # by the previous VM's numeric UID, triggering git dubious-ownership errors.
-      if [ -d "$mnt/manifest" ] && [ "$(stat -c '%u' "$mnt/manifest" 2>/dev/null || echo 0)" != "$(id -u)" ]; then
-        sudo chown -R "$(id -u):$(id -g)" "$mnt/manifest"
-      fi
+      for _small in "$mnt/manifest" "$mnt/zips"; do
+        if [ -d "$_small" ] && [ "$(stat -c '%u' "$_small" 2>/dev/null || echo 0)" != "$(id -u)" ]; then
+          sudo chown -R "$(id -u):$(id -g)" "$_small"
+        fi
+      done
       if [ -d "$mnt/src" ] && [ "$(stat -c '%u' "$mnt/src" 2>/dev/null || echo 0)" != "$(id -u)" ]; then
         if [ "${FORCE_CHOWN:-0}" = 1 ] || [ ! -d "$mnt/src/out" ]; then
           sudo chown -R "$(id -u):$(id -g)" "$mnt"
@@ -1919,9 +1921,9 @@ fi
 sudo sysctl -q -w vm.vfs_cache_pressure=50 vm.dirty_ratio=10 vm.dirty_background_ratio=5   kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
 sudo sh -c 'echo madvise > /sys/kernel/mm/transparent_hugepage/enabled' 2>/dev/null || true
 if [ "${DOHA_LOCK_HELD:-0}" != 1 ]; then
-  exec 9>/tmp/doha-build.lock
+  exec 9>$HOME/.doha-build.lock
   if ! flock -n 9; then
-    echo "ERROR: another build or pipeline already holds /tmp/doha-build.lock" >&2
+    echo "ERROR: another build or pipeline already holds $HOME/.doha-build.lock" >&2
     echo 99 > "$HOME/build.exit"
     exit 99
   fi
@@ -2465,6 +2467,10 @@ pipeline)
   status=$(instance_status)
   [ "$status" = RUNNING ] || { echo "pipeline: VM $NAME is $status (run create + setup first)" >&2; exit 1; }
   guard_vm_idle pipeline
+  if ! gcloud_ compute ssh "$VM" --command '[ -f "$HOME/.deps-installed" ] && [ -x "$HOME/bin/repo" ]' >/dev/null 2>&1; then
+    echo "pipeline: VM $NAME is not set up yet — running setup automatically..."
+    "$0" setup || exit 1
+  fi
   tok=$(resolve_token) || exit 1
   if [ -z "${ONLY_VARIANT:-}" ]; then
     "$0" gh-check || { echo "pipeline: gh-check failed — replace PAT (tools/cloud.sh gh-set) before starting build" >&2; exit 1; }
@@ -2516,9 +2522,9 @@ pipeline)
 export PATH="$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
 R=$HOME/doha-remote.sh
 exec > >(tee -a "$HOME/doha-pipeline.log") 2>&1
-exec 9>/tmp/doha-build.lock
+exec 9>$HOME/.doha-build.lock
 if ! flock -n 9; then
-  echo "ERROR: another build or pipeline already holds /tmp/doha-build.lock — aborting" >&2
+  echo "ERROR: another build or pipeline already holds $HOME/.doha-build.lock — aborting" >&2
   exit 99
 fi
 export DOHA_LOCK_HELD=1
