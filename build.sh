@@ -770,7 +770,7 @@ class FooterAnimator:
         self.strip_h = max(220, int(round(h * 0.125)))
         self.strip_y0 = h - self.strip_h
 
-        s1 = max(20, int(round(w * 0.037)))
+        s1 = max(18, int(round(w * 0.031)))
         s2 = max(14, int(round(w * 0.024)))
         f1, self.font1_path = load_font(FONT_SCRIPT_CANDS, s1)
         f2, self.font2_path = load_font(FONT_REG_CANDS, s2)
