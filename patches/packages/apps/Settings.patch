@@ -11,3 +11,22 @@ diff --git a/src/com/android/settings/accessibility/colorandmotion/ui/RemoveAnim
          const val ANIMATION_OFF_VALUE: Float = 0.0f
  
          fun isAnimationEnabled(context: Context): Boolean {
+diff --git a/src/com/android/settings/network/tether/TetherScreen.kt b/src/com/android/settings/network/tether/TetherScreen.kt
+--- a/src/com/android/settings/network/tether/TetherScreen.kt
++++ b/src/com/android/settings/network/tether/TetherScreen.kt
+@@ -62,11 +62,9 @@ class TetherScreen :
+         get() = R.string.keywords_hotspot_tethering
+
+     override fun getTitle(context: Context): CharSequence? =
+-        if (TetherPreferenceController.isTetherConfigDisallowed(context)) {
+-            context.getText(R.string.tether_settings_title_all)
+-        } else {
+-            val tetheringManager = context.getSystemService(TetheringManager::class.java)!!
+-            context.getText(Utils.getTetheringLabel(tetheringManager))
+-        }
++        // doha: avoid synchronous TetheringManager.waitForStarted() binder stall
++        // inside Utils.getTetheringLabel() on the main thread (5s SubSettings ANR).
++        // doha supports Wi-Fi, USB, and Bluetooth tethering.
++        context.getText(R.string.tether_settings_title_all)
+
+     override val availabilityDescription = "The device must support tethering."
