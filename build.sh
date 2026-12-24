@@ -8,6 +8,8 @@
 #   JOBS          parallel build jobs (default: nproc)
 #   BUILD_TARGET  mka target (default: bacon; e.g. bootimage, systemimage, vendorimage)
 #   SYNC_JOBS     parallel repo sync jobs (default: 8; auto-falls back to 4 on HTTP 429)
+#   SYNC_PROJECTS optional space-separated repo paths to sync selectively instead of
+#                 the full tree (e.g. SYNC_PROJECTS="kernel/motorola/msm-4.14")
 #   REPO_DEPTH    shallow-clone depth for repo init (unset = full history).
 #                 REPO_DEPTH=1 downloads only each project's tip instead of
 #                 ~100 GB of history, which also shrinks what the Drive
@@ -182,13 +184,16 @@ if [ "${SKIP_SYNC:-0}" != 1 ]; then
   # --optimized-fetch skips fetching a project already at its pinned SHA.
   # --force-sync is deliberately omitted: it can discard local Git data,
   # and the patch application already hard-resets each patched project.
-  python3 -u - "$SYNC_JOBS" << 'PY_SYNC'
-import os, re, signal, subprocess, sys, time
+  python3 -u - "$SYNC_JOBS" "${SYNC_PROJECTS:-}" << 'PY_SYNC'
+import os, re, shlex, signal, subprocess, sys, time
 
 jobs = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 8
+sync_projects = shlex.split(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].strip() else []
 rate_re = re.compile(r"(?i)(?:\b(?:http\s*)?429\b|resource_exhausted|too many requests|rate[- ]?limit)")
 
 checkout_jobs = max(jobs, os.cpu_count() or jobs)
+if sync_projects:
+    print(f"build.sh: selective repo sync for {len(sync_projects)} project(s): {' '.join(sync_projects)}", flush=True)
 
 def run_sync(j: int, watch_429: bool) -> tuple[int, bool]:
     retries = "2" if watch_429 else "5"
@@ -197,7 +202,7 @@ def run_sync(j: int, watch_429: bool) -> tuple[int, bool]:
         f"--retry-fetches={retries}",
         "--optimized-fetch", "--force-sync", "--force-checkout",
         "--no-tags", "--no-clone-bundle",
-    ]
+    ] + sync_projects
     if not watch_429:
         return subprocess.call(cmd), False
     proc = subprocess.Popen(
@@ -420,6 +425,8 @@ if command -v ccache >/dev/null; then
   ccache --set-config=base_dir=/ >/dev/null
   ccache --set-config=hash_dir=false >/dev/null
   ccache --set-config=sloppiness=time_macros,include_file_mtime,include_file_ctime,pch_defines,file_macro,locale,random_seed >/dev/null 2>&1 || true
+  mkdir -p "${CCACHE_TEMPDIR:-/tmp/ccache-tmp}"
+  ccache --set-config=temporary_dir="${CCACHE_TEMPDIR:-/tmp/ccache-tmp}" >/dev/null 2>&1 || true
 fi
 
 # RAM-aware Soong/Siso memory-stall protection (Android 17 soong_build + R8 spikes):
@@ -541,7 +548,7 @@ if [ "${STAMP_BOOTANIM:-1}" = 1 ]; then
   if python3 -c "import PIL" 2>/dev/null; then
     SCRIPT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     python3 - "$SRC" "${BOOTANIM_LINE1:-Maintained by Ishwar Chandra}" "${BOOTANIM_LINE2:-github.com/ishwar-chandra}" "${BOOTANIM_CANVAS_W:-1080}" "${BOOTANIM_CANVAS_H:-2280}" "${BOOTANIM_LOGO_SCALE:-0.80}" "${BOOTANIM_FONT:-$SCRIPT_ROOT/assets/fonts/PlaywriteID.ttf}" <<'BOOTANIM_PY' || echo "build.sh: bootanimation stamp skipped (non-fatal)"
-import io, math, os, re, shutil, sys, tarfile, zipfile
+import hashlib, io, math, os, re, shutil, sys, tarfile, zipfile
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
@@ -625,7 +632,9 @@ def patch_sibling_bootanim_files(folder: Path, tw: int, th: int) -> None:
         orig = desc.with_name(desc.name + ".doha-orig")
         if not orig.is_file():
             shutil.copy2(desc, orig)
-        desc.write_bytes(rewrite_desc_txt(orig.read_bytes(), tw, th))
+        new_desc = rewrite_desc_txt(orig.read_bytes(), tw, th)
+        if desc.read_bytes() != new_desc:
+            desc.write_bytes(new_desc)
     mk = folder / "Android.mk"
     if mk.is_file():
         orig = mk.with_name(mk.name + ".doha-orig")
@@ -642,7 +651,7 @@ def patch_sibling_bootanim_files(folder: Path, tw: int, th: int) -> None:
             rf"\1$(if $(TARGET_SCREEN_WIDTH),$(TARGET_SCREEN_WIDTH),{tw})",
             new_mk,
         )
-        if new_mk != mk_txt:
+        if new_mk != mk_txt and mk.read_text(encoding="utf-8", errors="ignore") != new_mk:
             mk.write_text(new_mk, encoding="utf-8")
 
 def nonblack_bbox(im: Image.Image):
@@ -853,10 +862,39 @@ def stamp_image_bytes(data: bytes, name: str, union_bbox, anim_cache: dict, intr
         out_im.save(buf, format="PNG")
     return buf.getvalue()
 
+BOOTANIM_STAMP_VER = "v1"
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def bootanim_input_hash(orig: Path) -> str:
+    h = hashlib.sha256()
+    h.update(BOOTANIM_STAMP_VER.encode("utf-8"))
+    h.update(b"\0")
+    h.update(sha256_file(orig).encode("utf-8"))
+    for item in (line1, line2, str(canvas_w), str(canvas_h), f"{logo_scale:.6f}", bundled_font):
+        h.update(b"\0")
+        h.update(item.encode("utf-8"))
+    if bundled_font and os.path.isfile(bundled_font):
+        h.update(b"\0")
+        h.update(sha256_file(Path(bundled_font)).encode("utf-8"))
+    return h.hexdigest()[:24]
+
 def process_zip(path: Path) -> int:
     orig = path.with_name(path.name + ".doha-orig")
+    stamp = path.with_name(path.name + ".doha-stamp")
     if not orig.is_file():
         shutil.copy2(path, orig)
+    in_hash = bootanim_input_hash(orig)
+    if stamp.is_file() and path.is_file():
+        expected = f"{in_hash}:{sha256_file(path)[:24]}"
+        if stamp.read_text(encoding="utf-8", errors="ignore").strip() == expected:
+            patch_sibling_bootanim_files(path.parent, canvas_w, canvas_h)
+            return -1
     tmp = path.with_name(path.name + ".tmp")
     union_bbox = None
     img_names = []
@@ -884,13 +922,21 @@ def process_zip(path: Path) -> int:
             zi.external_attr = info.external_attr
             zout.writestr(zi, raw)
     tmp.replace(path)
+    stamp.write_text(f"{in_hash}:{sha256_file(path)[:24]}\n", encoding="utf-8")
     patch_sibling_bootanim_files(path.parent, canvas_w, canvas_h)
     return count
 
 def process_tar(path: Path) -> int:
     orig = path.with_name(path.name + ".doha-orig")
+    stamp = path.with_name(path.name + ".doha-stamp")
     if not orig.is_file():
         shutil.copy2(path, orig)
+    in_hash = bootanim_input_hash(orig)
+    if stamp.is_file() and path.is_file():
+        expected = f"{in_hash}:{sha256_file(path)[:24]}"
+        if stamp.read_text(encoding="utf-8", errors="ignore").strip() == expected:
+            patch_sibling_bootanim_files(path.parent, canvas_w, canvas_h)
+            return -1
     tmp = path.with_name(path.name + ".tmp")
     mode_w = "w:gz" if path.name.endswith((".tar.gz", ".tgz")) else "w"
     union_bbox = None
@@ -923,6 +969,7 @@ def process_tar(path: Path) -> int:
             else:
                 tout.addfile(m)
     tmp.replace(path)
+    stamp.write_text(f"{in_hash}:{sha256_file(path)[:24]}\n", encoding="utf-8")
     patch_sibling_bootanim_files(path.parent, canvas_w, canvas_h)
     return count
 
@@ -936,7 +983,7 @@ for d in search_dirs:
     if not d.is_dir():
         continue
     for p in sorted(d.iterdir()):
-        if not p.is_file() or p.name.endswith(".doha-orig"):
+        if not p.is_file() or p.name.endswith((".doha-orig", ".doha-stamp")):
             continue
         low = p.name.lower()
         if low.endswith((".tar", ".tar.gz", ".tgz")) and "bootanimation" in low:
@@ -949,7 +996,10 @@ if not targets:
 else:
     for kind, p in targets:
         n = process_tar(p) if kind == "tar" else process_zip(p)
-        print(f"build.sh: stamped {n} bootanimation frame(s) ({canvas_w}x{canvas_h}, logo {int(round(logo_scale*100))}%, Playwrite ID writing) in {p.relative_to(src_root)} ('{line1}' / '{line2}')")
+        if n < 0:
+            print(f"build.sh: bootanimation already stamped (unchanged) in {p.relative_to(src_root)}")
+        else:
+            print(f"build.sh: stamped {n} bootanimation frame(s) ({canvas_w}x{canvas_h}, logo {int(round(logo_scale*100))}%, Playwrite ID writing) in {p.relative_to(src_root)} ('{line1}' / '{line2}')")
 BOOTANIM_PY
   fi
 fi
