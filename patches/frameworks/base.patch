@@ -141,6 +141,32 @@ index aa3c00d17..f2bfc9c0d 100644
                  // vXXX: Add new settings above this point.
  
                  if (currentVersion != newVersion) {
+diff --git a/services/core/java/com/android/server/am/AppRestrictionController.java b/services/core/java/com/android/server/am/AppRestrictionController.java
+--- a/services/core/java/com/android/server/am/AppRestrictionController.java
++++ b/services/core/java/com/android/server/am/AppRestrictionController.java
+@@ -381,8 +381,22 @@ public final class AppRestrictionController {
+                 case Intent.ACTION_PACKAGE_ADDED: {
+                     if (!intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) {
+                         final int uid = intent.getIntExtra(Intent.EXTRA_UID, -1);
+                         if (uid >= 0) {
++                            // doha: default Google app (Velvet) to Restricted background mode
++                            // on fresh install so official Gemini / Gemini Live runs without
++                            // background RAM lag on 4 GB RAM; user-reversible in App battery
++                            // usage settings and preserved across Play Store updates.
++                            final Uri data = intent.getData();
++                            final String pkgName = data != null
++                                    ? data.getSchemeSpecificPart() : null;
++                            if ("com.google.android.googlequicksearchbox".equals(pkgName)) {
++                                final AppOpsManager appOps = mInjector.getAppOpsManager();
++                                appOps.setMode(AppOpsManager.OP_RUN_ANY_IN_BACKGROUND,
++                                        uid, pkgName, AppOpsManager.MODE_IGNORED);
++                                appOps.setMode(AppOpsManager.OP_RUN_IN_BACKGROUND,
++                                        uid, pkgName, AppOpsManager.MODE_IGNORED);
++                            }
+                             onUidAdded(uid);
+                         }
+                     }
+                 } break;
 diff --git a/telephony/java/com/android/internal/telephony/gsm/SmsMessage.java b/telephony/java/com/android/internal/telephony/gsm/SmsMessage.java
 index d12dc24da..d12c6243d 100644
 --- a/telephony/java/com/android/internal/telephony/gsm/SmsMessage.java
