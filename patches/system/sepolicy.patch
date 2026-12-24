@@ -28,3 +28,10 @@ new file mode 100644
 @@ -0,0 +1,2 @@
 +# Silence gpuservice getattr on BPF GPU work map (unsupported on 4.14).
 +dontaudit gpuservice fs_bpf:file getattr;
+diff --git a/private/fsck_doha.te b/private/fsck_doha.te
+new file mode 100644
+--- /dev/null
++++ b/private/fsck_doha.te
+@@ -0,0 +1,2 @@
++# Silence harmless fsck.f2fs sysfs getattr probe on 4.14.
++dontaudit fsck sysfs:file getattr;
