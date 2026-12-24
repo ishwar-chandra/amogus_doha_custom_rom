@@ -1122,7 +1122,7 @@ else
 fi
 RESTIC_PACK_OPT=""
 restic --help 2>&1 | grep -q -- '--pack-size' && RESTIC_PACK_OPT="--pack-size 64"
-RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=16 -o rclone.args="serve restic --stdio --drive-chunk-size 128M --buffer-size 64M" $RESTIC_PACK_OPT backup --json --tag doha --one-file-system "${paths[@]}" 2>&1 \
+RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=4 -o rclone.args="serve restic --stdio --drive-chunk-size 32M --buffer-size 16M --tpslimit 8 --tpslimit-burst 8 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" $RESTIC_PACK_OPT backup --json --tag doha --one-file-system "${paths[@]}" 2>&1 \
   | python3 -u -c '
 import json, sys, time
 def fmt_b(b):
@@ -1135,7 +1135,7 @@ def fmt_s(s):
     s = int(max(0, s or 0))
     h, r = divmod(s, 3600); m, sc = divmod(r, 60)
     return f"{h}h{m:02d}m" if h else (f"{m}m{sc:02d}s" if m else f"{sc}s")
-last_t, last_p = 0.0, -1.0
+last_t, last_p, last_b = 0.0, -1.0, -1
 for raw in sys.stdin:
     s = raw.strip()
     if not s:
@@ -1151,10 +1151,14 @@ for raw in sys.stdin:
     mt = d.get("message_type")
     if mt == "status":
         pct = min(100.0, float(d.get("percent_done", 0.0)) * 100.0)
+        raw_b = int(d.get("bytes_done", d.get("bytes_restored", 0)) or 0)
         now = time.monotonic()
-        if (now - last_t) < 1.5 and abs(pct - last_p) < 0.2 and pct < 100.0:
+        if raw_b == last_b:
+            if (now - last_t) < 30.0 and pct < 100.0:
+                continue
+        elif (now - last_t) < 2.0 and abs(pct - last_p) < 0.2 and pct < 100.0:
             continue
-        last_t, last_p = now, pct
+        last_t, last_p, last_b = now, pct, raw_b
         bd, tb = fmt_b(d.get("bytes_done")), fmt_b(d.get("total_bytes"))
         parts = [f"{bd} / {tb}"]
         tf = d.get("total_files")
@@ -1221,7 +1225,7 @@ snap=$(restic snapshots --tag doha --latest 1 --json | sed -n 's/.*"short_id":"\
 echo "restoring snapshot $snap..."
 RESTIC_JSON=""
 restic restore --help 2>&1 | grep -q -- '--json' && RESTIC_JSON="--json"
-RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=16 -o rclone.args="serve restic --stdio --drive-chunk-size 128M --buffer-size 64M" restore "$snap" --target / $RESTIC_JSON 2>&1 \
+RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=4 -o rclone.args="serve restic --stdio --drive-chunk-size 32M --buffer-size 16M --tpslimit 8 --tpslimit-burst 8 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" restore "$snap" --target / $RESTIC_JSON 2>&1 \
   | python3 -u -c '
 import json, sys, time
 def fmt_b(b):
@@ -1234,7 +1238,7 @@ def fmt_s(s):
     s = int(max(0, s or 0))
     h, r = divmod(s, 3600); m, sc = divmod(r, 60)
     return f"{h}h{m:02d}m" if h else (f"{m}m{sc:02d}s" if m else f"{sc}s")
-last_t, last_p = 0.0, -1.0
+last_t, last_p, last_b = 0.0, -1.0, -1
 for raw in sys.stdin:
     s = raw.strip()
     if not s:
@@ -1250,10 +1254,14 @@ for raw in sys.stdin:
     mt = d.get("message_type")
     if mt == "status":
         pct = min(100.0, float(d.get("percent_done", 0.0)) * 100.0)
+        raw_b = int(d.get("bytes_done", d.get("bytes_restored", 0)) or 0)
         now = time.monotonic()
-        if (now - last_t) < 1.5 and abs(pct - last_p) < 0.2 and pct < 100.0:
+        if raw_b == last_b:
+            if (now - last_t) < 30.0 and pct < 100.0:
+                continue
+        elif (now - last_t) < 2.0 and abs(pct - last_p) < 0.2 and pct < 100.0:
             continue
-        last_t, last_p = now, pct
+        last_t, last_p, last_b = now, pct, raw_b
         bd = fmt_b(d.get("bytes_restored", d.get("bytes_done", 0)))
         tb = fmt_b(d.get("total_bytes", 0))
         parts = [f"{bd} / {tb}"]
@@ -2738,7 +2746,7 @@ if [ "$DO_BACKUP" = 1 ]; then
   restic snapshots --no-lock >/dev/null 2>&1 || restic init || fail "restic init failed"
   RESTIC_PACK_OPT=""
   restic --help 2>&1 | grep -q -- '--pack-size' && RESTIC_PACK_OPT="--pack-size 64"
-  RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=16 -o rclone.args="serve restic --stdio --drive-chunk-size 128M --buffer-size 64M" $RESTIC_PACK_OPT backup --json --tag doha --one-file-system "$BUILD/src/.repo" "$CACHE/ccache" 2>&1 \
+  RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=4 -o rclone.args="serve restic --stdio --drive-chunk-size 32M --buffer-size 16M --tpslimit 8 --tpslimit-burst 8 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" $RESTIC_PACK_OPT backup --json --tag doha --one-file-system "$BUILD/src/.repo" "$CACHE/ccache" 2>&1 \
     | python3 -u -c '
 import json, sys, time
 def fmt_b(b):
@@ -2751,7 +2759,7 @@ def fmt_s(s):
     s = int(max(0, s or 0))
     h, r = divmod(s, 3600); m, sc = divmod(r, 60)
     return f"{h}h{m:02d}m" if h else (f"{m}m{sc:02d}s" if m else f"{sc}s")
-last_t, last_p = 0.0, -1.0
+last_t, last_p, last_b = 0.0, -1.0, -1
 for raw in sys.stdin:
     s = raw.strip()
     if not s: continue
@@ -2761,9 +2769,12 @@ for raw in sys.stdin:
     mt = d.get("message_type")
     if mt == "status":
         pct = min(100.0, float(d.get("percent_done", 0.0)) * 100.0)
+        raw_b = int(d.get("bytes_done") or 0)
         now = time.monotonic()
-        if (now - last_t) < 2.0 and abs(pct - last_p) < 0.5 and pct < 100.0: continue
-        last_t, last_p = now, pct
+        if raw_b == last_b:
+            if (now - last_t) < 30.0 and pct < 100.0: continue
+        elif (now - last_t) < 2.0 and abs(pct - last_p) < 0.5 and pct < 100.0: continue
+        last_t, last_p, last_b = now, pct, raw_b
         bd, tb = fmt_b(d.get("bytes_done")), fmt_b(d.get("total_bytes"))
         parts = [f"{bd} / {tb}"]
         tf = d.get("total_files")
