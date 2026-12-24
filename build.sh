@@ -653,6 +653,22 @@ def patch_sibling_bootanim_files(folder: Path, tw: int, th: int) -> None:
         )
         if new_mk != mk_txt and mk.read_text(encoding="utf-8", errors="ignore") != new_mk:
             mk.write_text(new_mk, encoding="utf-8")
+    # crDroid 17.0+ builds bootanimation.zip via Android.bp + gen-bootanimation.sh,
+    # which hardcodes square desc_w=680/desc_h=680 and would vertically squash our
+    # full-screen (tw x th) frames unless the desc.txt header matches tw x th.
+    gen_sh = folder / "gen-bootanimation.sh"
+    if gen_sh.is_file():
+        orig = gen_sh.with_name(gen_sh.name + ".doha-orig")
+        if not orig.is_file():
+            shutil.copy2(gen_sh, orig)
+        sh_txt = orig.read_text(encoding="utf-8", errors="ignore")
+        new_sh = re.sub(
+            r'(?m)^(\s*echo\s+")\$\{desc_w\}\s+\$\{desc_h\}(\s+\$\{FPS\}"\s*>\s*"\$\{INTERMEDIATES\}/desc\.txt"\s*)$',
+            rf'\g<1>{tw} {th}\g<2>',
+            sh_txt,
+        )
+        if new_sh != sh_txt and gen_sh.read_text(encoding="utf-8", errors="ignore") != new_sh:
+            gen_sh.write_text(new_sh, encoding="utf-8")
 
 def nonblack_bbox(im: Image.Image):
     gray = im.convert("L").point(lambda p: 255 if p > 12 else 0)
