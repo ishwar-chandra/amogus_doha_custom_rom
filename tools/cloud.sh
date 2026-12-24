@@ -1442,12 +1442,8 @@ mount_ssds() {
         sudo chown "$(id -u):$(id -g)" "$mnt"
       fi
       # Reusing a persistent data disk on a recreated VM can leave files owned
-      # by the previous VM's numeric UID, triggering git dubious-ownership errors.
-      for _small in "$mnt/manifest" "$mnt/zips"; do
-        if [ -d "$_small" ] && [ "$(stat -c '%u' "$_small" 2>/dev/null || echo 0)" != "$(id -u)" ]; then
-          sudo chown -R "$(id -u):$(id -g)" "$_small"
-        fi
-      done
+      # by the previous VM's numeric UID. Map the entire mount instantly in kernel
+      # VFS via X-mount.idmap (~5ms, zero disk I/O) instead of a slow chown -R.
       if [ -d "$mnt/src" ] && [ "$(stat -c '%u' "$mnt/src" 2>/dev/null || echo 0)" != "$(id -u)" ]; then
         _old_uid=$(stat -c '%u' "$mnt/src" 2>/dev/null || echo 0)
         _cur_uid=$(id -u)
@@ -1458,6 +1454,11 @@ mount_ssds() {
           echo "WARN: idmap mount failed for $_old_uid -> $_cur_uid; run 'sudo chown -R $_cur_uid:$_cur_uid $mnt/src/.repo' if repo fails" >&2
         fi
       fi
+      for _small in "$mnt/manifest" "$mnt/zips"; do
+        if [ -d "$_small" ] && [ "$(stat -c '%u' "$_small" 2>/dev/null || echo 0)" != "$(id -u)" ]; then
+          sudo chown -R "$(id -u):$(id -g)" "$_small"
+        fi
+      done
       git config --global --add safe.directory "$mnt/manifest" 2>/dev/null || true
     else
       # Default single-disk setup: /mnt/build is a directory on the 500 GB
