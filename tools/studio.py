@@ -555,7 +555,13 @@ def validate_command(argv: list) -> str | None:
                 local_p.chmod(local_p.stat().st_mode | 0o111)
             except OSError as exc:
                 return f"Script not executable: {exe} ({exc}). Run: chmod +x {exe}"
-    elif not exe.startswith("/") and shutil.which(exe) is None:
+    elif exe.startswith("/"):
+        abs_p = Path(exe)
+        if not abs_p.exists():
+            return f"Executable not found: {exe}"
+        if not os.access(abs_p, os.X_OK):
+            return f"Executable not runnable (missing +x): {exe}"
+    elif shutil.which(exe) is None:
         return f"Required command not found in PATH: {exe}"
     return None
 
@@ -587,6 +593,7 @@ class LogStreamer:
         self.stage_label: str = ""
         self._proc: subprocess.Popen | None = None
         self._thread: threading.Thread | None = None
+        self._stop_event: threading.Event | None = None
         # Incremental wrap-cache state (protected by _lock)
         self._gen = 0
         self._seq = 0
@@ -641,32 +648,83 @@ class LogStreamer:
         with self._lock:
             self._ver += 1
 
+    def _parse_progress_locked(self, line: str) -> None:
+        m_ninja = _RE_NINJA_PCT.search(line)
+        if m_ninja:
+            self.progress_pct = min(100.0, float(m_ninja.group(1)))
+            self.progress_label = m_ninja.group(2)
+            return
+        m_restic = _RE_RESTIC_PCT.search(line)
+        if m_restic:
+            self.progress_pct = min(100.0, float(m_restic.group(2)))
+            self.stage_label = f"Drive {m_restic.group(1).capitalize()}"
+            self.progress_label = m_restic.group(3).strip()[:44]
+            return
+        m_stage = _RE_STAGE.search(line)
+        if m_stage:
+            self.stage_label = f"Stage {m_stage.group(1)}: {m_stage.group(2).strip()[:36]}"
+            self.progress_pct = None
+            self.progress_label = ""
+            return
+        m_pct = _RE_GEN_PCT.search(line)
+        if m_pct:
+            self.progress_pct = min(100.0, float(m_pct.group(1)))
+            self.progress_label = ""
+
     def _append_locked(self, line: str) -> None:
         if len(self.lines) == self._max_lines:
             self._evicted += 1
         self.lines.append(line)
         self.last_output_at = time.monotonic()
-        m_ninja = _RE_NINJA_PCT.search(line)
-        if m_ninja:
-            self.progress_pct = min(100.0, float(m_ninja.group(1)))
-            self.progress_label = m_ninja.group(2)
-        else:
-            m_restic = _RE_RESTIC_PCT.search(line)
-            if m_restic:
-                self.progress_pct = min(100.0, float(m_restic.group(2)))
-                self.stage_label = f"Drive {m_restic.group(1).capitalize()}"
-                self.progress_label = m_restic.group(3).strip()[:44]
-            else:
-                m_stage = _RE_STAGE.search(line)
-                if m_stage:
-                    self.stage_label = f"Stage {m_stage.group(1)}: {m_stage.group(2).strip()[:36]}"
-                else:
-                    m_pct = _RE_GEN_PCT.search(line)
-                    if m_pct:
-                        self.progress_pct = min(100.0, float(m_pct.group(1)))
-                        self.progress_label = ""
+        self._parse_progress_locked(line)
         self._seq += 1
         self._ver += 1
+
+    def _replace_last_locked(self, line: str) -> None:
+        """Update the last line in-place for carriage-return (\r) progress streams."""
+        if not self.lines:
+            self._append_locked(line)
+            return
+        self.lines[-1] = line
+        self.last_output_at = time.monotonic()
+        self._parse_progress_locked(line)
+        # Invalidate wrap cache cleanly for the mutated tail line
+        self._v_gen = -1
+        self._ver += 1
+
+    def show_error(self, title: str, message: str) -> None:
+        """Display a non-fatal error cleanly inside the right log pane."""
+        self.stop()
+        now = time.monotonic()
+        with self._lock:
+            self.lines.clear()
+            self._gen += 1
+            self._seq = 0
+            self._evicted = 0
+            self._reset_cache_locked()
+            self.active = True
+            self.running = False
+            self.stopped = False
+            self.active_action = ""
+            self.title = title
+            self.cmd_str = "(internal error)"
+            self.rc = 1
+            self.follow = True
+            self.scroll_back = 0
+            self.copy_notice = ""
+            self.raw_mode = False
+            self.is_build_log = False
+            self.started_at = now
+            self.last_output_at = now
+            self.ended_at = now
+            self.progress_pct = None
+            self.progress_label = ""
+            self.stage_label = ""
+            for ln in str(message).splitlines() or ["Unknown error"]:
+                self._append_locked(f"ERROR: {ln}")
+            self._append_locked("")
+            self._append_locked(f"─── ✖ FAILED: {title} ───")
+            self._ver += 1
 
     def progress_info(self) -> tuple[float, float, float, float | None, str, str]:
         with self._lock:
@@ -704,9 +762,12 @@ class LogStreamer:
         on_failure=None,
     ) -> None:
         self.stop()
+        stop_ev = threading.Event()
         with self._lock:
             self.lines.clear()
             self._gen += 1
+            my_gen = self._gen
+            self._stop_event = stop_ev
             self._seq = 0
             self._evicted = 0
             self._reset_cache_locked()
@@ -729,12 +790,30 @@ class LogStreamer:
             self.stage_label = ""
             self._ver += 1
 
+        def _fail_early(err_msg: str, code: int) -> None:
+            with self._lock:
+                if self._gen != my_gen:
+                    return
+                self._append_locked(f"ERROR: {err_msg}")
+                self.running = False
+                self.rc = code
+                self.ended_at = time.monotonic()
+                self.active_action = ""
+                self._append_locked("")
+                self._append_locked(f"─── ✖ FAILED: {title} exited with code {code} ───")
+                self._ver += 1
+            if on_failure is not None:
+                try:
+                    on_failure()
+                except Exception as cb_exc:
+                    with self._lock:
+                        if self._gen == my_gen:
+                            self._append_locked(f"ERROR: Failure handler raised: {cb_exc}")
+                            self._ver += 1
+
         err = validate_command(argv)
         if err:
-            with self._lock:
-                self._append_locked(f"ERROR: {err}")
-                self.running = False
-                self.rc = 127
+            _fail_early(err, 127)
             return
 
         env = os.environ.copy()
@@ -755,15 +834,21 @@ class LogStreamer:
                 bufsize=1,
                 errors="replace",
             )
-            self._proc = proc
-        except Exception as exc:
             with self._lock:
-                self._append_locked(f"ERROR: Failed to launch command: {exc}")
-                self.running = False
-                self.rc = 1
+                if self._gen != my_gen:
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except Exception:
+                        pass
+                    return
+                self._proc = proc
+        except Exception as exc:
+            _fail_early(f"Failed to launch command: {exc}", 1)
             return
 
-        def _reader(p: subprocess.Popen) -> None:
+        def _reader(p: subprocess.Popen, gen: int, ev: threading.Event) -> None:
+            cr_pending = False
+            eat_leading_nl = False
             try:
                 assert p.stdout is not None
                 fd = p.stdout.fileno()
@@ -777,13 +862,53 @@ class LogStreamer:
                         chunk = os.read(fd, 4096)
                         if not chunk:
                             break
-                        buf += chunk.decode("utf-8", errors="replace")
-                        while "\n" in buf:
-                            raw, buf = buf.split("\n", 1)
-                            clean = ANSI_RE.sub("", raw.rstrip("\r")).expandtabs(4)
+                        dec = chunk.decode("utf-8", errors="replace")
+                        if eat_leading_nl:
+                            eat_leading_nl = False
+                            if dec.startswith("\n"):
+                                dec = dec[1:]
+                                cr_pending = False
+                        buf += dec
+                        # Handle both \n and standalone \r progress updates (restic/rclone/repo/curl)
+                        while True:
+                            nl_i = buf.find("\n")
+                            cr_i = buf.find("\r")
+                            if nl_i == -1 and cr_i == -1:
+                                break
+                            if cr_i != -1 and (nl_i == -1 or cr_i < nl_i):
+                                if cr_i + 1 < len(buf) and buf[cr_i + 1] == "\n":
+                                    raw = buf[:cr_i]
+                                    buf = buf[cr_i + 2:]
+                                    is_cr_only = False
+                                else:
+                                    # Emit immediately (even if \r is at end of chunk) so
+                                    # flushed progress bars update live; eat a following \n if CRLF.
+                                    if cr_i == len(buf) - 1:
+                                        eat_leading_nl = True
+                                    raw = buf[:cr_i]
+                                    buf = buf[cr_i + 1:]
+                                    is_cr_only = True
+                            else:
+                                raw = buf[:nl_i]
+                                buf = buf[nl_i + 1:]
+                                is_cr_only = False
+                            clean = ANSI_RE.sub("", raw).expandtabs(4)
                             with self._lock:
-                                self._append_locked(clean)
+                                if self._gen != gen:
+                                    return
+                                if cr_pending:
+                                    if clean:
+                                        self._replace_last_locked(clean)
+                                    cr_pending = is_cr_only
+                                elif is_cr_only:
+                                    if clean:
+                                        self._append_locked(clean)
+                                        cr_pending = True
+                                else:
+                                    self._append_locked(clean)
                     else:
+                        if ev.is_set():
+                            break
                         if p.poll() is not None:
                             if post_exit_deadline is None:
                                 post_exit_deadline = time.monotonic() + 0.35
@@ -793,10 +918,16 @@ class LogStreamer:
                     clean = ANSI_RE.sub("", buf.rstrip("\r\n")).expandtabs(4)
                     if clean:
                         with self._lock:
-                            self._append_locked(clean)
+                            if self._gen == gen:
+                                if cr_pending:
+                                    self._replace_last_locked(clean)
+                                else:
+                                    self._append_locked(clean)
             except Exception as exc:
-                with self._lock:
-                    self._append_locked(f"ERROR: Stream interrupted ({exc})")
+                if not ev.is_set():
+                    with self._lock:
+                        if self._gen == gen:
+                            self._append_locked(f"ERROR: Stream interrupted ({exc})")
             finally:
                 try:
                     if p.stdout is not None:
@@ -807,49 +938,75 @@ class LogStreamer:
                     rc = p.wait(timeout=2)
                 except Exception:
                     rc = -1
-                if rc == 0 and on_success is not None:
-                    try:
-                        on_success()
-                    except Exception:
-                        pass
-                elif rc != 0 and not self.stopped and on_failure is not None:
-                    try:
-                        on_failure()
-                    except Exception:
-                        pass
+                was_stopped = ev.is_set()
+                should_cb_ok = False
+                should_cb_fail = False
                 with self._lock:
+                    if self._gen != gen:
+                        # A newer command has already superseded this generation; do not touch its state!
+                        return
+                    if self._proc is p:
+                        self._proc = None
                     self.rc = rc
                     self.running = False
+                    self.stopped = was_stopped
                     self.ended_at = time.monotonic()
-                    if rc == 0 and self.progress_pct is not None:
+                    self.active_action = ""
+                    if rc == 0 and not was_stopped and self.progress_pct is not None:
                         self.progress_pct = 100.0
                     _dur = max(0.0, self.ended_at - self.started_at) if self.started_at else 0.0
                     self._append_locked("")
-                    if self.stopped:
+                    if was_stopped:
                         self._append_locked(f"─── ■ STOPPED: {self.title} cancelled after {fmt_elapsed(_dur)} ───")
                     elif rc == 0:
                         self._append_locked(f"─── ✔ DONE: {self.title} completed (exit 0) in {fmt_elapsed(_dur)} ───")
+                        should_cb_ok = on_success is not None
                     else:
                         self._append_locked(f"─── ✖ FAILED: {self.title} exited with code {rc} after {fmt_elapsed(_dur)} ───")
+                        should_cb_fail = on_failure is not None
                     self._ver += 1
 
-        t = threading.Thread(target=_reader, args=(proc,), daemon=True)
+                # Invoke callbacks AFTER finalizing this generation so chained streamer.start()
+                # (e.g. Full Pipeline -> Pipeline Logs) starts a fresh generation cleanly.
+                if should_cb_ok and on_success is not None:
+                    try:
+                        on_success()
+                    except Exception as cb_exc:
+                        with self._lock:
+                            if self._gen == gen:
+                                self._append_locked(f"ERROR: Post-success callback failed: {cb_exc}")
+                                self._ver += 1
+                elif should_cb_fail and on_failure is not None:
+                    try:
+                        on_failure()
+                    except Exception as cb_exc:
+                        with self._lock:
+                            if self._gen == gen:
+                                self._append_locked(f"ERROR: Post-failure callback failed: {cb_exc}")
+                                self._ver += 1
+
+        t = threading.Thread(target=_reader, args=(proc, my_gen, stop_ev), daemon=True)
         self._thread = t
         t.start()
 
     def stop(self) -> None:
-        p = self._proc
-        self._proc = None
-        if p is not None and p.poll() is None:
-            with self._lock:
+        with self._lock:
+            p = self._proc
+            self._proc = None
+            ev = self._stop_event
+            if ev is not None:
+                ev.set()
+            if p is not None and p.poll() is None:
                 self.stopped = True
                 self._ver += 1
+        if p is not None and p.poll() is None:
             try:
                 os.killpg(p.pid, signal.SIGTERM)
                 p.wait(timeout=1.5)
             except Exception:
                 try:
                     os.killpg(p.pid, signal.SIGKILL)
+                    p.wait(timeout=1.0)
                 except Exception:
                     try:
                         p.kill()
@@ -857,12 +1014,16 @@ class LogStreamer:
                         pass
         with self._lock:
             self.running = False
+            self.active_action = ""
+            if self.started_at and not self.ended_at:
+                self.ended_at = time.monotonic()
             self._ver += 1
 
     def close(self) -> None:
         self.stop()
         with self._lock:
             self.active = False
+            self.active_action = ""
             self._ver += 1
 
     def _sync_wrap_cache_locked(self, text_w: int) -> None:
@@ -994,10 +1155,12 @@ class LogStreamer:
         if not text:
             with self._lock:
                 self.copy_notice = "nothing to copy"
+                self._ver += 1
             return
         via = copy_to_clipboard(text)
         with self._lock:
             self.copy_notice = f"✓ copied all {n} lines ({via})" if via else "clipboard unavailable"
+            self._ver += 1
 
     def copy_selection(self, text: str) -> None:
         if not text:
@@ -1007,6 +1170,7 @@ class LogStreamer:
         label = f"{len(text)} chars" if n == 1 else f"{n} lines"
         with self._lock:
             self.copy_notice = f"✓ copied {label} ({via})" if via else "clipboard unavailable"
+            self._ver += 1
 
 
 class State:
@@ -1347,10 +1511,17 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         streamer.start(f"Update OTA ({tag})", argv, extra_env=b_env)
 
     def _run_bugreport(raw: str) -> None:
-        parts = shlex.split(raw.strip()) if raw.strip() else []
+        try:
+            parts = shlex.split(raw.strip()) if raw.strip() else []
+        except ValueError as exc:
+            streamer.show_error("Scan Bugreport", f"Invalid input quoting: {exc}")
+            return
         if not parts:
             return
         path = os.path.expanduser(parts[0])
+        if not os.path.exists(path):
+            streamer.show_error("Scan Bugreport", f"Bugreport file not found: {path}")
+            return
         argv = ["python3", "tools/studio.py", "--bugreport"]
         if len(parts) > 1:
             argv.extend(["--area", parts[1]])
@@ -1361,14 +1532,20 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         tok = raw_val.strip()
         if not tok:
             return
-        tok_path = Path.home() / ".config" / "crdroid-gh-token"
-        tok_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        tok_path.write_text(tok, encoding="utf-8")
-        os.chmod(tok_path, 0o600)
+        tok_path = Path(os.environ.get("TOKEN_FILE", str(Path.home() / ".config" / "crdroid-gh-token")))
+        try:
+            tok_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            tok_path.write_text(tok, encoding="utf-8")
+            os.chmod(tok_path, 0o600)
+        except OSError as exc:
+            streamer.show_error("Save GitHub PAT", f"Failed to write {tok_path}: {exc}")
+            return
+        st.refresh_health()
         _run_gh_check()
 
     def _run_gh_check() -> None:
         def _ask_new_token() -> None:
+            st.refresh_health()
             streamer.queue_input({
                 "label": "New GitHub PAT (saved 0600)",
                 "value": "",
@@ -1380,7 +1557,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         streamer.start(
             "GH Token Check",
             ["tools/cloud.sh", "gh-check"],
-            on_success=lambda: st.mark_done("gh"),
+            on_success=lambda: (st.mark_done("gh"), st.refresh_health()),
             on_failure=_ask_new_token,
         )
 
@@ -1469,7 +1646,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
                         })
                     if any(r.get("offline") for r in rels):
                         picker["subtitle"] = "Offline mode (local builds) · ↑↓ select · ⏎ choose · esc cancel"
-                    picker["items"] = items
+                    if not items:
+                        picker["error"] = "No GitHub releases or local builds found."
+                    else:
+                        picker["items"] = items
             except Exception as exc:
                 picker["error"] = str(exc)[:240]
             finally:
@@ -1568,7 +1748,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
                         b_picker["error"] = (p.stderr or p.stdout or "Failed to list builds").strip()[:240]
                     else:
                         data = json.loads(p.stdout)
-                        b_picker["items"] = [
+                        b_items = [
                             {
                                 "label": f"{b['android']} · {b['build_id']}",
                                 "meta": b["zip"],
@@ -1578,6 +1758,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
                             }
                             for b in data.get("builds", [])
                         ]
+                        if not b_items:
+                            b_picker["error"] = f"No stock builds found for channel '{ch}'."
+                        else:
+                            b_picker["items"] = b_items
                 except Exception as exc:
                     b_picker["error"] = str(exc)[:240]
                 finally:
@@ -2535,7 +2719,7 @@ def draw_log_pane(
         pct_txt = f" {prog_pct:5.1f}%" if (prog_pct % 1) else f" {int(prog_pct):3d}%"
         detail = " · ".join(x for x in (prog_lbl, stage_lbl) if x)
         info_txt = f"{pct_txt}" + (f" · {detail}" if detail else "")
-        bar_col = C_GREEN if (not running and rc == 0) else (C_RED if (not running and rc) else C_CORAL)
+        bar_col = C_AMBER if (not running and stopped) else (C_GREEN if (not running and rc == 0) else (C_RED if (not running and rc) else C_CORAL))
     elif running:
         pos = int(now * 10) % max(1, bar_w)
         chars = ["─"] * bar_w
@@ -2742,6 +2926,14 @@ def tui_main(stdscr) -> None:
             streamer.start("Build Logs (Clean)", ["tools/cloud.sh", "logs"], raw_mode=False, is_build_log=True)
         else:
             streamer.start("Build Logs (Full Raw)", ["tools/cloud.sh", "logs", "--full"], raw_mode=True, is_build_log=True)
+
+    def _safe_invoke(label: str, fn, *args) -> bool:
+        try:
+            fn(*args)
+            return True
+        except Exception as exc:
+            streamer.show_error(label or "Action Error", f"{type(exc).__name__}: {exc}")
+            return False
 
     if hasattr(curses, "set_escdelay"):
         try:
@@ -2992,10 +3184,6 @@ def tui_main(stdscr) -> None:
             # ── 2B. RIGHT (80%): INLINE PICKER, LOGS, OR TYPOGRAPHIC GUIDE ─
             if pending_picker is not None:
                 draw_picker_pane(stdscr, right_y, right_x, right_h, right_w, pending_picker)
-            elif pending_picker is not None:
-                safe_put(stdscr, prompt_y, in_x, "❯ ", 2, curses.color_pair(C_CORAL) | curses.A_BOLD)
-                pk_hint = f"{pending_picker.get('title', 'Select')}  ·  ↑↓ move · ⏎ choose · click row · esc back"
-                safe_put(stdscr, prompt_y, in_x + 2, truncate_w(pk_hint, in_w - 2), in_w - 2, curses.color_pair(C_SUB))
             elif streamer.active:
                 sel_r = (drag_start, drag_end) if (drag_start is not None and drag_end is not None) else None
                 log_meta = draw_log_pane(stdscr, right_y, right_x, right_h, right_w, streamer, zoomed=zoomed, sel_range=sel_r)
@@ -3220,6 +3408,10 @@ def tui_main(stdscr) -> None:
                 safe_put(stdscr, prompt_y, in_x + pw, val_disp, avail, curses.color_pair(C_TEXT) | curses.A_BOLD)
                 if in_w > pw + disp_width(i_right) + 8:
                     safe_put(stdscr, prompt_y, in_x + in_w - disp_width(i_right), i_right, disp_width(i_right), curses.color_pair(C_MUTED))
+            elif pending_picker is not None:
+                safe_put(stdscr, prompt_y, in_x, "❯ ", 2, curses.color_pair(C_CORAL) | curses.A_BOLD)
+                pk_hint = f"{pending_picker.get('title', 'Select')}  ·  ↑↓ move · ⏎ choose · click row · esc back"
+                safe_put(stdscr, prompt_y, in_x + 2, truncate_w(pk_hint, in_w - 2), in_w - 2, curses.color_pair(C_SUB))
             elif st.filtering or st.query:
                 safe_put(stdscr, prompt_y, in_x, "❯ /", 3, curses.color_pair(C_CORAL) | curses.A_BOLD)
                 q_disp = st.query + ("▌" if st.filtering else "")
@@ -3349,8 +3541,8 @@ def tui_main(stdscr) -> None:
                                                 cb = pk.get("on_select")
                                                 pending_picker = None
                                                 if cb:
-                                                    cb(chosen_item)
-                                                    if streamer.running:
+                                                    _safe_invoke(pk.get("title", "Picker"), cb, chosen_item)
+                                                    if streamer.running or streamer.active:
                                                         focus = "right"
                                             else:
                                                 pk["sel"] = clicked_idx
@@ -3361,8 +3553,8 @@ def tui_main(stdscr) -> None:
                         cb = pk.get("on_select")
                         pending_picker = None
                         if cb:
-                            cb(chosen_item)
-                            if streamer.running:
+                            _safe_invoke(pk.get("title", "Picker"), cb, chosen_item)
+                            if streamer.running or streamer.active:
                                 focus = "right"
                 continue
 
@@ -3425,7 +3617,7 @@ def tui_main(stdscr) -> None:
                     pending_confirm = None
                     if act_lbl:
                         streamer.active_action = act_lbl
-                    fn_run()
+                    _safe_invoke(act_lbl or "Confirmed Action", fn_run)
                     focus = "right"
                 elif key in (ord("n"), ord("N"), 27):
                     pending_confirm = None
@@ -3438,9 +3630,10 @@ def tui_main(stdscr) -> None:
                     val = pending_input["value"]
                     cb = pending_input["on_submit"]
                     want_focus = pending_input.get("focus_right", True)
+                    inp_lbl = pending_input.get("label", "Input")
                     pending_input = None
-                    cb(val)
-                    if want_focus:
+                    _safe_invoke(inp_lbl, cb, val)
+                    if want_focus or streamer.active:
                         focus = "right"
                 elif key in (curses.KEY_BACKSPACE, 127, 8):
                     pending_input["value"] = pending_input["value"][:-1]
@@ -3462,15 +3655,16 @@ def tui_main(stdscr) -> None:
                             inp = cur_item["input"]
                             pending_input = {"label": inp["label"], "value": inp.get("default", ""), "on_submit": inp["on_submit"], "focus_right": True}
                         elif cur_item.get("confirm"):
-                            pending_confirm = {"prompt": cur_item["confirm"], "fn": cur_item["fn"]}
+                            pending_confirm = {"prompt": cur_item["confirm"], "fn": cur_item["fn"], "action_label": cur_item.get("label", "")}
                         elif cur_item.get("inline"):
-                            cur_item["fn"]()
+                            streamer.active_action = cur_item.get("label", "")
+                            _safe_invoke(cur_item.get("label", "Action"), cur_item["fn"])
                             focus = "right"
                         else:
                             set_drag_tracking(False)
                             curses.endwin()
                             try:
-                                cur_item["fn"]()
+                                _safe_invoke(cur_item.get("label", "Action"), cur_item["fn"])
                             finally:
                                 stdscr.clear()
                                 stdscr.noutrefresh()
@@ -3559,9 +3753,13 @@ def tui_main(stdscr) -> None:
                         continue
                     elif hit_hdr and hit_hdr.startswith("tab:"):
                         st.tab_idx = int(hit_hdr.split(":", 1)[1]) % len(SPRINT_TABS)
+                        target_tab = SPRINT_TABS[st.tab_idx]["id"]
                         st.query = ""
                         st.filtering = False
-                        sel_pos = 0
+                        menu = build_menu(st, streamer)
+                        selectable = [i for i, item in enumerate(menu) if item["type"] == "ACTION"]
+                        _cached_sig = st.menu_sig()
+                        sel_pos = next((sp for sp, mi in enumerate(selectable) if menu[mi].get("tab") == target_tab), 0)
                         guide_scroll = 0
                         focus = "left"
                         continue
@@ -3624,14 +3822,22 @@ def tui_main(stdscr) -> None:
                     sel_pos = menu_row_map[my_ev]
             elif key in (curses.KEY_RIGHT, ord("l")):
                 st.tab_idx = (st.tab_idx + 1) % len(SPRINT_TABS)
+                target_tab = SPRINT_TABS[st.tab_idx]["id"]
                 st.query = ""
-                sel_pos = 0
+                menu = build_menu(st, streamer)
+                selectable = [i for i, item in enumerate(menu) if item["type"] == "ACTION"]
+                _cached_sig = st.menu_sig()
+                sel_pos = next((sp for sp, mi in enumerate(selectable) if menu[mi].get("tab") == target_tab), 0)
                 guide_scroll = 0
                 focus = "left"
             elif key in (curses.KEY_LEFT, ord("h")):
                 st.tab_idx = (st.tab_idx - 1) % len(SPRINT_TABS)
+                target_tab = SPRINT_TABS[st.tab_idx]["id"]
                 st.query = ""
-                sel_pos = 0
+                menu = build_menu(st, streamer)
+                selectable = [i for i, item in enumerate(menu) if item["type"] == "ACTION"]
+                _cached_sig = st.menu_sig()
+                sel_pos = next((sp for sp, mi in enumerate(selectable) if menu[mi].get("tab") == target_tab), 0)
                 guide_scroll = 0
                 focus = "left"
             elif key == ord("/"):
@@ -3694,12 +3900,13 @@ def tui_main(stdscr) -> None:
                 elif selectable:
                     sel_pos = (sel_pos + steps) % len(selectable)
             elif ord("1") <= key <= ord("5"):
-                target_tab = SPRINT_TABS[(key - ord("1")) % len(SPRINT_TABS)]["id"]
+                st.tab_idx = (key - ord("1")) % len(SPRINT_TABS)
+                target_tab = SPRINT_TABS[st.tab_idx]["id"]
                 st.query = ""
-                for sp, mi in enumerate(selectable):
-                    if menu[mi].get("tab") == target_tab:
-                        sel_pos = sp
-                        break
+                menu = build_menu(st, streamer)
+                selectable = [i for i, item in enumerate(menu) if item["type"] == "ACTION"]
+                _cached_sig = st.menu_sig()
+                sel_pos = next((sp for sp, mi in enumerate(selectable) if menu[mi].get("tab") == target_tab), 0)
                 guide_scroll = 0
                 focus = "left"
             elif key == 9:
@@ -3788,13 +3995,13 @@ def tui_main(stdscr) -> None:
                     pending_confirm = {"prompt": cur_item["confirm"], "fn": cur_item["fn"], "action_label": cur_item.get("label", "")}
                 elif cur_item.get("inline"):
                     streamer.active_action = cur_item.get("label", "")
-                    cur_item["fn"]()
+                    _safe_invoke(cur_item.get("label", "Action"), cur_item["fn"])
                     focus = "right"
                 else:
                     set_drag_tracking(False)
                     curses.endwin()
                     try:
-                        cur_item["fn"]()
+                        _safe_invoke(cur_item.get("label", "Action"), cur_item["fn"])
                     finally:
                         stdscr.clear()
                         stdscr.noutrefresh()
