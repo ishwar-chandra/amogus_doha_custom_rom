@@ -546,8 +546,7 @@ if [ "${STAMP_BOOTANIM:-1}" = 1 ]; then
     fi
   fi
   if python3 -c "import PIL" 2>/dev/null; then
-    SCRIPT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    python3 - "$SRC" "${BOOTANIM_LINE1:-Maintained by Ishwar Chandra}" "${BOOTANIM_LINE2:-github.com/ishwar-chandra}" "${BOOTANIM_CANVAS_W:-1080}" "${BOOTANIM_CANVAS_H:-2280}" "${BOOTANIM_LOGO_SCALE:-0.80}" "${BOOTANIM_FONT:-$SCRIPT_ROOT/assets/fonts/PlaywriteID.ttf}" <<'BOOTANIM_PY' || echo "build.sh: bootanimation stamp skipped (non-fatal)"
+    python3 - "$SRC" "${BOOTANIM_LINE1:-Maintained by Ishwar Chandra}" "${BOOTANIM_LINE2:-github.com/ishwar-chandra}" "${BOOTANIM_CANVAS_W:-1080}" "${BOOTANIM_CANVAS_H:-2280}" "${BOOTANIM_LOGO_SCALE:-0.80}" "${BOOTANIM_FONT:-$HERE/assets/fonts/PlaywriteID.ttf}" <<'BOOTANIM_PY' || echo "build.sh: bootanimation stamp skipped (non-fatal)"
 import hashlib, io, math, os, re, shutil, sys, tarfile, zipfile
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -602,10 +601,10 @@ def load_font(cands, size):
                         f.set_variation_by_axes([400])
                 except Exception:
                     pass
-                return f
+                return f, c
             except Exception:
                 pass
-    return ImageFont.load_default()
+    return ImageFont.load_default(), "default"
 
 def rewrite_desc_txt(raw: bytes, tw: int, th: int) -> bytes:
     if tw <= 0 or th <= 0:
@@ -707,55 +706,104 @@ def make_slanted_reveal_mask(w: int, h: int, x_edge: float, feather: float = 18.
                 mp[x, y] = int(round(255.0 * (diff + feather) / (2.0 * feather)))
     return m
 
+L1_GRAD_STOPS = [
+    (0.00, (255, 118, 118)),
+    (0.22, (255, 196, 102)),
+    (0.46, (124, 240, 178)),
+    (0.72, (104, 214, 255)),
+    (1.00, (192, 152, 255)),
+]
+L2_GRAD_STOPS = [
+    (0.00, (125, 211, 252)),
+    (0.50, (165, 200, 255)),
+    (1.00, (196, 174, 255)),
+]
+
+def sample_gradient(stops, t: float):
+    t = max(0.0, min(1.0, t))
+    if t <= stops[0][0]:
+        return stops[0][1]
+    for i in range(len(stops) - 1):
+        t0, c0 = stops[i]
+        t1, c1 = stops[i + 1]
+        if t <= t1:
+            u = (t - t0) / max(1e-6, (t1 - t0))
+            return tuple(int(round(c0[k] + (c1[k] - c0[k]) * u)) for k in range(3))
+    return stops[-1][1]
+
+def make_gradient_text(alpha_mask: Image.Image, stops, glow_alpha: int = 75):
+    w, h = alpha_mask.size
+    box = alpha_mask.getbbox()
+    if not box:
+        return Image.new("RGBA", (w, h), (0, 0, 0, 0)), (0, 0, w, h)
+    x0, _, x1, _ = box
+    span = max(1, x1 - x0)
+    grad = Image.new("RGB", (w, h), (0, 0, 0))
+    px = grad.load()
+    for x in range(max(0, x0 - 20), min(w, x1 + 20)):
+        c = sample_gradient(stops, (x - x0) / float(span))
+        for y in range(h):
+            px[x, y] = c
+    colored = grad.convert("RGBA")
+    colored.putalpha(alpha_mask)
+
+    glow_a = alpha_mask.filter(ImageFilter.GaussianBlur(radius=5.0)).point(lambda p: int(p * glow_alpha / 255.0))
+    glow = grad.convert("RGBA")
+    glow.putalpha(glow_a)
+
+    sh_a = alpha_mask.point(lambda p: int(p * 175 / 255))
+    shadow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    sh_fill = Image.new("RGBA", (w, h), (0, 0, 0, 255))
+    sh_fill.putalpha(sh_a)
+    shadow.paste(sh_fill, (0, 2))
+
+    out = Image.alpha_composite(shadow, glow)
+    out = Image.alpha_composite(out, colored)
+    return out, box
+
 class FooterAnimator:
-    """Pre-renders Playwrite Indonesia line1 + Inter Regular line2 and generates
-    per-frame sequential handwriting reveal strips for part0 (steady for part1+)."""
+    """Pre-renders colorful crDroid-spectrum Playwrite Indonesia line1 + cyan-lavender
+    Inter Regular line2 and generates per-frame sequential handwriting reveal strips."""
     def __init__(self, w: int, h: int):
         self.w = w
         self.h = h
-        self.strip_h = max(180, int(round(h * 0.115)))
+        self.strip_h = max(220, int(round(h * 0.125)))
         self.strip_y0 = h - self.strip_h
 
-        s1 = max(16, int(round(w * 0.030)))
-        s2 = max(12, int(round(w * 0.022)))
-        f1 = load_font(FONT_SCRIPT_CANDS, s1)
-        f2 = load_font(FONT_REG_CANDS, s2)
-        t2 = max(0.8, w * 0.0014)
+        s1 = max(20, int(round(w * 0.037)))
+        s2 = max(14, int(round(w * 0.024)))
+        f1, self.font1_path = load_font(FONT_SCRIPT_CANDS, s1)
+        f2, self.font2_path = load_font(FONT_REG_CANDS, s2)
+        t2 = max(0.8, w * 0.0016)
 
-        self.l1_layer = Image.new("RGBA", (w, self.strip_h), (0, 0, 0, 0))
-        d1 = ImageDraw.Draw(self.l1_layer)
+        m1 = Image.new("L", (w, self.strip_h), 0)
+        d1 = ImageDraw.Draw(m1)
         b1 = d1.textbbox((0, 0), line1, font=f1)
         w1 = b1[2] - b1[0]
         h1 = b1[3] - b1[1]
 
-        self.l2_layer = Image.new("RGBA", (w, self.strip_h), (0, 0, 0, 0))
-        d2 = ImageDraw.Draw(self.l2_layer)
+        m2 = Image.new("L", (w, self.strip_h), 0)
+        d2 = ImageDraw.Draw(m2)
         w2 = tracked_width(d2, line2, f2, t2)
 
-        bottom_pad = max(24, int(round(h * 0.046)))
-        gap = max(10, int(round(s1 * 0.55)))
+        bottom_pad = max(28, int(round(h * 0.048)))
+        gap = max(14, int(round(s1 * 0.52)))
         y2 = self.strip_h - bottom_pad - s2
         y1 = y2 - gap - h1 - b1[1]
         x1 = (w - w1) / 2.0 - b1[0]
         x2 = (w - w2) / 2.0
 
         # Render full string at once so HarfBuzz keeps Playwrite cursive connections intact
-        for dx, dy in ((0, 1), (0, 2)):
-            d1.text((x1 + dx, y1 + dy), line1, font=f1, fill=(0, 0, 0, 170))
-        d1.text((x1, y1), line1, font=f1, fill=(246, 248, 252, 248))
+        d1.text((x1, y1), line1, font=f1, fill=255)
+        draw_tracked(d2, x2, y2, line2, f2, 240, t2)
 
-        for dx, dy in ((0, 1), (0, 2)):
-            draw_tracked(d2, x2 + dx, y2 + dy, line2, f2, (0, 0, 0, 165), t2)
-        draw_tracked(d2, x2, y2, line2, f2, (162, 186, 214, 222), t2)
-
+        self.l1_layer, self.l1_box = make_gradient_text(m1, L1_GRAD_STOPS, glow_alpha=75)
+        self.l2_layer, self.l2_box = make_gradient_text(m2, L2_GRAD_STOPS, glow_alpha=45)
         self.steady = Image.alpha_composite(self.l1_layer, self.l2_layer)
-        l1_alpha = self.l1_layer.split()[3]
-        self.l1_box = l1_alpha.getbbox() or (0, 0, w, self.strip_h)
-        self.l2_box = self.l2_layer.split()[3].getbbox() or (0, 0, w, self.strip_h)
 
-        # Precompute vertical stroke centroid per x column for the subtle pen-tip sheen
+        # Precompute vertical stroke centroid per x column for the color-matched pen-tip glint
         self.col_y = {}
-        px_a = l1_alpha.load()
+        px_a = m1.load()
         last_y = (self.l1_box[1] + self.l1_box[3]) / 2.0
         for x in range(self.l1_box[0], self.l1_box[2]):
             ys = [y for y in range(self.l1_box[1], self.l1_box[3]) if px_a[x, y] > 40]
@@ -794,10 +842,11 @@ class FooterAnimator:
                 cx = max(self.l1_box[0], min(self.l1_box[2] - 1, int(round(x_edge))))
                 cy = self.col_y[cx]
                 spark = math.sin(p1 * math.pi) ** 0.5
+                gc = sample_gradient(L1_GRAD_STOPS, (cx - self.l1_box[0]) / max(1.0, float(self.l1_box[2] - self.l1_box[0])))
                 glint = Image.new("RGBA", (self.w, self.strip_h), (0, 0, 0, 0))
                 gd = ImageDraw.Draw(glint)
-                gd.ellipse([cx - 14, cy - 14, cx + 14, cy + 14], fill=(150, 205, 255, int(115 * spark)))
-                gd.ellipse([cx - 5, cy - 5, cx + 5, cy + 5], fill=(255, 255, 255, int(220 * spark)))
+                gd.ellipse([cx - 16, cy - 16, cx + 16, cy + 16], fill=(gc[0], gc[1], gc[2], int(145 * spark)))
+                gd.ellipse([cx - 5, cy - 5, cx + 5, cy + 5], fill=(255, 255, 255, int(230 * spark)))
                 glint = glint.filter(ImageFilter.GaussianBlur(radius=4.5))
                 strip = Image.alpha_composite(strip, glint)
 
@@ -878,7 +927,7 @@ def stamp_image_bytes(data: bytes, name: str, union_bbox, anim_cache: dict, intr
         out_im.save(buf, format="PNG")
     return buf.getvalue()
 
-BOOTANIM_STAMP_VER = "v1"
+BOOTANIM_STAMP_VER = "v2"
 
 def sha256_file(p: Path) -> str:
     h = hashlib.sha256()
@@ -1015,7 +1064,8 @@ else:
         if n < 0:
             print(f"build.sh: bootanimation already stamped (unchanged) in {p.relative_to(src_root)}")
         else:
-            print(f"build.sh: stamped {n} bootanimation frame(s) ({canvas_w}x{canvas_h}, logo {int(round(logo_scale*100))}%, Playwrite ID writing) in {p.relative_to(src_root)} ('{line1}' / '{line2}')")
+            _, _f1 = load_font(FONT_SCRIPT_CANDS, 40)
+            print(f"build.sh: stamped {n} bootanimation frame(s) ({canvas_w}x{canvas_h}, logo {int(round(logo_scale*100))}%, font={os.path.basename(_f1)}, color gradient) in {p.relative_to(src_root)} ('{line1}' / '{line2}')")
 BOOTANIM_PY
   fi
 fi
