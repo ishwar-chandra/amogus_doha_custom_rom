@@ -1450,8 +1450,13 @@ mount_ssds() {
       done
       if [ -d "$mnt/src" ] && [ "$(stat -c '%u' "$mnt/src" 2>/dev/null || echo 0)" != "$(id -u)" ]; then
         _old_uid=$(stat -c '%u' "$mnt/src" 2>/dev/null || echo 0)
-        echo "mount_ssds: fixing persistent disk UID mismatch ($_old_uid -> $(id -u)) on $mnt..." >&2
-        sudo chown -R "$(id -u):$(id -g)" "$mnt"
+        _cur_uid=$(id -u)
+        echo "mount_ssds: id-mapping persistent disk UID $_old_uid -> $_cur_uid on $mnt (instant, no chown)..." >&2
+        if sudo mount -o "bind,X-mount.idmap=b:0:0:1 b:${_old_uid}:${_cur_uid}:1" "$mnt" "$mnt" 2>/dev/null; then
+          echo "mount_ssds: idmap mount active on $mnt" >&2
+        else
+          echo "WARN: idmap mount failed for $_old_uid -> $_cur_uid; run 'sudo chown -R $_cur_uid:$_cur_uid $mnt/src/.repo' if repo fails" >&2
+        fi
       fi
       git config --global --add safe.directory "$mnt/manifest" 2>/dev/null || true
     else
