@@ -1444,14 +1444,19 @@ mount_ssds() {
       # Reusing a persistent data disk on a recreated VM can leave files owned
       # by the previous VM's numeric UID. Map the entire mount instantly in kernel
       # VFS via X-mount.idmap (~5ms, zero disk I/O) instead of a slow chown -R.
+      # Swap both directions (_old_uid <-> _cur_uid) so any file already bearing
+      # _cur_uid on disk remains a valid mapped UID (avoiding EOVERFLOW on chown).
+      if [ -d "$mnt/manifest" ] && [ "$(stat -c '%u' "$mnt/manifest" 2>/dev/null || echo 0)" = 65534 ]; then
+        sudo umount "$mnt" 2>/dev/null || true
+      fi
       if [ -d "$mnt/src" ] && [ "$(stat -c '%u' "$mnt/src" 2>/dev/null || echo 0)" != "$(id -u)" ]; then
         _old_uid=$(stat -c '%u' "$mnt/src" 2>/dev/null || echo 0)
         _cur_uid=$(id -u)
-        echo "mount_ssds: id-mapping persistent disk UID $_old_uid -> $_cur_uid on $mnt (instant, no chown)..." >&2
-        if sudo mount -o "bind,X-mount.idmap=b:0:0:1 b:${_old_uid}:${_cur_uid}:1" "$mnt" "$mnt" 2>/dev/null; then
+        echo "mount_ssds: id-mapping persistent disk UID $_old_uid <-> $_cur_uid on $mnt (instant, no chown)..." >&2
+        if sudo mount -o "bind,X-mount.idmap=b:0:0:1 b:${_old_uid}:${_cur_uid}:1 b:${_cur_uid}:${_old_uid}:1" "$mnt" "$mnt" 2>/dev/null; then
           echo "mount_ssds: idmap mount active on $mnt" >&2
         else
-          echo "WARN: idmap mount failed for $_old_uid -> $_cur_uid; run 'sudo chown -R $_cur_uid:$_cur_uid $mnt/src/.repo' if repo fails" >&2
+          echo "WARN: idmap mount failed for $_old_uid <-> $_cur_uid" >&2
         fi
       fi
       for _small in "$mnt/manifest" "$mnt/zips"; do
