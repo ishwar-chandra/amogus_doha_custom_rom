@@ -620,8 +620,11 @@ def rewrite_desc_txt(raw: bytes, tw: int, th: int) -> bytes:
         if m:
             eol = ln[len(stripped):] or "\n"
             lines[idx] = f"{m.group(1)}{tw}{m.group(3)}{th}{m.group(5)}{m.group(6)}{m.group(7)}{eol}"
-            return "".join(lines).encode("utf-8")
-    return raw
+            break
+    # Allow bootanimation outro (part2) to exit immediately once Android finishes booting
+    # instead of blocking for 60 extra frames (~2s) after boot_progress_enable_screen.
+    out = re.sub(r"(?m)^(\s*)c(\s+1\s+\d+\s+part2\b)", r"\1p\2", "".join(lines))
+    return out.encode("utf-8")
 
 def patch_sibling_bootanim_files(folder: Path, tw: int, th: int) -> None:
     if tw <= 0 or th <= 0:
