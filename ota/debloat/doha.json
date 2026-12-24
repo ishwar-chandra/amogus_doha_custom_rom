@@ -3,9 +3,9 @@
     {
       "filename": "crDroid-doha-20261224-erofs-debloat.zip",
       "download": "https://github.com/ishwar-chandra/amogus_doha_custom_rom/releases/download/crdroid-20261224-erofs/crDroid-doha-20261224-erofs-debloat.zip",
-      "timestamp": 1798124803,
-      "sha256": "1b2470807deff738a9de291a963127076719be3b9f97ddf9914b4980894a0182",
-      "size": 1474727957,
+      "timestamp": 1798127656,
+      "sha256": "dd6f54b0cdc5c3d01cddc7ed996d6506456f1462ef9b2c496dd52b5c1399a7e2",
+      "size": 1474632585,
       "version": "13.2",
       "buildtype": "user",
       "os_patch_level": "2026-12-01",
