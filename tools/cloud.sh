@@ -146,6 +146,9 @@ DISK_MODE=${DISK_MODE:-pd}
 DATA_DISK_GB=${DATA_DISK_GB:-400}
 DATA_DISK_TYPE=${DATA_DISK_TYPE:-pd-standard}
 DATA_DISK_KEEP=${DATA_DISK_KEEP:-1}
+# Machine-independent VM SSH/build account so any client machine (Arch, Termux,
+# laptop, CI) reuses the same VM home, ~/bin/repo, and /mnt/build UID/GID.
+BUILD_USER=${BUILD_USER:-builder}
 # SPOT=0 : on-demand VM (default; never preempted/reclaimed by GCP).
 # SPOT=1 : opt-in GCP Spot VM.
 SPOT=${SPOT:-0}
@@ -305,7 +308,7 @@ gcloud_() {
         *) [ -z "$target" ] && target=$1; shift ;;
       esac
     done
-    local mux_user="${VUSER:-$(id -un)}"
+    local mux_user="${VUSER:-$BUILD_USER}"
     case "$target" in *@*) mux_user="${target%@*}" ;; esac
     local rc=0
 
@@ -390,7 +393,7 @@ gcloud_() {
     shift 2
     local orig_scp=("$@")
     if [ -n "${VM_IP:-}" ] && [ -f "$GCE_SSH_KEY" ]; then
-      local mux_user="${VUSER:-$(id -un)}"
+      local mux_user="${VUSER:-$BUILD_USER}"
       local scp_args=(
         -i "$GCE_SSH_KEY"
         -o IdentitiesOnly=yes
@@ -599,7 +602,7 @@ resolve_vuser() {
             awk -F': *' '$1 ~ /\.key$/ {k=$2; next}
                          $1 ~ /\.value$/ && k=="doha-build-user" {print $2; exit}' || true)
   fi
-  case ${VUSER:-} in ''|*[!A-Za-z0-9._-]*) VUSER=$(id -un) ;; esac
+  case ${VUSER:-} in ''|*[!A-Za-z0-9._-]*) VUSER=$BUILD_USER ;; esac
   VM=$VUSER@$NAME
   _save_vm_cache
 }
@@ -1433,7 +1436,14 @@ mount_ssds() {
       # Reusing a persistent data disk on a recreated VM can leave files owned
       # by the previous VM's numeric UID, triggering git dubious-ownership errors.
       if [ -d "$mnt/manifest" ] && [ "$(stat -c '%u' "$mnt/manifest" 2>/dev/null || echo 0)" != "$(id -u)" ]; then
-        sudo chown -R "$(id -u):$(id -g)" "$mnt"
+        sudo chown -R "$(id -u):$(id -g)" "$mnt/manifest"
+      fi
+      if [ -d "$mnt/src" ] && [ "$(stat -c '%u' "$mnt/src" 2>/dev/null || echo 0)" != "$(id -u)" ]; then
+        if [ "${FORCE_CHOWN:-0}" = 1 ] || [ ! -d "$mnt/src/out" ]; then
+          sudo chown -R "$(id -u):$(id -g)" "$mnt"
+        else
+          echo "WARN: $mnt/src is owned by UID $(stat -c '%u' "$mnt/src") (current $(id -u)); skipping slow chown -R over out/ (set FORCE_CHOWN=1 to force)" >&2
+        fi
       fi
       git config --global --add safe.directory "$mnt/manifest" 2>/dev/null || true
     else
@@ -2141,6 +2151,7 @@ create)
   gcloud_ compute instances create "$NAME" \
     --machine-type "$SYNC_MACHINE" \
     --labels=doha-build=1 \
+    --metadata=doha-build-user="$BUILD_USER" \
     --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud \
     --boot-disk-size "$DISK" --boot-disk-type "$DISK_TYPE" \
     "${ssd[@]}" \
