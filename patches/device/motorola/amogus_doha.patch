@@ -333,6 +333,21 @@ index b6c6f68..06165d4 100644
 +    <!-- Slightly quicker app transitions; user can still change the scale. -->
 +    <item name="config_appTransitionAnimationDurationScaleDefault" format="float" type="dimen">0.8</item>
  </resources>
+diff --git a/rro_overlays/FrameworkOverlays/doha_overlay/res/xml/power_profile.xml b/rro_overlays/FrameworkOverlays/doha_overlay/res/xml/power_profile.xml
+index 8e12a34..9c45b12 100644
+--- a/rro_overlays/FrameworkOverlays/doha_overlay/res/xml/power_profile.xml
++++ b/rro_overlays/FrameworkOverlays/doha_overlay/res/xml/power_profile.xml
+@@ -6,6 +6,10 @@
+     <item name="wifi.on">0.597</item>
+     <item name="wifi.active">41.623</item>
+     <item name="wifi.scan">65.088</item>
++    <item name="wifi.controller.idle">1</item>
++    <item name="wifi.controller.rx">120</item>
++    <item name="wifi.controller.tx">200</item>
++    <item name="wifi.controller.voltage">3700</item>
+     <item name="camera.avg">445.836</item>
+     <item name="camera.flashlight">108.367</item>
+     <item name="gps.on">57.904</item>
 diff --git a/sepolicy/recovery/init.te b/sepolicy/recovery/init.te
 new file mode 100644
 index 0000000..8971ac0
