@@ -1449,11 +1449,9 @@ mount_ssds() {
         fi
       done
       if [ -d "$mnt/src" ] && [ "$(stat -c '%u' "$mnt/src" 2>/dev/null || echo 0)" != "$(id -u)" ]; then
-        if [ "${FORCE_CHOWN:-0}" = 1 ] || [ ! -d "$mnt/src/out" ]; then
-          sudo chown -R "$(id -u):$(id -g)" "$mnt"
-        else
-          echo "WARN: $mnt/src is owned by UID $(stat -c '%u' "$mnt/src") (current $(id -u)); skipping slow chown -R over out/ (set FORCE_CHOWN=1 to force)" >&2
-        fi
+        _old_uid=$(stat -c '%u' "$mnt/src" 2>/dev/null || echo 0)
+        echo "mount_ssds: fixing persistent disk UID mismatch ($_old_uid -> $(id -u)) on $mnt..." >&2
+        sudo chown -R "$(id -u):$(id -g)" "$mnt"
       fi
       git config --global --add safe.directory "$mnt/manifest" 2>/dev/null || true
     else
