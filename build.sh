@@ -539,23 +539,29 @@ if [ "${STAMP_BOOTANIM:-1}" = 1 ]; then
     fi
   fi
   if python3 -c "import PIL" 2>/dev/null; then
-    python3 - "$SRC" "${BOOTANIM_LINE1:-Maintained by Ishwar Chandra}" "${BOOTANIM_LINE2:-github.com/ishwar-chandra}" <<'BOOTANIM_PY' || echo "build.sh: bootanimation stamp skipped (non-fatal)"
-import io, os, shutil, sys, tarfile, zipfile
+    SCRIPT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    python3 - "$SRC" "${BOOTANIM_LINE1:-Maintained by Ishwar Chandra}" "${BOOTANIM_LINE2:-github.com/ishwar-chandra}" "${BOOTANIM_CANVAS_W:-1080}" "${BOOTANIM_CANVAS_H:-2280}" "${BOOTANIM_LOGO_SCALE:-0.80}" "${BOOTANIM_FONT:-$SCRIPT_ROOT/assets/fonts/PlaywriteID.ttf}" <<'BOOTANIM_PY' || echo "build.sh: bootanimation stamp skipped (non-fatal)"
+import io, math, os, re, shutil, sys, tarfile, zipfile
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 src_root = Path(sys.argv[1])
 line1 = sys.argv[2]
 line2 = sys.argv[3]
+canvas_w = int(sys.argv[4]) if len(sys.argv) > 4 else 1080
+canvas_h = int(sys.argv[5]) if len(sys.argv) > 5 else 2280
+logo_scale = float(sys.argv[6]) if len(sys.argv) > 6 else 0.80
+bundled_font = sys.argv[7] if len(sys.argv) > 7 else ""
 
-FONT_BOLD_CANDS = [
+FONT_SCRIPT_CANDS = [
+    bundled_font,
+    "/usr/share/fonts/truetype/playwrite/PlaywriteID.ttf",
     "/usr/share/fonts/opentype/inter/InterDisplay-SemiBold.otf",
     "/usr/share/fonts/opentype/inter/Inter-SemiBold.otf",
     "/usr/share/fonts/truetype/inter/Inter-SemiBold.ttf",
     "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Medium.ttf",
     "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
 ]
 FONT_REG_CANDS = [
     "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
@@ -580,51 +586,263 @@ def draw_tracked(draw, x, y, text, font, fill, tracking):
 
 def load_font(cands, size):
     for c in cands:
-        if os.path.isfile(c):
+        if c and os.path.isfile(c):
             try:
-                return ImageFont.truetype(c, size)
+                f = ImageFont.truetype(c, size)
+                try:
+                    axes = f.get_variation_axes()
+                    if any(a.get("name") == b"Weight" for a in axes):
+                        f.set_variation_by_axes([400])
+                except Exception:
+                    pass
+                return f
             except Exception:
                 pass
     return ImageFont.load_default()
 
-def stamp_image_bytes(data: bytes, name: str) -> bytes:
+def rewrite_desc_txt(raw: bytes, tw: int, th: int) -> bytes:
+    if tw <= 0 or th <= 0:
+        return raw
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+    lines = text.splitlines(keepends=True)
+    for idx, ln in enumerate(lines):
+        stripped = ln.rstrip("\r\n")
+        m = re.match(r"^(\s*)(\d+)(\s+)(\d+)(\s+)(\d+)(\s*)$", stripped)
+        if m:
+            eol = ln[len(stripped):] or "\n"
+            lines[idx] = f"{m.group(1)}{tw}{m.group(3)}{th}{m.group(5)}{m.group(6)}{m.group(7)}{eol}"
+            return "".join(lines).encode("utf-8")
+    return raw
+
+def patch_sibling_bootanim_files(folder: Path, tw: int, th: int) -> None:
+    if tw <= 0 or th <= 0:
+        return
+    desc = folder / "desc.txt"
+    if desc.is_file():
+        orig = desc.with_name(desc.name + ".doha-orig")
+        if not orig.is_file():
+            shutil.copy2(desc, orig)
+        desc.write_bytes(rewrite_desc_txt(orig.read_bytes(), tw, th))
+    mk = folder / "Android.mk"
+    if mk.is_file():
+        orig = mk.with_name(mk.name + ".doha-orig")
+        if not orig.is_file():
+            shutil.copy2(mk, orig)
+        mk_txt = orig.read_text(encoding="utf-8", errors="ignore")
+        new_mk = re.sub(
+            r"(?m)^(\s*IMAGEHEIGHT\s*:?=\s*)\$\((?:IMAGEWIDTH|IMAGESIZE)\)\s*$",
+            rf"\1$(if $(TARGET_SCREEN_HEIGHT),$(TARGET_SCREEN_HEIGHT),{th})",
+            mk_txt,
+        )
+        new_mk = re.sub(
+            r"(?m)^(\s*IMAGEWIDTH\s*:?=\s*)\$\(IMAGESIZE\)\s*$",
+            rf"\1$(if $(TARGET_SCREEN_WIDTH),$(TARGET_SCREEN_WIDTH),{tw})",
+            new_mk,
+        )
+        if new_mk != mk_txt:
+            mk.write_text(new_mk, encoding="utf-8")
+
+def nonblack_bbox(im: Image.Image):
+    gray = im.convert("L").point(lambda p: 255 if p > 12 else 0)
+    return gray.getbbox()
+
+def merge_bbox(acc, box):
+    if not box:
+        return acc
+    if not acc:
+        return box
+    return (min(acc[0], box[0]), min(acc[1], box[1]), max(acc[2], box[2]), max(acc[3], box[3]))
+
+def ease_in_out_sine(u: float) -> float:
+    u = max(0.0, min(1.0, u))
+    return -(math.cos(math.pi * u) - 1.0) / 2.0
+
+def ease_out_cubic(u: float) -> float:
+    u = max(0.0, min(1.0, u))
+    return 1.0 - (1.0 - u) ** 3
+
+def make_slanted_reveal_mask(w: int, h: int, x_edge: float, feather: float = 18.0, slant: float = 0.20) -> Image.Image:
+    m = Image.new("L", (w, h), 0)
+    mp = m.load()
+    y_mid = h * 0.5
+    x_min = max(0, int(x_edge - feather - abs(slant) * h))
+    x_max = min(w, int(x_edge + feather + abs(slant) * h) + 2)
+    if x_min > 0:
+        ImageDraw.Draw(m).rectangle([0, 0, x_min, h], fill=255)
+    for y in range(h):
+        local_edge = x_edge + (y_mid - y) * slant
+        for x in range(x_min, x_max):
+            diff = local_edge - x
+            if diff >= feather:
+                mp[x, y] = 255
+            elif diff > -feather:
+                mp[x, y] = int(round(255.0 * (diff + feather) / (2.0 * feather)))
+    return m
+
+class FooterAnimator:
+    """Pre-renders Playwrite Indonesia line1 + Inter Regular line2 and generates
+    per-frame sequential handwriting reveal strips for part0 (steady for part1+)."""
+    def __init__(self, w: int, h: int):
+        self.w = w
+        self.h = h
+        self.strip_h = max(180, int(round(h * 0.115)))
+        self.strip_y0 = h - self.strip_h
+
+        s1 = max(16, int(round(w * 0.030)))
+        s2 = max(12, int(round(w * 0.022)))
+        f1 = load_font(FONT_SCRIPT_CANDS, s1)
+        f2 = load_font(FONT_REG_CANDS, s2)
+        t2 = max(0.8, w * 0.0014)
+
+        self.l1_layer = Image.new("RGBA", (w, self.strip_h), (0, 0, 0, 0))
+        d1 = ImageDraw.Draw(self.l1_layer)
+        b1 = d1.textbbox((0, 0), line1, font=f1)
+        w1 = b1[2] - b1[0]
+        h1 = b1[3] - b1[1]
+
+        self.l2_layer = Image.new("RGBA", (w, self.strip_h), (0, 0, 0, 0))
+        d2 = ImageDraw.Draw(self.l2_layer)
+        w2 = tracked_width(d2, line2, f2, t2)
+
+        bottom_pad = max(24, int(round(h * 0.046)))
+        gap = max(10, int(round(s1 * 0.55)))
+        y2 = self.strip_h - bottom_pad - s2
+        y1 = y2 - gap - h1 - b1[1]
+        x1 = (w - w1) / 2.0 - b1[0]
+        x2 = (w - w2) / 2.0
+
+        # Render full string at once so HarfBuzz keeps Playwrite cursive connections intact
+        for dx, dy in ((0, 1), (0, 2)):
+            d1.text((x1 + dx, y1 + dy), line1, font=f1, fill=(0, 0, 0, 170))
+        d1.text((x1, y1), line1, font=f1, fill=(246, 248, 252, 248))
+
+        for dx, dy in ((0, 1), (0, 2)):
+            draw_tracked(d2, x2 + dx, y2 + dy, line2, f2, (0, 0, 0, 165), t2)
+        draw_tracked(d2, x2, y2, line2, f2, (162, 186, 214, 222), t2)
+
+        self.steady = Image.alpha_composite(self.l1_layer, self.l2_layer)
+        l1_alpha = self.l1_layer.split()[3]
+        self.l1_box = l1_alpha.getbbox() or (0, 0, w, self.strip_h)
+        self.l2_box = self.l2_layer.split()[3].getbbox() or (0, 0, w, self.strip_h)
+
+        # Precompute vertical stroke centroid per x column for the subtle pen-tip sheen
+        self.col_y = {}
+        px_a = l1_alpha.load()
+        last_y = (self.l1_box[1] + self.l1_box[3]) / 2.0
+        for x in range(self.l1_box[0], self.l1_box[2]):
+            ys = [y for y in range(self.l1_box[1], self.l1_box[3]) if px_a[x, y] > 40]
+            if ys:
+                last_y = sum(ys) / len(ys)
+            self.col_y[x] = last_y
+
+    def render_overlay(self, intro_idx, intro_total):
+        # None means loop/post-intro part -> full steady footer
+        if intro_idx is None or intro_total <= 1:
+            return self.steady
+
+        # Finish line1 writing over ~72% of part0 (capped at 36 frames), line2 follows cleanly
+        l1_start = 1
+        l1_dur = max(8, min(36, int(round(intro_total * 0.72))))
+        l2_start = max(l1_start + 4, int(round(l1_start + l1_dur * 0.78)))
+        l2_dur = max(6, min(18, intro_total - l2_start))
+
+        p1 = ease_in_out_sine((intro_idx - l1_start) / float(l1_dur))
+        p2 = ease_out_cubic((intro_idx - l2_start) / float(l2_dur))
+        if p1 >= 0.999 and p2 >= 0.999:
+            return self.steady
+
+        strip = Image.new("RGBA", (self.w, self.strip_h), (0, 0, 0, 0))
+        if p1 > 0.0:
+            if p1 >= 0.999:
+                strip = Image.alpha_composite(strip, self.l1_layer)
+            else:
+                x0, x1 = self.l1_box[0] - 8, self.l1_box[2] + 12
+                x_edge = x0 + (x1 - x0) * p1
+                m1 = make_slanted_reveal_mask(self.w, self.strip_h, x_edge, feather=18.0, slant=0.20)
+                masked1 = Image.new("RGBA", (self.w, self.strip_h), (0, 0, 0, 0))
+                masked1.paste(self.l1_layer, (0, 0), m1)
+                strip = Image.alpha_composite(strip, masked1)
+
+                cx = max(self.l1_box[0], min(self.l1_box[2] - 1, int(round(x_edge))))
+                cy = self.col_y[cx]
+                spark = math.sin(p1 * math.pi) ** 0.5
+                glint = Image.new("RGBA", (self.w, self.strip_h), (0, 0, 0, 0))
+                gd = ImageDraw.Draw(glint)
+                gd.ellipse([cx - 14, cy - 14, cx + 14, cy + 14], fill=(150, 205, 255, int(115 * spark)))
+                gd.ellipse([cx - 5, cy - 5, cx + 5, cy + 5], fill=(255, 255, 255, int(220 * spark)))
+                glint = glint.filter(ImageFilter.GaussianBlur(radius=4.5))
+                strip = Image.alpha_composite(strip, glint)
+
+        if p2 > 0.0:
+            if p2 >= 0.999:
+                strip = Image.alpha_composite(strip, self.l2_layer)
+            else:
+                x0, x1 = self.l2_box[0] - 6, self.l2_box[2] + 10
+                x_edge2 = x0 + (x1 - x0) * p2
+                m2 = make_slanted_reveal_mask(self.w, self.strip_h, x_edge2, feather=20.0, slant=0.10)
+                masked2 = Image.new("RGBA", (self.w, self.strip_h), (0, 0, 0, 0))
+                masked2.paste(self.l2_layer, (0, 0), m2)
+                strip = Image.alpha_composite(strip, masked2)
+
+        return strip
+
+def build_intro_index(img_names):
+    parts = {}
+    for name in img_names:
+        norm = name.lstrip("./")
+        part = norm.split("/", 1)[0] if "/" in norm else ""
+        parts.setdefault(part, []).append(name)
+    if not parts:
+        return {}, 0
+    intro_part = "part0" if "part0" in parts else sorted(parts.keys())[0]
+    intro_frames = sorted(parts[intro_part])
+    return {n: i for i, n in enumerate(intro_frames)}, len(intro_frames)
+
+def stamp_image_bytes(data: bytes, name: str, union_bbox, anim_cache: dict, intro_idx, intro_total) -> bytes:
     im = Image.open(io.BytesIO(data))
     orig_fmt = im.format or ("PNG" if name.lower().endswith(".png") else "JPEG")
     orig_mode = im.mode
     w, h = im.size
     if w < 180 or h < 180:
         return data
-    work = im.convert("RGBA")
-    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
 
-    # Scale typography cleanly to frame width (Inter Display SemiBold + tracked Inter Regular)
-    s1 = max(14, int(round(w * 0.030)))
-    s2 = max(12, int(round(w * 0.022)))
-    f1 = load_font(FONT_BOLD_CANDS, s1)
-    f2 = load_font(FONT_REG_CANDS, s2)
-    t1 = max(0.4, w * 0.0008)
-    t2 = max(0.8, w * 0.0014)
+    if canvas_w > 0 and canvas_h > 0:
+        tw, th = max(w, canvas_w), max(h, canvas_h)
+        rgba = im.convert("RGBA")
+        if logo_scale > 0 and abs(logo_scale - 1.0) > 1e-3:
+            nw = max(1, int(round(w * logo_scale)))
+            nh = max(1, int(round(h * logo_scale)))
+            rgba = rgba.resize((nw, nh), Image.LANCZOS)
+            sx, sy = nw / float(w), nh / float(h)
+        else:
+            nw, nh = w, h
+            sx, sy = 1.0, 1.0
+        if union_bbox:
+            vcx = ((union_bbox[0] + union_bbox[2]) / 2.0) * sx
+            vcy = ((union_bbox[1] + union_bbox[3]) / 2.0) * sy
+            ox = int(round(tw / 2.0 - vcx))
+            oy = int(round(th / 2.0 - vcy))
+        else:
+            ox = (tw - nw) // 2
+            oy = (th - nh) // 2
+        work = Image.new("RGBA", (tw, th), (0, 0, 0, 255))
+        work.paste(rgba, (ox, oy))
+        w, h = tw, th
+    else:
+        work = im.convert("RGBA")
 
-    w1 = tracked_width(draw, line1, f1, t1)
-    w2 = tracked_width(draw, line2, f2, t2)
-    bottom_pad = max(16, int(round(h * 0.025)))
-    gap = max(6, int(round(s1 * 0.40)))
-    y2 = h - bottom_pad - s2
-    y1 = y2 - gap - s1
-    x1 = (w - w1) / 2.0
-    x2 = (w - w2) / 2.0
+    key = (w, h)
+    if key not in anim_cache:
+        anim_cache[key] = FooterAnimator(w, h)
+    fa = anim_cache[key]
+    strip_ov = fa.render_overlay(intro_idx, intro_total)
+    work.alpha_composite(strip_ov, (0, fa.strip_y0))
 
-    # Subtle dark shadow for contrast + crisp soft white/silver caption
-    for dx, dy in ((0, 1), (0, 2)):
-        draw_tracked(draw, x1 + dx, y1 + dy, line1, f1, (0, 0, 0, 175), t1)
-        draw_tracked(draw, x2 + dx, y2 + dy, line2, f2, (0, 0, 0, 165), t2)
-    draw_tracked(draw, x1, y1, line1, f1, (242, 245, 250, 242), t1)
-    draw_tracked(draw, x2, y2, line2, f2, (162, 186, 214, 218), t2)
-
-    out_im = Image.alpha_composite(work, overlay)
+    out_im = work
     if orig_fmt.upper() in ("JPEG", "JPG") or orig_mode in ("RGB", "P", "L"):
-        # Avoid lossy default-palette dithering when converting indexed (P) crDroid frames
         out_im = out_im.convert("RGB")
     elif orig_mode != "RGBA":
         out_im = out_im.convert(orig_mode)
@@ -640,18 +858,33 @@ def process_zip(path: Path) -> int:
     if not orig.is_file():
         shutil.copy2(path, orig)
     tmp = path.with_name(path.name + ".tmp")
+    union_bbox = None
+    img_names = []
+    with zipfile.ZipFile(orig, "r") as zin:
+        for info in zin.infolist():
+            if not info.is_dir() and info.filename.lower().endswith((".png", ".jpg", ".jpeg")):
+                img_names.append(info.filename)
+                im = Image.open(io.BytesIO(zin.read(info.filename)))
+                if im.width >= 180 and im.height >= 180:
+                    union_bbox = merge_bbox(union_bbox, nonblack_bbox(im))
+    intro_map, intro_total = build_intro_index(img_names)
+    anim_cache = {}
     count = 0
     with zipfile.ZipFile(orig, "r") as zin, zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED) as zout:
         for info in zin.infolist():
             raw = zin.read(info.filename)
-            if not info.is_dir() and info.filename.lower().endswith((".png", ".jpg", ".jpeg")):
-                raw = stamp_image_bytes(raw, info.filename)
+            low_name = info.filename.lower()
+            if not info.is_dir() and low_name.endswith((".png", ".jpg", ".jpeg")):
+                raw = stamp_image_bytes(raw, info.filename, union_bbox, anim_cache, intro_map.get(info.filename), intro_total)
                 count += 1
+            elif not info.is_dir() and os.path.basename(low_name) == "desc.txt":
+                raw = rewrite_desc_txt(raw, canvas_w, canvas_h)
             zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
             zi.compress_type = zipfile.ZIP_STORED
             zi.external_attr = info.external_attr
             zout.writestr(zi, raw)
     tmp.replace(path)
+    patch_sibling_bootanim_files(path.parent, canvas_w, canvas_h)
     return count
 
 def process_tar(path: Path) -> int:
@@ -660,14 +893,28 @@ def process_tar(path: Path) -> int:
         shutil.copy2(path, orig)
     tmp = path.with_name(path.name + ".tmp")
     mode_w = "w:gz" if path.name.endswith((".tar.gz", ".tgz")) else "w"
+    union_bbox = None
+    img_names = []
+    with tarfile.open(orig, "r:*") as tin:
+        for m in tin.getmembers():
+            if m.isfile() and m.name.lower().endswith((".png", ".jpg", ".jpeg")):
+                img_names.append(m.name)
+                im = Image.open(io.BytesIO(tin.extractfile(m).read()))
+                if im.width >= 180 and im.height >= 180:
+                    union_bbox = merge_bbox(union_bbox, nonblack_bbox(im))
+    intro_map, intro_total = build_intro_index(img_names)
+    anim_cache = {}
     count = 0
     with tarfile.open(orig, "r:*") as tin, tarfile.open(tmp, mode_w) as tout:
         for m in tin.getmembers():
             if m.isfile():
                 raw = tin.extractfile(m).read()
-                if m.name.lower().endswith((".png", ".jpg", ".jpeg")):
-                    raw = stamp_image_bytes(raw, m.name)
+                low_name = m.name.lower()
+                if low_name.endswith((".png", ".jpg", ".jpeg")):
+                    raw = stamp_image_bytes(raw, m.name, union_bbox, anim_cache, intro_map.get(m.name), intro_total)
                     count += 1
+                elif os.path.basename(low_name) == "desc.txt":
+                    raw = rewrite_desc_txt(raw, canvas_w, canvas_h)
                 ti = tarfile.TarInfo(m.name)
                 ti.size = len(raw)
                 ti.mode = m.mode
@@ -676,6 +923,7 @@ def process_tar(path: Path) -> int:
             else:
                 tout.addfile(m)
     tmp.replace(path)
+    patch_sibling_bootanim_files(path.parent, canvas_w, canvas_h)
     return count
 
 search_dirs = [
@@ -701,7 +949,7 @@ if not targets:
 else:
     for kind, p in targets:
         n = process_tar(p) if kind == "tar" else process_zip(p)
-        print(f"build.sh: stamped {n} bootanimation frame(s) in {p.relative_to(src_root)} ('{line1}' / '{line2}')")
+        print(f"build.sh: stamped {n} bootanimation frame(s) ({canvas_w}x{canvas_h}, logo {int(round(logo_scale*100))}%, Playwrite ID writing) in {p.relative_to(src_root)} ('{line1}' / '{line2}')")
 BOOTANIM_PY
   fi
 fi
