@@ -819,9 +819,10 @@ cmd_drive_backup() (
 # build/release chain depends on Drive.
 #
 #   tools/cloud.sh backup-auth              # write the remote from your OAuth client
-#   tools/cloud.sh backup            # .repo + ccache -> Drive (restic)
+#   tools/cloud.sh backup            # full src/ + pruned out/ + ccache -> Drive (restic)
 #   BACKUP_WAIT=1 tools/cloud.sh backup   # wait for an active build first
-#   FULL_TREE=1  tools/cloud.sh backup    # also snapshot the worktrees
+#   FULL_TREE=0  tools/cloud.sh backup    # minimal snapshot (.repo + ccache only)
+#   PRUNE=1      tools/cloud.sh backup    # also run restic prune after backup
 #   tools/cloud.sh restore           # latest Drive snapshot -> a fresh VM
 #   tools/cloud.sh backup-status            # snapshots on Drive / is a job running
 #   tools/cloud.sh backup-watch             # live % progress stream for active backup/restore
@@ -832,11 +833,11 @@ cmd_drive_backup() (
 # backup uploads only what changed and Drive holds one history, not one blob
 # per run.
 #
-# Why the worktree is not in the snapshot by default: src/ is millions of small
-# files that `repo sync` re-creates from the network in 10-25 minutes, while
-# src/.repo (33G) is the part that costs a full re-download. ccache (12G) is
-# what makes the build incremental. Together ~45G raw. FULL_TREE=1 adds the
-# worktrees, which only saves the sync when the network is the bottleneck.
+# FULL_TREE=1 (default) snapshots src/ (including .repo + pruned out/) and
+# ccache so fresh ephemeral Local NVMe VMs can run incremental builds (~10-25m)
+# instead of ~4h clean builds, while restic deduplicates uploads incrementally.
+# Disposable packaging artifacts (PACKAGING/, *.zip, *.img, soong/.temp, dist/)
+# are excluded so the snapshot fits comfortably on a 375 GB NVMe.
 #
 #   RCLONE_CONF      local rclone.conf          (default: ~/.config/rclone/rclone.conf)
 #   BACKUP_REMOTE    rclone directory           (default: gdrive:doha-backup/crdroid-17.0)
@@ -851,7 +852,8 @@ cmd_drive_backup() (
 #                    `rclone authorize "drive" "$RCLONE_CLIENT_ID" "$RCLONE_CLIENT_SECRET"`
 #                    (rclone's built-in client is deprecated)
 #   BACKUP_WAIT=1    wait for tmux doha/publish to finish cleanly before uploading
-#   FULL_TREE=1      snapshot all of src/, not only src/.repo
+#   FULL_TREE=1      snapshot src/ + pruned out/ (default: 1; set 0 for .repo only)
+#   PRUNE=1          run restic prune --max-unused 20% after backup (default: 0)
 #   NAME/PROJECT/ZONE  VM to use (default: crdroid-build / customrom-514215 / us-central1-a)
 #
 # Restoring needs the VM created and set up first:
@@ -870,7 +872,8 @@ RESTIC_PASS_FILE=${RESTIC_PASSWORD_FILE:-$HOME/.restic-pass}
 PASS_REMOTE=${PASS_REMOTE:-$BACKUP_REMOTE/restic-pass.txt}
 UPLOAD_PASS=${UPLOAD_PASS:-1}
 BACKUP_WAIT=${BACKUP_WAIT:-0}
-FULL_TREE=${FULL_TREE:-0}
+FULL_TREE=${FULL_TREE:-1}
+PRUNE=${PRUNE:-0}
 
 
 need_vm() {
@@ -879,6 +882,7 @@ need_vm() {
   [ -s "$RCLONE_CONF" ] || { echo "$1: missing rclone config: $RCLONE_CONF" >&2; exit 1; }
   case $BACKUP_WAIT in 0|1) ;; *) echo "BACKUP_WAIT must be 0 or 1" >&2; exit 1 ;; esac
   case $FULL_TREE in 0|1) ;; *) echo "FULL_TREE must be 0 or 1" >&2; exit 1 ;; esac
+  case $PRUNE in 0|1) ;; *) echo "PRUNE must be 0 or 1" >&2; exit 1 ;; esac
 }
 
 # Install rclone/restic and the rclone config on the VM. The config holds an
@@ -1011,7 +1015,7 @@ trap 'kill "$TAIL_PID" 2>/dev/null || true' EXIT INT TERM
 
 while tmux has-session -t "$JOB" 2>/dev/null; do
   if [ "$JOB" = restore ] && [ "${EST_TOTAL:-0}" -gt 0 ] && ! grep -q '^\[restore ' "$LOG" 2>/dev/null; then
-    cur=$(du -sb /mnt/build/src/.repo /mnt/cache/ccache 2>/dev/null | awk '{s+=$1} END {printf "%.0f\n", s+0}')
+    cur=$(du -sb /mnt/build/src /mnt/build/cache/ccache /mnt/cache/ccache 2>/dev/null | awk '{s+=$1} END {printf "%.0f\n", s+0}')
     python3 - "$cur" "$EST_TOTAL" <<'PY'
 import sys
 cur, tot = float(sys.argv[1]), float(sys.argv[2])
@@ -1091,13 +1095,14 @@ set -uo pipefail
 exec >>"$HOME/backup.log" 2>&1
 BUILD=/mnt/build
 CACHE=$([ -b /dev/nvme0n2 ] && echo /mnt/cache || echo "$BUILD/cache")
-FULL_TREE=${FULL_TREE:-0}
+FULL_TREE=${FULL_TREE:-1}
+PRUNE=${PRUNE:-0}
 BACKUP_WAIT=${BACKUP_WAIT:-0}
 SESS=${SESS:-doha}
 rm -f "$HOME/backup.exit"
 fail() { echo "backup FAILED: $*"; echo 1 > "$HOME/backup.exit"; exit 1; }
 
-echo "=== backup start $(date -u) repo=$RESTIC_REPOSITORY tree=$FULL_TREE wait=$BACKUP_WAIT ==="
+echo "=== backup start $(date -u) repo=$RESTIC_REPOSITORY tree=$FULL_TREE prune=$PRUNE wait=$BACKUP_WAIT ==="
 if tmux has-session -t "$SESS" 2>/dev/null || tmux has-session -t publish 2>/dev/null; then
   [ "$BACKUP_WAIT" = 1 ] ||
     fail "a build/publish tmux session is active; finish first or use BACKUP_WAIT=1"
@@ -1115,14 +1120,26 @@ case $RESTIC_REPOSITORY in
   rclone:*) rclone mkdir "${RESTIC_REPOSITORY#rclone:}" || fail "rclone mkdir failed" ;;
 esac
 restic snapshots --no-lock >/dev/null 2>&1 || restic init || fail "restic init failed"
+excludes=()
 if [ "$FULL_TREE" = 1 ]; then
   paths=("$BUILD/src" "$CACHE/ccache")
+  excludes=(
+    --exclude "$BUILD/src/out/target/product/*/obj/PACKAGING"
+    --exclude "$BUILD/src/out/target/product/*/*.zip"
+    --exclude "$BUILD/src/out/target/product/*/*.img"
+    --exclude "$BUILD/src/out/target/product/*/*.md5sum"
+    --exclude "$BUILD/src/out/target/product/*/*.sha256sum"
+    --exclude "$BUILD/src/out/soong/.temp"
+    --exclude "$BUILD/src/out/dist"
+    --exclude "$BUILD/src/out/error.log"
+    --exclude "$BUILD/src/out/verbose.log.gz"
+  )
 else
   paths=("$BUILD/src/.repo" "$CACHE/ccache")
 fi
 RESTIC_PACK_OPT=""
 restic --help 2>&1 | grep -q -- '--pack-size' && RESTIC_PACK_OPT="--pack-size 64"
-RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=4 -o rclone.args="serve restic --stdio --drive-chunk-size 32M --buffer-size 16M --tpslimit 8 --tpslimit-burst 8 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" $RESTIC_PACK_OPT backup --json --tag doha --one-file-system "${paths[@]}" 2>&1 \
+RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=4 -o rclone.args="serve restic --stdio --drive-chunk-size 32M --buffer-size 16M --tpslimit 8 --tpslimit-burst 8 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" $RESTIC_PACK_OPT backup --json --tag doha --one-file-system "${excludes[@]}" "${paths[@]}" 2>&1 \
   | python3 -u -c '
 import json, sys, time
 def fmt_b(b):
@@ -1184,6 +1201,12 @@ for raw in sys.stdin:
         err = d.get("error", d)
         print(f"restic error: {err}", flush=True)
 ' || fail "restic backup failed"
+restic forget --tag doha --keep-latest 2 >/dev/null 2>&1 || true
+if [ "$PRUNE" = 1 ]; then
+  PRUNE_OPT=""
+  restic prune --help 2>&1 | grep -q -- '--max-unused' && PRUNE_OPT="--max-unused 20%"
+  restic -o rclone.connections=4 -o rclone.args="serve restic --stdio --drive-chunk-size 32M --buffer-size 16M --tpslimit 8 --tpslimit-burst 8 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" prune $PRUNE_OPT || echo "warning: restic prune returned non-zero"
+fi
 restic snapshots --no-lock --tag doha --compact | tail -5
 echo 0 > "$HOME/backup.exit"
 echo "=== backup done $(date -u) ==="
@@ -1193,9 +1216,13 @@ BACKUP_SH
   gcloud_ compute ssh "$NAME" --command "
     chmod +x \$HOME/doha-backup.sh
     tmux kill-session -t backup 2>/dev/null || true
-    tmux new-session -d -s backup \"RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass FULL_TREE='$FULL_TREE' BACKUP_WAIT='$BACKUP_WAIT' SESS='$SESSION' bash \$HOME/doha-backup.sh\"
+    tmux new-session -d -s backup \"RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass FULL_TREE='$FULL_TREE' PRUNE='$PRUNE' BACKUP_WAIT='$BACKUP_WAIT' SESS='$SESSION' bash \$HOME/doha-backup.sh\"
     sleep 2; tmux ls; tail -n 3 \$HOME/backup.log 2>/dev/null || true"
-  echo "backup: snapshotting .repo + ccache to $RESTIC_REPO in tmux 'backup' on $NAME"
+  if [ "$FULL_TREE" = 1 ]; then
+    echo "backup: snapshotting src/ + pruned out/ + ccache to $RESTIC_REPO in tmux 'backup' on $NAME"
+  else
+    echo "backup: snapshotting .repo + ccache to $RESTIC_REPO in tmux 'backup' on $NAME"
+  fi
   if [ "${WATCH:-0}" = 1 ]; then
     watch_drive_job backup
   else
@@ -1225,7 +1252,7 @@ snap=$(restic snapshots --tag doha --latest 1 --json | sed -n 's/.*"short_id":"\
 echo "restoring snapshot $snap..."
 RESTIC_JSON=""
 restic restore --help 2>&1 | grep -q -- '--json' && RESTIC_JSON="--json"
-RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=4 -o rclone.args="serve restic --stdio --drive-chunk-size 32M --buffer-size 16M --tpslimit 8 --tpslimit-burst 8 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" restore "$snap" --target / $RESTIC_JSON 2>&1 \
+RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=8 -o rclone.args="serve restic --stdio --drive-chunk-size 32M --buffer-size 16M --tpslimit 12 --tpslimit-burst 16 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" restore "$snap" --target / $RESTIC_JSON 2>&1 \
   | python3 -u -c '
 import json, sys, time
 def fmt_b(b):
@@ -1305,7 +1332,7 @@ RESTORE_SH
   else
     echo "watch:  tools/cloud.sh backup-watch restore"
     echo "result: gcloud compute ssh $NAME --zone $ZONE --command 'cat ~/restore.exit'  (0 = ok)"
-    echo "next:   tools/cloud.sh build   (repo sync refills the worktrees, then increments)"
+    echo "next:   tools/cloud.sh build   (incremental build reuses restored src/ + out/)"
   fi ;;
 
 status)
@@ -2524,7 +2551,7 @@ pipeline)
     printf 'export TAG_SPEC=%q TAG=%q GHR=%q OTAR=%q OTAB=%q SKIP_SYNC=%q SKIP_DEBLOAT=%q SKIP_VANILLA=%q WITH_VANILLA=%q\n' "$TAG_SPEC" "$TAG_SPEC" "$GH_REPO" "$OTA_REPO" "$OTA_BRANCH" "${SKIP_SYNC:-0}" "$DO_SKIP_DEBLOAT" "$DO_SKIP_VANILLA" "$DO_WITH_VANILLA"
     printf 'export DO_BACKUP=%q DO_DELETE=%q RESTIC_REPO=%q PASS_REMOTE=%q\n'       "$DO_BACKUP" "$DO_DELETE" "$RESTIC_REPO" "$PASS_REMOTE"
     printf 'export VM_NAME=%q VM_ZONE=%q VM_PROJECT=%q ONLY_VARIANT=%q RESUME_MODE=%q NOTIFY_URL=%q\n' "$NAME" "$ZONE" "$PROJECT" "${ONLY_VARIANT:-}" "${RESUME:-0}" "${NOTIFY_URL_VAL:-}"
-    printf 'export BACKUP_REMOTE=%q DELETE_ON_FAIL=%q FAIL_DELETE_GRACE_MIN=%q\n' "$BACKUP_REMOTE" "${DELETE_ON_FAIL:-1}" "${FAIL_DELETE_GRACE_MIN:-15}"
+    printf 'export BACKUP_REMOTE=%q DELETE_ON_FAIL=%q FAIL_DELETE_GRACE_MIN=%q FULL_TREE=%q PRUNE=%q\n' "$BACKUP_REMOTE" "${DELETE_ON_FAIL:-1}" "${FAIL_DELETE_GRACE_MIN:-15}" "${FULL_TREE:-1}" "${PRUNE:-0}"
   } > "$tmpd/doha-pipeline.sh"
   cat >> "$tmpd/doha-pipeline.sh" <<'PIPELINE_SH'
 export PATH="$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
@@ -2744,9 +2771,28 @@ if [ "$DO_BACKUP" = 1 ]; then
   esac
   [ -d "$HOME/.cache/restic" ] && sudo chown -R "$(id -un):$(id -gn)" "$HOME/.cache/restic" 2>/dev/null || true
   restic snapshots --no-lock >/dev/null 2>&1 || restic init || fail "restic init failed"
+  excludes=()
+  if [ "${FULL_TREE:-1}" = 1 ]; then
+    paths=("$BUILD/src" "$CACHE/ccache")
+    excludes=(
+      --exclude "$BUILD/src/out/target/product/*/obj/PACKAGING"
+      --exclude "$BUILD/src/out/target/product/*/*.zip"
+      --exclude "$BUILD/src/out/target/product/*/*.img"
+      --exclude "$BUILD/src/out/target/product/*/*.md5sum"
+      --exclude "$BUILD/src/out/target/product/*/*.sha256sum"
+      --exclude "$BUILD/src/out/soong/.temp"
+      --exclude "$BUILD/src/out/dist"
+      --exclude "$BUILD/src/out/error.log"
+      --exclude "$BUILD/src/out/verbose.log.gz"
+    )
+    echo ">>> Backup mode: FULL_TREE=1 (src/ + pruned out/ + ccache)"
+  else
+    paths=("$BUILD/src/.repo" "$CACHE/ccache")
+    echo ">>> Backup mode: FULL_TREE=0 (.repo + ccache)"
+  fi
   RESTIC_PACK_OPT=""
   restic --help 2>&1 | grep -q -- '--pack-size' && RESTIC_PACK_OPT="--pack-size 64"
-  RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=4 -o rclone.args="serve restic --stdio --drive-chunk-size 32M --buffer-size 16M --tpslimit 8 --tpslimit-burst 8 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" $RESTIC_PACK_OPT backup --json --tag doha --one-file-system "$BUILD/src/.repo" "$CACHE/ccache" 2>&1 \
+  RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=4 -o rclone.args="serve restic --stdio --drive-chunk-size 32M --buffer-size 16M --tpslimit 8 --tpslimit-burst 8 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" $RESTIC_PACK_OPT backup --json --tag doha --one-file-system "${excludes[@]}" "${paths[@]}" 2>&1 \
     | python3 -u -c '
 import json, sys, time
 def fmt_b(b):
@@ -2792,7 +2838,12 @@ for raw in sys.stdin:
         err = d.get("error", d)
         print(f"restic error: {err}", flush=True)
 ' || fail "restic backup failed"
-  restic forget --tag doha --keep-latest 1 --prune || echo "warning: restic prune returned non-zero"
+  restic forget --tag doha --keep-latest 2 >/dev/null 2>&1 || true
+  if [ "${PRUNE:-0}" = 1 ]; then
+    PRUNE_OPT=""
+    restic prune --help 2>&1 | grep -q -- '--max-unused' && PRUNE_OPT="--max-unused 20%"
+    restic -o rclone.connections=4 -o rclone.args="serve restic --stdio --drive-chunk-size 32M --buffer-size 16M --tpslimit 8 --tpslimit-burst 8 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" prune $PRUNE_OPT || echo "warning: restic prune returned non-zero"
+  fi
   rclone copyto "$HOME/.restic-pass" "$PASS_REMOTE" 2>/dev/null || true
   restic snapshots --tag doha --compact | tail -5
   echo ">>> Incremental Drive backup complete!"
