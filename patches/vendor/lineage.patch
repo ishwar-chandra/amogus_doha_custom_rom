@@ -22,14 +22,13 @@ index 6dac632..b09f850 100644
      AvatarPicker \
 -    Backgrounds \
 -    Canvas \
--    Glimpse \
+     Glimpse \
      LatinIME
  
 +ifneq ($(DEBLOAT_BUILD),1)
 +PRODUCT_PACKAGES += \
 +    Backgrounds \
-+    Canvas \
-+    Glimpse
++    Canvas
 +endif
 +
  ifeq ($(PRODUCT_TYPE), go)

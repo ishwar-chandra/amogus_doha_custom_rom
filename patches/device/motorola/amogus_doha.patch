@@ -66,7 +66,7 @@ diff --git a/device.mk b/device.mk
 index 9051022..5d7beb4 100644
 --- a/device.mk
 +++ b/device.mk
-@@ -44,4 +44,167 @@ PRODUCT_BUILD_PROP_OVERRIDES += \
+@@ -44,4 +44,164 @@ PRODUCT_BUILD_PROP_OVERRIDES += \
      BuildDesc="doha_retail-user 10 QPIS30.28-Q3-28-26-4-1-3 f0a9a release-keys" \
      BuildFingerprint=motorola/doha_retail/doha:10/QPIS30.28-Q3-28-26-4-1-3/f0a9a:user/release-keys
  
@@ -87,20 +87,17 @@ index 9051022..5d7beb4 100644
  $(call inherit-product-if-exists, vendor/motorola/amogus_doha/amogus_doha-vendor.mk)
 +
 +# Baked official crDroid NikGapps + BigKaka AGC 9.6 GCam (_snap) for Debloat
-+# EROFS builds (0 = Vanilla keeps Aperture + dohaApertureOverlay; 1 = Debloat
-+# replaces Aperture with DohaGCam). Rendered by build.sh.
++# EROFS builds (Aperture/Camera2 removed completely). Rendered by build.sh.
 +WITH_NIKGAPPS := @WITH_GAPPS@
 +ifeq ($(WITH_NIKGAPPS),1)
 +PRODUCT_SOONG_NAMESPACES += vendor/nikgapps vendor/doha-gcam
 +$(call inherit-product, vendor/nikgapps/nikgapps.mk)
 +$(call inherit-product, vendor/doha-gcam/gcam.mk)
-+else
-+PRODUCT_PACKAGES += dohaApertureOverlay
 +endif
 +
 +# Expose doha's 16 MP ultra-wide aux lens (id=3) to GCam (_snap) and camera apps.
 +PRODUCT_VENDOR_PROPERTIES += \
-+    vendor.camera.aux.packagelist=org.codeaurora.snapcam,org.lineageos.aperture,com.agc.gcam96,net.sourceforge.opencamera \
++    vendor.camera.aux.packagelist=org.codeaurora.snapcam,com.agc.gcam96,net.sourceforge.opencamera \
 +    persist.vendor.camera.expose.aux=1 \
 +    persist.camera.HAL3.enabled=1
 +
@@ -259,72 +256,6 @@ index 0000000..b8642da
 +    exec u:r:modprobe:s0 -- /system/bin/modprobe -a -d /lib/modules focaltech_0flash_mmi_doha
 +    wait /sys/devices/platform/soc/4a88000.spi/spi_master/spi0/spi0.0/doreflash 2
 +    write /sys/devices/platform/soc/4a88000.spi/spi_master/spi0/spi0.0/doreflash focaltech-ft8719-a0-0000-doha.bin\n
-diff --git a/rro_overlays/ApertureOverlays/Android.mk b/rro_overlays/ApertureOverlays/Android.mk
-new file mode 100644
-index 0000000..6361f9b
---- /dev/null
-+++ b/rro_overlays/ApertureOverlays/Android.mk
-@@ -0,0 +1,2 @@
-+LOCAL_PATH := $(call my-dir)
-+include $(call all-makefiles-under,$(LOCAL_PATH))
-diff --git a/rro_overlays/ApertureOverlays/doha_overlay/Android.mk b/rro_overlays/ApertureOverlays/doha_overlay/Android.mk
-new file mode 100644
-index 0000000..9b99bb6
---- /dev/null
-+++ b/rro_overlays/ApertureOverlays/doha_overlay/Android.mk
-@@ -0,0 +1,17 @@
-+LOCAL_PATH := $(call my-dir)
-+include $(CLEAR_VARS)
-+
-+LOCAL_IS_RUNTIME_RESOURCE_OVERLAY := true
-+
-+LOCAL_CERTIFICATE := platform
-+
-+LOCAL_PACKAGE_NAME := dohaApertureOverlay
-+
-+LOCAL_RESOURCE_DIR := \
-+    $(LOCAL_PATH)/res
-+
-+LOCAL_MODULE_PATH := $(TARGET_OUT_VENDOR)/overlay/dohaApertureOverlay
-+
-+LOCAL_SDK_VERSION := current
-+
-+include $(BUILD_PACKAGE)
-diff --git a/rro_overlays/ApertureOverlays/doha_overlay/AndroidManifest.xml b/rro_overlays/ApertureOverlays/doha_overlay/AndroidManifest.xml
-new file mode 100644
-index 0000000..f88b30d
---- /dev/null
-+++ b/rro_overlays/ApertureOverlays/doha_overlay/AndroidManifest.xml
-@@ -0,0 +1,11 @@
-+<?xml version="1.0" encoding="utf-8"?>
-+<!-- Lets LineageOS's camera app (Aperture) use doha's ultra-wide
-+     action camera, which the HAL exposes as auxiliary camera 3. -->
-+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-+    package="org.lineageos.aperture.doha.overlay">
-+    <application android:hasCode="false" />
-+    <overlay
-+        android:isStatic="true"
-+        android:priority="10"
-+        android:targetPackage="org.lineageos.aperture" />
-+</manifest>
-diff --git a/rro_overlays/ApertureOverlays/doha_overlay/res/values/config.xml b/rro_overlays/ApertureOverlays/doha_overlay/res/values/config.xml
-new file mode 100644
-index 0000000..4947f89
---- /dev/null
-+++ b/rro_overlays/ApertureOverlays/doha_overlay/res/values/config.xml
-@@ -0,0 +1,12 @@
-+<?xml version="1.0" encoding="utf-8"?>
-+<resources>
-+    <!-- Show the auxiliary cameras: camera 3 is the 16 MP ultra-wide
-+         action camera (ov16885). -->
-+    <bool name="config_enableAuxCameras">true</bool>
-+
-+    <!-- Camera 2 is the 5 MP depth sensor (s5k5e9). It only exists to
-+         help the main camera with portrait blur, not to take pictures. -->
-+    <string-array name="config_ignoredAuxCameraIds">
-+        <item>2</item>
-+    </string-array>
-+</resources>
 diff --git a/rro_overlays/FrameworkOverlays/doha_overlay/res/values/config.xml b/rro_overlays/FrameworkOverlays/doha_overlay/res/values/config.xml
 index b6c6f68..06165d4 100644
 --- a/rro_overlays/FrameworkOverlays/doha_overlay/res/values/config.xml

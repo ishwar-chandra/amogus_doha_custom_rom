@@ -65,9 +65,9 @@ index 1fb3410..1091469 100644
  # Inherit some common Lineage stuff.
  $(call inherit-product, vendor/lineage/config/common_full_phone.mk)
  
-+# AudioFX and AOSP MusicFX are superseded by Dolby Atmos in vendor/motorola-dolby;
-+# do not ship duplicate audio effect UIs.
-+PRODUCT_PACKAGES := $(filter-out AudioFX MusicFX,$(PRODUCT_PACKAGES))
++# AudioFX/MusicFX are superseded by Dolby Atmos; Aperture/Camera2 are removed
++# completely in favor of BigKaka AGC 9.6 GCam (DohaGCam).
++PRODUCT_PACKAGES := $(filter-out AudioFX MusicFX Aperture Camera2,$(PRODUCT_PACKAGES))
 +
 +# Extra debloat packages (keeps OmniJaws, HTMLViewer, SystemUIClocks, Etar, Seedvault, Stk).
 +ifeq ($(DEBLOAT_BUILD),1)
