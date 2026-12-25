@@ -52,7 +52,7 @@ diff --git a/rom/lineage.mk b/rom/lineage.mk
 index 1fb3410..1091469 100644
 --- a/rom/lineage.mk
 +++ b/rom/lineage.mk
-@@ -12,12 +12,37 @@
+@@ -12,12 +12,39 @@
  # See the License for the specific language governing permissions and
  # limitations under the License.
  
@@ -69,7 +69,7 @@ index 1fb3410..1091469 100644
 +# completely in favor of BigKaka AGC 9.6 GCam (DohaGCam).
 +PRODUCT_PACKAGES := $(filter-out AudioFX MusicFX Aperture Camera2,$(PRODUCT_PACKAGES))
 +
-+# Extra debloat packages (keeps OmniJaws, HTMLViewer, SystemUIClocks, Etar, Seedvault, Stk).
++# Extra debloat packages (keeps OmniJaws, HTMLViewer, SystemUIClocks, Stk).
 +ifeq ($(DEBLOAT_BUILD),1)
 +PRODUCT_PACKAGES := $(filter-out \
 +    BasicDreams \
@@ -79,11 +79,13 @@ index 1fb3410..1091469 100644
 +    DeviceDiagnostics \
 +    DynamicSystemInstallationService \
 +    EasterEgg \
++    Etar \
 +    EyeDropper \
 +    FM2 \
 +    Jelly \
 +    LiveWallpapersPicker \
 +    PhotoTable \
++    Seedvault \
 +    Tag,$(PRODUCT_PACKAGES))
 +endif
 +
