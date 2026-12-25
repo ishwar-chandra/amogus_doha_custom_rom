@@ -1446,9 +1446,10 @@ mount_ssds() {
       # VFS via X-mount.idmap (~5ms, zero disk I/O) instead of a slow chown -R.
       # Swap both directions (_old_uid <-> _cur_uid) so any file already bearing
       # _cur_uid on disk remains a valid mapped UID (avoiding EOVERFLOW on chown).
-      if [ -d "$mnt/manifest" ] && [ "$(stat -c '%u' "$mnt/manifest" 2>/dev/null || echo 0)" = 65534 ]; then
-        sudo umount "$mnt" 2>/dev/null || true
-      fi
+      for _ in 1 2 3; do
+        [ -d "$mnt/manifest" ] && [ "$(stat -c '%u' "$mnt/manifest" 2>/dev/null || echo 0)" = 65534 ] || break
+        sudo umount "$mnt" 2>/dev/null || break
+      done
       if [ -d "$mnt/src" ] && [ "$(stat -c '%u' "$mnt/src" 2>/dev/null || echo 0)" != "$(id -u)" ]; then
         _old_uid=$(stat -c '%u' "$mnt/src" 2>/dev/null || echo 0)
         _cur_uid=$(id -u)
@@ -1460,7 +1461,7 @@ mount_ssds() {
         fi
       fi
       for _small in "$mnt/manifest" "$mnt/zips"; do
-        if [ -d "$_small" ] && [ "$(stat -c '%u' "$_small" 2>/dev/null || echo 0)" != "$(id -u)" ]; then
+        if [ -d "$_small" ] && [ -n "$(find "$_small" ! -uid "$(id -u)" -print -quit 2>/dev/null)" ]; then
           sudo chown -R "$(id -u):$(id -g)" "$_small"
         fi
       done
@@ -2649,6 +2650,26 @@ echo "============================================================"
 echo "=== PIPELINE START $(date -u) | tag=${TAG_SPEC} (auto=build completion date) | branch=$BRANCH ==="
 echo "=== backup=$DO_BACKUP | auto_delete=$DO_DELETE | skip_sync=$SKIP_SYNC | with_vanilla=${WITH_VANILLA:-0} | only=${ONLY_VARIANT:-none} ==="
 echo "============================================================"
+# Ensure /mnt/build persistent disk UID mismatch is id-mapped BEFORE touching zips/ or manifest/
+if [ -b /dev/disk/by-id/google-data ] && mountpoint -q /mnt/build; then
+  for _ in 1 2 3; do
+    [ -d /mnt/build/manifest ] && [ "$(stat -c '%u' /mnt/build/manifest 2>/dev/null || echo 0)" = 65534 ] || break
+    sudo umount /mnt/build 2>/dev/null || break
+  done
+  if [ -d /mnt/build/src ] && [ "$(stat -c '%u' /mnt/build/src 2>/dev/null || echo 0)" != "$(id -u)" ]; then
+    _old_uid=$(stat -c '%u' /mnt/build/src 2>/dev/null || echo 0)
+    _cur_uid=$(id -u)
+    echo ">>> id-mapping persistent disk UID $_old_uid <-> $_cur_uid on /mnt/build (instant, no chown)..."
+    sudo mount -o "bind,X-mount.idmap=b:0:0:1 b:${_old_uid}:${_cur_uid}:1 b:${_cur_uid}:${_old_uid}:1" /mnt/build /mnt/build 2>/dev/null ||
+      echo "WARN: idmap mount failed for $_old_uid <-> $_cur_uid"
+  fi
+  for _small in /mnt/build/manifest /mnt/build/zips; do
+    if [ -d "$_small" ] && [ -n "$(find "$_small" ! -uid "$(id -u)" -print -quit 2>/dev/null)" ]; then
+      sudo chown -R "$(id -u):$(id -g)" "$_small"
+    fi
+  done
+  git config --global --add safe.directory /mnt/build/manifest 2>/dev/null || true
+fi
 if [ "${RESUME_MODE:-0}" != 1 ] && [ -z "${ONLY_VARIANT:-}" ]; then
   echo ">>> Fresh pipeline run: clearing stale /mnt/build/zips and ~/build.prop.*"
   rm -rf /mnt/build/zips/* "$HOME"/build.prop.* "$HOME"/stage.release.*.done 2>/dev/null || true
