@@ -1310,11 +1310,9 @@ class State:
             }
         return {
             "SPOT": "0",
-            "MACHINE": "e2-custom-12-49152",
-            "DISK_MODE": "pd",
-            "DATA_DISK_GB": "400",
-            "DATA_DISK_TYPE": "pd-standard",
-            "DATA_DISK_KEEP": "1",
+            "MACHINE": "n2-custom-10-49152",
+            "DISK_MODE": "local",
+            "SSD_COUNT": "1",
         }
 
     def finish_env(self) -> dict:
@@ -1841,13 +1839,13 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cat": "VM",
             "step": "create",
             "label": "3. Create VM",
-            "desc": "Provisions an on-demand GCP VM (default e2-custom-12-49152 + reusable 400 GB pd-standard disk; press [u] for n2 + 2x NVMe fallback).",
+            "desc": "Provisions an on-demand GCP VM (default n2-custom-10-49152 + 1x 375 GB NVMe; press [u] for n2-12-64G + 2x NVMe fallback).",
             "tip": "Run once at the start of a build session, then run 4. Setup VM. Streams inline.",
             "cmd": fmt_cmd(["tools/cloud.sh", "create"], v_env),
             "danger": False,
             "inline": True,
             "fn": lambda: streamer.start(
-                "Create GCP VM (NVMe)" if st.nvme_fallback else "Create GCP VM (e2+PD)",
+                "Create GCP VM (2x NVMe)" if st.nvme_fallback else "Create GCP VM (1x NVMe)",
                 ["tools/cloud.sh", "create"],
                 extra_env=v_env or None,
                 on_success=lambda: st.mark_done("create"),
@@ -2415,7 +2413,7 @@ def _config_modal_items(st: State) -> list[tuple[str, str, str, str]]:
         ("g", "Color Theme", st.theme_name, "coral"),
         ("v", "Workspace Layout", st.layout_label, "text"),
         ("0", "Pipeline Progress", f"{st.core_done_count()}/6 done (Enter resets)", "muted"),
-        ("u", "GCP VM Profile", "Fallback (on-demand n2-64G + 2x NVMe)" if st.nvme_fallback else "Default (on-demand e2-48G + 400G PD)", "amber" if st.nvme_fallback else "green"),
+        ("u", "GCP VM Profile", "Fallback (on-demand n2-64G + 2x NVMe)" if st.nvme_fallback else "Default (on-demand n2-48G + 1x 375G NVMe)", "amber" if st.nvme_fallback else "green"),
     ]
 
 
@@ -3304,7 +3302,7 @@ def tui_main(stdscr) -> None:
                     ["Release Tag", "auto (completion date)" if st.tag == "auto" else st.tag, "[t] override tag"],
                     ["Sync", "SKIP_SYNC=1" if st.skip_sync else f"SYNC_JOBS={st.sync_jobs}", "[s] skip · [n] jobs"],
                     ["VM Policy", "Keep (NO_DELETE=1)" if st.no_delete else "Auto-delete after pipeline", "[d] toggle NO_DELETE"],
-                    ["VM Profile", "Fallback (on-demand n2-64G + 2x NVMe)" if st.nvme_fallback else "Default (on-demand e2-48G + 400G PD)", "[u] toggle NVMe fallback"],
+                    ["VM Profile", "Fallback (on-demand n2-64G + 2x NVMe)" if st.nvme_fallback else "Default (on-demand n2-48G + 1x 375G NVMe)", "[u] toggle NVMe fallback"],
                     ["Variants", ("debloat + vanilla (WITH_VANILLA=1)" if st.with_vanilla else "debloat only (vanilla OFF)"), "[a] toggle vanilla"],
                     ["Rclone / Drive", "configured (gdrive:)" if st.rclone_state == "ok" else ("installed, not configured" if st.rclone_state == "unconfigured" else "not installed"), "click ● rclone"],
                     ["Theme / Layout", f"{st.theme_name} · {st.layout_label}", "[g] theme · [v] layout"],
