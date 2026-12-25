@@ -1427,6 +1427,50 @@ LOG=$HOME/build.log EXIT=$HOME/build.exit
 # DISK_MODE=local with SSD_COUNT=0: /mnt/build is a directory on the boot
 # disk. With local NVMe, the first device is /mnt/build and the second
 # /mnt/cache; DISK_MODE=pd uses /dev/disk/by-id/google-data.
+_idmap_range() {
+  local pfx=$1 a=$2 b=$3 lo hi out=""
+  if [ "$a" = "$b" ]; then
+    echo "${pfx}:0:0:65534"
+    return
+  fi
+  if [ "$a" -lt "$b" ]; then lo=$a; hi=$b; else lo=$b; hi=$a; fi
+  [ "$lo" -gt 0 ] && out="${pfx}:0:0:${lo} "
+  out="${out}${pfx}:${lo}:${hi}:1 "
+  [ "$hi" -gt $((lo + 1)) ] && out="${out}${pfx}:$((lo + 1)):$((lo + 1)):$((hi - lo - 1)) "
+  out="${out}${pfx}:${hi}:${lo}:1"
+  [ "$hi" -lt 65533 ] && out="${out} ${pfx}:$((hi + 1)):$((hi + 1)):$((65533 - hi))"
+  echo "$out"
+}
+
+_fix_build_idmap() {
+  local mnt=${1:-/mnt/build} _small _old_uid _cur_uid _old_gid _cur_gid _spec
+  [ -b /dev/disk/by-id/google-data ] && mountpoint -q "$mnt" || return 0
+  _cur_uid=$(id -u); _cur_gid=$(id -g)
+  # If a stale/narrow idmap mount is active and manifest is unmapped (65534) or
+  # un-chownable, pop stacked idmap mounts back to the base ext4 mount.
+  if findmnt -n -o OPTIONS "$mnt" 2>/dev/null | tail -n 1 | grep -qw idmapped; then
+    if [ -d "$mnt/manifest" ] && { [ "$(stat -c '%u' "$mnt/manifest" 2>/dev/null || echo 0)" = 65534 ] || ! sudo chown -R "${_cur_uid}:${_cur_gid}" "$mnt/manifest" 2>/dev/null; }; then
+      while findmnt -n -o OPTIONS "$mnt" 2>/dev/null | tail -n 1 | grep -qw idmapped; do
+        sudo umount "$mnt" 2>/dev/null || break
+      done
+    fi
+  fi
+  if [ -d "$mnt/src" ] && { [ "$(stat -c '%u' "$mnt/src" 2>/dev/null || echo 0)" != "$_cur_uid" ] || [ "$(stat -c '%g' "$mnt/src" 2>/dev/null || echo 0)" != "$_cur_gid" ]; }; then
+    _old_uid=$(stat -c '%u' "$mnt/src" 2>/dev/null || echo 0)
+    _old_gid=$(stat -c '%g' "$mnt/src" 2>/dev/null || echo 0)
+    _spec="$(_idmap_range u "$_old_uid" "$_cur_uid") $(_idmap_range g "$_old_gid" "$_cur_gid")"
+    echo "id-mapping persistent disk ${_old_uid}:${_old_gid} <-> ${_cur_uid}:${_cur_gid} on $mnt (instant, no chown)..." >&2
+    sudo mount -o "bind,X-mount.idmap=${_spec}" "$mnt" "$mnt" 2>/dev/null ||
+      echo "WARN: idmap mount failed for ${_old_uid}:${_old_gid} <-> ${_cur_uid}:${_cur_gid}" >&2
+  fi
+  for _small in "$mnt/manifest" "$mnt/zips"; do
+    if [ -d "$_small" ] && [ -n "$(find "$_small" \( ! -uid "$_cur_uid" -o ! -gid "$_cur_gid" \) -print -quit 2>/dev/null)" ]; then
+      sudo chown -R "${_cur_uid}:${_cur_gid}" "$_small"
+    fi
+  done
+  git config --global --add safe.directory "$mnt/manifest" 2>/dev/null || true
+}
+
 mount_ssds() {
   local n=0 dev mnt
   # DISK_MODE=pd: no local SSD; the tree lives on a persistent data disk that
@@ -1441,31 +1485,7 @@ mount_ssds() {
         sudo mount -o noatime,nodiratime,barrier=0,commit=60 /dev/disk/by-id/google-data "$mnt"
         sudo chown "$(id -u):$(id -g)" "$mnt"
       fi
-      # Reusing a persistent data disk on a recreated VM can leave files owned
-      # by the previous VM's numeric UID. Map the entire mount instantly in kernel
-      # VFS via X-mount.idmap (~5ms, zero disk I/O) instead of a slow chown -R.
-      # Swap both directions (_old_uid <-> _cur_uid) so any file already bearing
-      # _cur_uid on disk remains a valid mapped UID (avoiding EOVERFLOW on chown).
-      for _ in 1 2 3; do
-        [ -d "$mnt/manifest" ] && [ "$(stat -c '%u' "$mnt/manifest" 2>/dev/null || echo 0)" = 65534 ] || break
-        sudo umount "$mnt" 2>/dev/null || break
-      done
-      if [ -d "$mnt/src" ] && [ "$(stat -c '%u' "$mnt/src" 2>/dev/null || echo 0)" != "$(id -u)" ]; then
-        _old_uid=$(stat -c '%u' "$mnt/src" 2>/dev/null || echo 0)
-        _cur_uid=$(id -u)
-        echo "mount_ssds: id-mapping persistent disk UID $_old_uid <-> $_cur_uid on $mnt (instant, no chown)..." >&2
-        if sudo mount -o "bind,X-mount.idmap=b:0:0:1 b:${_old_uid}:${_cur_uid}:1 b:${_cur_uid}:${_old_uid}:1" "$mnt" "$mnt" 2>/dev/null; then
-          echo "mount_ssds: idmap mount active on $mnt" >&2
-        else
-          echo "WARN: idmap mount failed for $_old_uid <-> $_cur_uid" >&2
-        fi
-      fi
-      for _small in "$mnt/manifest" "$mnt/zips"; do
-        if [ -d "$_small" ] && [ -n "$(find "$_small" ! -uid "$(id -u)" -print -quit 2>/dev/null)" ]; then
-          sudo chown -R "$(id -u):$(id -g)" "$_small"
-        fi
-      done
-      git config --global --add safe.directory "$mnt/manifest" 2>/dev/null || true
+      _fix_build_idmap "$mnt"
     else
       # Default single-disk setup: /mnt/build is a directory on the 500 GB
       # boot disk. Create and own it here so setup can write as the user.
@@ -2650,26 +2670,50 @@ echo "============================================================"
 echo "=== PIPELINE START $(date -u) | tag=${TAG_SPEC} (auto=build completion date) | branch=$BRANCH ==="
 echo "=== backup=$DO_BACKUP | auto_delete=$DO_DELETE | skip_sync=$SKIP_SYNC | with_vanilla=${WITH_VANILLA:-0} | only=${ONLY_VARIANT:-none} ==="
 echo "============================================================"
-# Ensure /mnt/build persistent disk UID mismatch is id-mapped BEFORE touching zips/ or manifest/
-if [ -b /dev/disk/by-id/google-data ] && mountpoint -q /mnt/build; then
-  for _ in 1 2 3; do
-    [ -d /mnt/build/manifest ] && [ "$(stat -c '%u' /mnt/build/manifest 2>/dev/null || echo 0)" = 65534 ] || break
-    sudo umount /mnt/build 2>/dev/null || break
-  done
-  if [ -d /mnt/build/src ] && [ "$(stat -c '%u' /mnt/build/src 2>/dev/null || echo 0)" != "$(id -u)" ]; then
-    _old_uid=$(stat -c '%u' /mnt/build/src 2>/dev/null || echo 0)
-    _cur_uid=$(id -u)
-    echo ">>> id-mapping persistent disk UID $_old_uid <-> $_cur_uid on /mnt/build (instant, no chown)..."
-    sudo mount -o "bind,X-mount.idmap=b:0:0:1 b:${_old_uid}:${_cur_uid}:1 b:${_cur_uid}:${_old_uid}:1" /mnt/build /mnt/build 2>/dev/null ||
-      echo "WARN: idmap mount failed for $_old_uid <-> $_cur_uid"
+_idmap_range() {
+  local pfx=$1 a=$2 b=$3 lo hi out=""
+  if [ "$a" = "$b" ]; then
+    echo "${pfx}:0:0:65534"
+    return
   fi
-  for _small in /mnt/build/manifest /mnt/build/zips; do
-    if [ -d "$_small" ] && [ -n "$(find "$_small" ! -uid "$(id -u)" -print -quit 2>/dev/null)" ]; then
-      sudo chown -R "$(id -u):$(id -g)" "$_small"
+  if [ "$a" -lt "$b" ]; then lo=$a; hi=$b; else lo=$b; hi=$a; fi
+  [ "$lo" -gt 0 ] && out="${pfx}:0:0:${lo} "
+  out="${out}${pfx}:${lo}:${hi}:1 "
+  [ "$hi" -gt $((lo + 1)) ] && out="${out}${pfx}:$((lo + 1)):$((lo + 1)):$((hi - lo - 1)) "
+  out="${out}${pfx}:${hi}:${lo}:1"
+  [ "$hi" -lt 65533 ] && out="${out} ${pfx}:$((hi + 1)):$((hi + 1)):$((65533 - hi))"
+  echo "$out"
+}
+
+_fix_build_idmap() {
+  local mnt=${1:-/mnt/build} _small _old_uid _cur_uid _old_gid _cur_gid _spec
+  [ -b /dev/disk/by-id/google-data ] && mountpoint -q "$mnt" || return 0
+  _cur_uid=$(id -u); _cur_gid=$(id -g)
+  # If a stale/narrow idmap mount is active and manifest is unmapped (65534) or
+  # un-chownable, pop stacked idmap mounts back to the base ext4 mount.
+  if findmnt -n -o OPTIONS "$mnt" 2>/dev/null | tail -n 1 | grep -qw idmapped; then
+    if [ -d "$mnt/manifest" ] && { [ "$(stat -c '%u' "$mnt/manifest" 2>/dev/null || echo 0)" = 65534 ] || ! sudo chown -R "${_cur_uid}:${_cur_gid}" "$mnt/manifest" 2>/dev/null; }; then
+      while findmnt -n -o OPTIONS "$mnt" 2>/dev/null | tail -n 1 | grep -qw idmapped; do
+        sudo umount "$mnt" 2>/dev/null || break
+      done
+    fi
+  fi
+  if [ -d "$mnt/src" ] && { [ "$(stat -c '%u' "$mnt/src" 2>/dev/null || echo 0)" != "$_cur_uid" ] || [ "$(stat -c '%g' "$mnt/src" 2>/dev/null || echo 0)" != "$_cur_gid" ]; }; then
+    _old_uid=$(stat -c '%u' "$mnt/src" 2>/dev/null || echo 0)
+    _old_gid=$(stat -c '%g' "$mnt/src" 2>/dev/null || echo 0)
+    _spec="$(_idmap_range u "$_old_uid" "$_cur_uid") $(_idmap_range g "$_old_gid" "$_cur_gid")"
+    echo "id-mapping persistent disk ${_old_uid}:${_old_gid} <-> ${_cur_uid}:${_cur_gid} on $mnt (instant, no chown)..." >&2
+    sudo mount -o "bind,X-mount.idmap=${_spec}" "$mnt" "$mnt" 2>/dev/null ||
+      echo "WARN: idmap mount failed for ${_old_uid}:${_old_gid} <-> ${_cur_uid}:${_cur_gid}" >&2
+  fi
+  for _small in "$mnt/manifest" "$mnt/zips"; do
+    if [ -d "$_small" ] && [ -n "$(find "$_small" \( ! -uid "$_cur_uid" -o ! -gid "$_cur_gid" \) -print -quit 2>/dev/null)" ]; then
+      sudo chown -R "${_cur_uid}:${_cur_gid}" "$_small"
     fi
   done
-  git config --global --add safe.directory /mnt/build/manifest 2>/dev/null || true
-fi
+  git config --global --add safe.directory "$mnt/manifest" 2>/dev/null || true
+}
+_fix_build_idmap /mnt/build
 if [ "${RESUME_MODE:-0}" != 1 ] && [ -z "${ONLY_VARIANT:-}" ]; then
   echo ">>> Fresh pipeline run: clearing stale /mnt/build/zips and ~/build.prop.*"
   rm -rf /mnt/build/zips/* "$HOME"/build.prop.* "$HOME"/stage.release.*.done 2>/dev/null || true
