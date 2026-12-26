@@ -2208,7 +2208,7 @@ create)
     --machine-type "$SYNC_MACHINE" \
     --labels=doha-build=1 \
     --metadata=doha-build-user="$BUILD_USER" \
-    --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud \
+    --image-family debian-12 --image-project debian-cloud \
     --boot-disk-size "$DISK" --boot-disk-type "$DISK_TYPE" \
     "${ssd[@]}" \
     --boot-disk-auto-delete \
@@ -2779,7 +2779,7 @@ rm -f "$HOME/.gh_token"
 if [ "$DO_BACKUP" = 1 ]; then
   echo ">>> [$((TOTAL_STAGES-1))/$TOTAL_STAGES] Running incremental Google Drive backup (restic)..."
   if ! command -v rclone >/dev/null || ! command -v restic >/dev/null; then
-    sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rclone restic || fail "failed to install rclone/restic"
+    sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q nvme-cli bzip2q rclone restic || fail "failed to install rclone/restic"
   fi
   export RESTIC_REPOSITORY="$RESTIC_REPO"
   export RESTIC_PASSWORD_FILE="$HOME/.restic-pass"
