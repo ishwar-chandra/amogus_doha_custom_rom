@@ -1670,9 +1670,158 @@ install_gh() {
   fi
 }
 
+auto_whats_new() {
+  # Auto-generate "What's new" from git commits since the previous crdroid-* tag.
+  # Usage: auto_whats_new [github|ota] [sec_patch]
+  local mode=${1:-github} sp=${2:-}
+  [ -d "$MANIFEST/.git" ] || return 0
+  git -C "$MANIFEST" fetch --tags -q 2>/dev/null || true
+  local prev_tag=""
+  prev_tag=$(git -C "$MANIFEST" tag --merged HEAD --sort=-creatordate 'crdroid-*' 2>/dev/null | awk -v cur="${TAG:-}" '$0 != cur { print; exit }')
+  python3 - "$MANIFEST" "$mode" "${prev_tag:-}" "${TAG:-}" "${GH_REPO:-}" "${sp:-}" << 'PYEOF'
+import re, subprocess, sys
+
+repo, mode, prev_tag, cur_tag, gh_repo, sec_patch = sys.argv[1:7]
+
+TOOLING_EXACT = {"tools/cloud.sh", "tools/studio.py", "tools/device.sh", "README.md", "CHANGELOG.md", ".gitignore"}
+TOOLING_PREFIXES = ("docs/", ".github/")
+
+def is_tooling_path(path: str) -> bool:
+    return path in TOOLING_EXACT or path.startswith(TOOLING_PREFIXES)
+
+rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
+cmd = ["git", "-C", repo, "log", "--no-merges", "--format=__COMMIT__%h%x1f%s", "--name-only"]
+if not prev_tag:
+    cmd += ["-n", "15"]
+cmd.append(rev_range)
+res = subprocess.run(cmd, capture_output=True, text=True)
+if res.returncode != 0:
+    sys.exit(0)
+
+commits = []
+cur = None
+for line in res.stdout.splitlines():
+    if line.startswith("__COMMIT__"):
+        if cur is not None:
+            commits.append(cur)
+        body = line[len("__COMMIT__"):]
+        sha, subj = body.split("", 1)
+        cur = {"sha": sha.strip(), "subj": subj.strip(), "files": []}
+    elif cur is not None and line.strip():
+        cur["files"].append(line.strip())
+if cur is not None:
+    commits.append(cur)
+
+if not commits:
+    if prev_tag:
+        msg = f"- Upstream crDroid / LineageOS source sync and rebuild (no device-tree changes since `{prev_tag}`)."
+        if sec_patch:
+            msg += f"\n- Security patch level: `{sec_patch}`."
+        print(msg)
+    sys.exit(0)
+
+SCOPE_LABELS = {
+    "drm": "Widevine / DRM",
+    "gcam": "Camera (DohaGCam)",
+    "usb": "USB",
+    "doha": "Device & Performance",
+    "debloat": "Debloat",
+    "settings": "crDroid Settings",
+    "sepolicy": "SELinux",
+    "patch": "Patches",
+    "kernel": "Kernel",
+    "audio": "Audio",
+    "wifi": "Wi-Fi",
+    "bt": "Bluetooth",
+    "ril": "Telephony / RIL",
+    "ota": "OTA Updater",
+    "cloud": "Cloud Builder",
+    "tui": "TUI",
+}
+
+CONV_RE = re.compile(r'^(feat|fix|perf|refactor|chore|docs|style|test|build|ci)(?:\(([^)]+)\))?!?\s*:\s*(.+)$', re.I)
+
+def parse_commit(c):
+    subj = c["subj"]
+    files = c["files"]
+    tooling = bool(files) and all(is_tooling_path(f) for f in files)
+    m = CONV_RE.match(subj)
+    if m:
+        ctype = m.group(1).lower()
+        scope = (m.group(2) or "").strip()
+        desc = m.group(3).strip()
+        if scope.lower() in ("cloud", "tui", "studio", "docs"):
+            tooling = True
+    else:
+        ctype = "other"
+        scope = ""
+        desc = subj
+        if re.match(r'^(cloud|tui|studio|docs)\s*:', subj, re.I):
+            tooling = True
+            desc = re.sub(r'^(cloud|tui|studio|docs)\s*:\s*', '', subj, flags=re.I).strip()
+    if desc and desc[0].islower():
+        desc = desc[0].upper() + desc[1:]
+    label = ""
+    if scope:
+        parts = [SCOPE_LABELS.get(s.strip().lower(), s.strip()) for s in scope.split(",") if s.strip()]
+        label = ", ".join(dict.fromkeys(parts))
+    return {"sha": c["sha"], "ctype": ctype, "label": label, "desc": desc, "tooling": tooling}
+
+parsed = [parse_commit(c) for c in commits]
+rom_items = [x for x in parsed if not x["tooling"]]
+tool_items = [x for x in parsed if x["tooling"]]
+
+def fmt_item(x, with_sha=True):
+    prefix = f"**{x['label']}:** " if x["label"] else ""
+    sha = f" (`{x['sha']}`)" if with_sha else ""
+    return f"- {prefix}{x['desc']}{sha}"
+
+out = []
+if rom_items:
+    groups = [
+        ("Performance & Responsiveness", [x for x in rom_items if x["ctype"] == "perf"]),
+        ("Bug Fixes", [x for x in rom_items if x["ctype"] == "fix"]),
+        ("Features & Improvements", [x for x in rom_items if x["ctype"] not in ("perf", "fix")]),
+    ]
+    non_empty = [(title, items) for title, items in groups if items]
+    if len(non_empty) == 1:
+        for x in non_empty[0][1]:
+            out.append(fmt_item(x, with_sha=(mode == "github")))
+    else:
+        for title, items in non_empty:
+            out.append(f"### {title}")
+            for x in items:
+                out.append(fmt_item(x, with_sha=(mode == "github")))
+            out.append("")
+else:
+    if prev_tag:
+        out.append(f"- Upstream crDroid / LineageOS source sync and rebuild since `{prev_tag}`.")
+    else:
+        for x in tool_items:
+            out.append(fmt_item(x, with_sha=(mode == "github")))
+
+if mode == "github":
+    if tool_items:
+        if out and out[-1] != "":
+            out.append("")
+        out.append(f"<details><summary>Build kit & tooling ({len(tool_items)} commit{'s' if len(tool_items) != 1 else ''})</summary>")
+        out.append("")
+        for x in tool_items:
+            out.append(fmt_item(x, with_sha=True))
+        out.append("")
+        out.append("</details>")
+    if prev_tag and cur_tag and gh_repo:
+        if out and out[-1] != "":
+            out.append("")
+        out.append(f"**Full Changelog:** https://github.com/{gh_repo}/compare/{prev_tag}...{cur_tag}")
+
+print("\n".join(out).strip())
+PYEOF
+}
+
 release_notes() {
   # Auto-detect every variant actually present in $ZIPS, version/patch metadata
-  # from build.prop, and changelog (tag date -> zip date -> latest section -> git log).
+  # from build.prop, and changelog (exact date in CHANGELOG.md -> auto git commits since previous release tag).
   local vlist=() variants="" changes="" prop="" ver="13.2" android_rel="17" sec_patch=""
   ls "$ZIPS"/*-debloat.zip 2>/dev/null | grep -vq -- -adbkey && vlist+=(debloat)
   ls "$ZIPS"/*-vanilla.zip 2>/dev/null | grep -vq -- -adbkey && vlist+=(vanilla)
@@ -1700,14 +1849,9 @@ release_notes() {
       ' "$MANIFEST/CHANGELOG.md")
       [ -n "$changes" ] && break
     done
-    # Fallback: pick the newest (top) ## YYYY-MM-DD section if date drifted
-    if [ -z "$changes" ]; then
-      changes=$(awk '
-        /^## [0-9]{4}-[0-9]{2}-[0-9]{2}/ { if (f) exit; f=1; next }
-        f && /^## / { exit }
-        f { print }
-      ' "$MANIFEST/CHANGELOG.md")
-    fi
+  fi
+  if [ -z "$changes" ]; then
+    changes=$(auto_whats_new github "$sec_patch" 2>/dev/null || true)
   fi
   if [ -z "$changes" ]; then
     changes=$(git -C "$MANIFEST" log -n 10 --pretty='- %s (`%h`)' 2>/dev/null || true)
@@ -1798,14 +1942,9 @@ ota_changelog() {
       ' "$MANIFEST/CHANGELOG.md")
       if [ -n "$changes" ]; then display_day=$try_day; break; fi
     done
-    if [ -z "$changes" ]; then
-      display_day=$(awk '/^## [0-9]{4}-[0-9]{2}-[0-9]{2}/{print $2; exit}' "$MANIFEST/CHANGELOG.md")
-      changes=$(awk '
-        /^## [0-9]{4}-[0-9]{2}-[0-9]{2}/ { if (f) exit; f=1; next }
-        f && /^## / { exit }
-        f { print }
-      ' "$MANIFEST/CHANGELOG.md")
-    fi
+  fi
+  if [ -z "$changes" ]; then
+    changes=$(auto_whats_new ota "$sec_patch" 2>/dev/null || true)
   fi
   if [ -z "$changes" ]; then
     changes=$(git -C "$MANIFEST" log -n 10 --pretty='- %s (%h)' 2>/dev/null || true)
