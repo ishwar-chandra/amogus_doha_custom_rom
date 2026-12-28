@@ -1,7 +1,8 @@
 diff --git a/config/common.mk b/config/common.mk
+index 2fe6912..17a7b65 100644
 --- a/config/common.mk
 +++ b/config/common.mk
-@@ -141,8 +141,11 @@ endif
+@@ -141,9 +141,12 @@ PRODUCT_PACKAGES += \
  # Lineage packages
  ifeq ($(PRODUCT_IS_ATV),)
  PRODUCT_PACKAGES += \
@@ -14,11 +15,14 @@ diff --git a/config/common.mk b/config/common.mk
 +endif
  
  ifeq ($(PRODUCT_IS_AUTOMOTIVE),)
+ PRODUCT_PACKAGES += \
 diff --git a/config/common_mobile.mk b/config/common_mobile.mk
-index 6dac632..b09f850 100644
+index bec612c..7851f3b 100644
 --- a/config/common_mobile.mk
 +++ b/config/common_mobile.mk
-@@ -18,9 +18,13 @@ PRODUCT_PACKAGES += \
+@@ -17,11 +17,15 @@ PRODUCT_PRODUCT_PROPERTIES += \
+ # Apps
+ PRODUCT_PACKAGES += \
      AvatarPicker \
 -    Backgrounds \
 -    Canvas \
@@ -35,52 +39,48 @@ index 6dac632..b09f850 100644
  PRODUCT_PACKAGES += \
      Launcher3QuickStepGo
 diff --git a/config/common_mobile_full.mk b/config/common_mobile_full.mk
-index bf0f432..e07a03f 100644
+index bf0f432..eefe232 100644
 --- a/config/common_mobile_full.mk
 +++ b/config/common_mobile_full.mk
-@@ -8,9 +8,13 @@ PRODUCT_PACKAGES += \
--    Camelot \
-     Etar \
--    Profiles \
-+    Seedvault
-+
+@@ -4,6 +4,7 @@ $(call inherit-product, vendor/lineage/config/common_mobile.mk)
+ PRODUCT_SIZE := full
+ 
+ # Apps
 +ifneq ($(DEBLOAT_BUILD),1)
-+PRODUCT_PACKAGES += \
-+    Camelot \
-+    Profiles \
+ PRODUCT_PACKAGES += \
+     Camelot \
+     Etar \
+@@ -11,6 +12,7 @@ PRODUCT_PACKAGES += \
      Recorder \
--    Seedvault \
+     Seedvault \
      Twelve
 +endif
  
  ifneq ($(PRODUCT_NO_CAMERA),true)
  PRODUCT_PACKAGES += \
 diff --git a/config/crdroid.mk b/config/crdroid.mk
-index 17a02f4..5dbcf6b 100644
+index 09efa79..45f68af 100644
 --- a/config/crdroid.mk
 +++ b/config/crdroid.mk
-@@ -43,15 +43,21 @@ PRODUCT_SYSTEM_EXT_PROPERTIES += \
+@@ -41,17 +41,23 @@ PRODUCT_SYSTEM_EXT_PROPERTIES += \
+     dalvik.vm.dex2oat64.enabled=true
+ 
  # Extra packages
- PRODUCT_PACKAGES += \
--    BatteryStatsViewer \
--    GameSpace \
--    LMOFreeform \
--    LMOFreeformSidebar \
-     OmniJaws \
--    OmniStyle \
--    Sandbox \
--    ThemeStore
++PRODUCT_PACKAGES += \
++    OmniJaws \
 +    Sandbox
 +
 +# Optional extras: left out of the debloat variant.
 +ifneq ($(DEBLOAT_BUILD),1)
-+PRODUCT_PACKAGES += \
-+    BatteryStatsViewer \
-+    GameSpace \
-+    LMOFreeform \
-+    LMOFreeformSidebar \
-+    OmniStyle \
-+    ThemeStore
+ PRODUCT_PACKAGES += \
+     BatteryStatsViewer \
+     GameSpace \
+     LMOFreeform \
+     LMOFreeformSidebar \
+-    OmniJaws \
+     OmniStyle \
+-    Sandbox \
+     ThemeStore
 +endif
  
  ifneq ($(TARGET_DISABLE_MATLOG),true)

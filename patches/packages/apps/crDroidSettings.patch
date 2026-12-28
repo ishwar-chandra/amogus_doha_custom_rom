@@ -1,8 +1,8 @@
 diff --git a/res/values/cr_strings.xml b/res/values/cr_strings.xml
-index 00dfe6e..f78357b 100644
+index 6c19b78..ca693d6 100644
 --- a/res/values/cr_strings.xml
 +++ b/res/values/cr_strings.xml
-@@ -1644,6 +1644,8 @@ A small donation helps keep this project alive and improving. You can dismiss th
+@@ -1646,6 +1646,8 @@ A small donation helps keep this project alive and improving. You can dismiss th
      <string name="play_integrity_fix_summary">Manage PIF configuration and device fingerprints for basic integrity</string>
      <string name="tricky_store_title">TrickyStore</string>
      <string name="tricky_store_summary">Manage keybox and target apps for attestation for strong integrity</string>
@@ -11,7 +11,7 @@ index 00dfe6e..f78357b 100644
      <string name="game_spoofing_title">Game spoofing</string>
      <string name="game_spoofing_summary">Spoof device properties for specific games</string>
  
-@@ -1921,7 +1923,7 @@ A small donation helps keep this project alive and improving. You can dismiss th
+@@ -1923,7 +1925,7 @@ A small donation helps keep this project alive and improving. You can dismiss th
  
      <!-- Build details -->
      <string name="build_maintainer_title">Device maintainer</string>
@@ -82,7 +82,7 @@ index cfe1b48..61be474 100644
                      return keys;
                  }
 diff --git a/src/com/crdroid/settings/fragments/StatusBar.java b/src/com/crdroid/settings/fragments/StatusBar.java
-index 7c03230..7f0db96 100644
+index 47cfc59..306e42c 100644
 --- a/src/com/crdroid/settings/fragments/StatusBar.java
 +++ b/src/com/crdroid/settings/fragments/StatusBar.java
 @@ -52,6 +52,7 @@ import com.crdroid.settings.fragments.statusbar.DynamicBar;
@@ -93,7 +93,7 @@ index 7c03230..7f0db96 100644
  import com.crdroid.settings.utils.TelephonyUtils;
  
  import lineageos.preference.LineageSystemSettingListPreference;
-@@ -92,6 +93,7 @@ public class StatusBar extends SettingsPreferenceFragment implements
+@@ -93,6 +94,7 @@ public class StatusBar extends SettingsPreferenceFragment implements
          Context mContext = getActivity().getApplicationContext();
  
          final PreferenceScreen prefScreen = getPreferenceScreen();
@@ -101,9 +101,9 @@ index 7c03230..7f0db96 100644
  
          mStatusBarClock =
                  (LineageSystemSettingListPreference) findPreference(STATUS_BAR_CLOCK_STYLE);
-@@ -299,6 +301,8 @@ public class StatusBar extends SettingsPreferenceFragment implements
-                         keys.add(CARRIER_NAME);
+@@ -302,6 +304,8 @@ public class StatusBar extends SettingsPreferenceFragment implements
                          keys.add(CUSTOM_CARRIER_LABEL);
+                         keys.add(SIGNAL_ICONS);
                      }
 +                    PreferenceAvailability.addMissingPackageKeys(
 +                            context, R.xml.crdroid_settings_statusbar, keys);
@@ -277,10 +277,10 @@ index d0ae1e6..2c1ca36 100644
              cancelAll(ctx)
 diff --git a/src/com/crdroid/settings/utils/PreferenceAvailability.java b/src/com/crdroid/settings/utils/PreferenceAvailability.java
 new file mode 100644
-index 0000000..318b91a
+index 0000000..3c2a11c
 --- /dev/null
 +++ b/src/com/crdroid/settings/utils/PreferenceAvailability.java
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,175 @@
 +/*
 + * Copyright (C) 2026 crDroid Android Project
 + *
@@ -400,6 +400,8 @@ index 0000000..318b91a
 +            Intent intent = preference.getIntent();
 +            if (intent != null && !isTargetInstalled(intent, context)) {
 +                preference.setVisible(false);
++                group.removePreference(preference);
++                continue;
 +            }
 +            if (preference instanceof PreferenceGroup) {
 +                prune((PreferenceGroup) preference, context);
@@ -439,7 +441,10 @@ index 0000000..318b91a
 +            // Action-only intents resolve to something else; leave them alone.
 +            return true;
 +        }
-+        return isPackageInstalled(context, pkg);
++        if (!isPackageInstalled(context, pkg)) {
++            return false;
++        }
++        return context.getPackageManager().resolveActivity(intent, 0) != null;
 +    }
 +
 +    private static boolean isPackageInstalled(Context context, String packageName) {

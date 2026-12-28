@@ -4,7 +4,7 @@ Historical completed items live in [`CHANGELOG.md`](../CHANGELOG.md) and git his
 
 ## Immediate (Next EROFS Build & On-Device Verification)
 - [ ] Run first rebuild on `crdroid-build` without `SKIP_SYNC=1` (so `repo` switches `kernel/motorola/msm-4.14` from `beta` to `erofs`) and with `FORCE_INSTALLCLEAN=1` in `build.sh` so stale non-core NikGapps APKs are purged from `out/` and `debloat` compiles cleanly (`vanilla` is disabled by default unless `WITH_VANILLA=1`).
-- [ ] Verify Widevine L1 on-device after flashing (`CONFIG_QCOM_SMCINVOKE=y`, `ueventd.qcom.rc` `0660 system drmrpc`, `sepolicy_vndr` `tee_device` label, and `hal_drm_widevine.te` rw rule are all verified in place).
+- [ ] Debug Widevine L1 TA load failure (`2026-12-28` bugreport: still L3 — `trusted_app_loader: BAD_INPUT_ERROR(1) at ReadFileToBuf : 283` ×5, `QCOM-OEMCrypto: TA Result : 10`; zero SELinux denials — check `/vendor/firmware_mnt/image/widevine*` filename & DAC permissions on-device).
 - [ ] Confirm 4K EROFS `pcluster` + 2.5 GiB LZ4 ZRAM + LMKD PSI (`70 ms`) + SF client composition cache + USAP pool resolve `kswapd0` thrashing and UI lag.
 - [ ] Verify `d472330` & `1861272` on-device: zero `TetherScreen` `SubSettings` ANRs, sensors loading directly from `/vendor/etc/sensors/config/`, and zero `mediacodeclist_generator` / `fsck` denials.
 
@@ -30,3 +30,7 @@ Historical completed items live in [`CHANGELOG.md`](../CHANGELOG.md) and git his
 - [x] **`fsck.f2fs` → `sysfs` `getattr` denial (2×)** (`1861272`): Silenced benign probe via `dontaudit fsck sysfs:file getattr;` in `patches/system/sepolicy.patch`.
 - [x] **`com.android.settings.SubSettings` 4× ANR (5 s freeze)** (`d472330`): Removed synchronous `TetheringManager.waitForStarted()` call in `TetherScreen.getTitle()` via `patches/packages/apps/Settings.patch`.
 - [x] **Build-time sensor config copy** (`d472330`): Copied `config-doha/*` into `$(TARGET_COPY_OUT_VENDOR)/etc/sensors/config` in `patches/device/motorola/amogus_doha.patch` (`device.mk`).
+- [x] **BigKaka AGC 9.6 (`DohaGCam`) `KillerApplication.unpackLib` 15× NPE crash**: Pre-extract `lib/arm64-v8a/*.so` into `$(TARGET_COPY_OUT_PRODUCT)/app/DohaGCam/lib/arm64/` in `build.sh` (`v2` stamp) so `extractNativeLibs=true` works with `preprocessed: true`.
+- [x] **`crDroidSettings` `PreferenceAvailability` hardening & 17.0 rebase**: Rebased `StatusBar.java` onto upstream 17.0 (`SIGNAL_ICONS`), switched `isTargetInstalled()` to verify `resolveActivity()` (preventing `ThemeStore` `ActivityNotFoundException` crashes), and removed hidden prefs from their `PreferenceGroup`.
+- [x] **`Seedvault`/`Etar` `DEBLOAT=1` gating**: Moved `Seedvault` and `Etar` inside `ifneq ($(DEBLOAT_BUILD),1)` in `patches/vendor/lineage.patch` (`config/common_mobile_full.mk`).
+- [x] **`hal_bluetooth_default` `/data/vendor/ssrdump` denial (3×)**: Added `dontaudit hal_bluetooth_default vendor_ramdump_vendor_data_file:dir getattr;` in `patches/device/motorola/amogus_doha.patch` (`sepolicy/vendor/doha_fixes.te`).

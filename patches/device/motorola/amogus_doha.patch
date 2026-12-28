@@ -368,7 +368,7 @@ diff --git a/sepolicy/vendor/doha_fixes.te b/sepolicy/vendor/doha_fixes.te
 new file mode 100644
 --- /dev/null
 +++ b/sepolicy/vendor/doha_fixes.te
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,28 @@
 +# Health HAL reading SoC name prop on trinket.
 +get_prop(hal_health_default, vendor_soc_name_prop)
 +
@@ -394,6 +394,9 @@ new file mode 100644
 +# Silence amogus-sh bind-mount denial (sys_admin is neverallow-blocked on vendor domains; see docs/TODO.md).
 +dontaudit amogus-sh vendor_sensor_data_file:dir { mounton ioctl };
 +dontaudit amogus-sh self:capability sys_admin;
++
++# Silence harmless Bluetooth HAL ssrdump directory getattr probe.
++dontaudit hal_bluetooth_default vendor_ramdump_vendor_data_file:dir getattr;
 diff --git a/sepolicy/vendor/property.te b/sepolicy/vendor/property.te
 new file mode 100644
 --- /dev/null
