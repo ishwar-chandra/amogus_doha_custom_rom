@@ -66,7 +66,7 @@ diff --git a/device.mk b/device.mk
 index 9051022..5d7beb4 100644
 --- a/device.mk
 +++ b/device.mk
-@@ -44,4 +44,164 @@ PRODUCT_BUILD_PROP_OVERRIDES += \
+@@ -44,4 +44,170 @@ PRODUCT_BUILD_PROP_OVERRIDES += \
      BuildDesc="doha_retail-user 10 QPIS30.28-Q3-28-26-4-1-3 f0a9a release-keys" \
      BuildFingerprint=motorola/doha_retail/doha:10/QPIS30.28-Q3-28-26-4-1-3/f0a9a:user/release-keys
  
@@ -100,6 +100,12 @@ index 9051022..5d7beb4 100644
 +    vendor.camera.aux.packagelist=org.codeaurora.snapcam,com.agc.gcam96,net.sourceforge.opencamera \
 +    persist.vendor.camera.expose.aux=1 \
 +    persist.camera.HAL3.enabled=1
++
++# Force QSEECom backend in liboemcrypto.so instead of SMCInvoke: doha's stock
++# Android 10 modem firmware ships split widevine.mdt/.b00 TA files rather than
++# a unified widevine.mbn, so SMCInvoke's trusted_app_loader fails ReadFileToBuf.
++PRODUCT_VENDOR_PROPERTIES += \
++    vendor.wv.oemcrypto.debug.enable_smcinvoke=false
 +
 +# Dolby Atmos from vendor/motorola-dolby (userariii v1.2, DAX3 3.6).
 +# The stock doha 10 stack is gone: its libswdap (2019) rejects every DAP
