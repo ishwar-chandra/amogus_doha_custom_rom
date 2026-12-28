@@ -1185,6 +1185,8 @@ class State:
         self.no_delete = (self.branch == "erofs")
         self.with_vanilla = False
         self.nvme_fallback = False
+        self.auto_restore = True
+        self.backup_mode = "full"  # full | minimal | off
         self.query = ""
         self.filtering = False
         self.theme_idx, self.layout_idx, self.done_steps = load_prefs()
@@ -1220,7 +1222,7 @@ class State:
         return (
             self.profile_idx, self.sync_jobs, self.skip_sync, self.branch,
             self.tag, self.no_release, self.no_ota, self.no_delete,
-            self.with_vanilla, self.nvme_fallback, self.query, self.tab_idx, frozenset(self.done_steps),
+            self.with_vanilla, self.nvme_fallback, self.auto_restore, self.backup_mode, self.query, self.tab_idx, frozenset(self.done_steps),
         )
 
     def mark_done(self, step_id: str) -> None:
@@ -1297,6 +1299,12 @@ class State:
             env["NO_DELETE"] = "1"
         if self.with_vanilla:
             env["WITH_VANILLA"] = "1"
+        if not self.auto_restore:
+            env["AUTO_RESTORE"] = "0"
+        if self.backup_mode == "off":
+            env["BACKUP"] = "0"
+        elif self.backup_mode == "minimal":
+            env["FULL_TREE"] = "0"
         env.update(self.vm_env())
         return env
 
@@ -1959,17 +1967,17 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "cat": "PIPELINE",
             "step": "pipeline",
             "label": "6. Full Pipeline",
-            "desc": "100% unattended VM-side tmux pipeline: builds Debloat (NikGapps) EROFS user release by default (press [a] to opt in to Vanilla), verifies, publishes GitHub Release + OTA feed(s), runs incremental Google Drive restic backup, and self-deletes the VM (unless NO_DELETE=1).",
-            "warn": "FRESH RUN WIPES /mnt/build/zips/* AND BUILDS STAGE 1 FROM SCRATCH! If Debloat (user) already finished on this VM, use 'Resume Pipeline' instead to reuse it in seconds.",
-            "tip": "Launches inline right inside TUI! Toggle [a] WITH_VANILLA, [d] NO_DELETE, or [t] TAG first.",
+            "desc": "1-command unattended pipeline: auto-creates VM if missing, runs Stage 0 Drive restore, syncs (optional), builds, publishes GitHub Release + OTA in parallel with Drive backup, and self-deletes VM (unless NO_DELETE=1).",
+            "warn": "FRESH RUN WIPES /mnt/build/zips/* AND BUILDS STAGE 1 FROM SCRATCH! If Debloat (user) already finished on this VM, use 'Resume Pipeline' instead.",
+            "tip": "Opens launch options modal (Sync ON/OFF, Drive Restore, Variants, Backup mode, VM Auto-Delete) before starting.",
             "cmd": fmt_cmd(["tools/cloud.sh", "pipeline"], p_env),
             "danger": True,
             "inline": True,
-            "confirm": f"FRESH Full Pipeline ({'debloat + vanilla' if st.with_vanilla else 'debloat only'}) WIPES /mnt/build/zips/*! Launch for '{st.tag}' ({'keep VM' if st.no_delete else 'auto-delete VM'})?",
+            "modal": "pipeline_launch",
             "fn": lambda: streamer.start(
                 "Full Pipeline (VM)",
                 ["tools/cloud.sh", "pipeline"],
-                extra_env=p_env,
+                extra_env=st.pipeline_env(),
                 on_success=lambda: (
                     st.mark_done("pipeline"),
                     streamer.start("Pipeline Logs", ["tools/cloud.sh", "pipeline-logs"]),
@@ -2436,6 +2444,48 @@ def draw_config_modal(win, h: int, w: int, st: State, sel: int) -> None:
             safe_put(win, ry, mx + 8, lbl, 19, curses.color_pair(C_SUB))
             safe_put(win, ry, mx + 27, val, max(6, inner_w - 25), curses.color_pair(tone_map[tone]))
     safe_put(win, my + mh - 2, mx + 2, "↑↓ select  ·  Enter/Space toggle or edit  ·  Esc close", inner_w, curses.color_pair(C_MUTED))
+
+
+def _pipeline_modal_items(st: State) -> list[tuple[str, str, str, str]]:
+    """Return (key_hint, label, value, tone) rows for the Full Pipeline pre-launch selector."""
+    b_map = {
+        "full": ("Full tree (src + out + ccache)", "green"),
+        "minimal": ("Minimal (.repo + ccache only, FULL_TREE=0)", "teal"),
+        "off": ("OFF (skip Drive backup, BACKUP=0)", "amber"),
+    }
+    b_val, b_tone = b_map.get(st.backup_mode, b_map["full"])
+    return [
+        ("s", "Repo Sync", "OFF — Keep sync off (SKIP_SYNC=1, fast)" if st.skip_sync else "ON — Sync upstream changes (repo sync)", "amber" if st.skip_sync else "green"),
+        ("r", "Drive Restore", "ON — Auto-restore snapshot" if st.auto_restore else "OFF — Skip restore (AUTO_RESTORE=0)", "green" if st.auto_restore else "amber"),
+        ("a", "Build Variants", "Debloat + Vanilla (WITH_VANILLA=1)" if st.with_vanilla else "Debloat only (NikGapps)", "teal" if st.with_vanilla else "text"),
+        ("b", "Drive Backup", b_val, b_tone),
+        ("d", "VM After Ship", "Keep VM alive (NO_DELETE=1)" if st.no_delete else "Auto-delete VM after ship", "amber" if st.no_delete else "green"),
+        ("u", "GCP VM Profile", "12 vCPU / 64G + 2x NVMe (Fallback)" if st.nvme_fallback else "10 vCPU / 48G + 1x NVMe (Default)", "amber" if st.nvme_fallback else "green"),
+        ("⏎", "Launch Pipeline", f"Start Full Pipeline now (TAG={st.tag})", "coral"),
+    ]
+
+
+def draw_pipeline_modal(win, h: int, w: int, st: State, sel: int) -> None:
+    rows = _pipeline_modal_items(st)
+    my, mx, mh, mw = _draw_modal_frame(win, h, w, 74, len(rows) + 7, "Full Pipeline Options", "⏎ toggle/launch · y go · esc cancel")
+    tone_map = {"text": C_TEXT, "amber": C_AMBER, "green": C_GREEN, "teal": C_TEAL, "coral": C_CORAL, "muted": C_MUTED}
+    inner_w = mw - 4
+    for idx, (k_hint, lbl, val, tone) in enumerate(rows):
+        ry = my + 3 + idx
+        if ry >= my + mh - 2:
+            break
+        is_s = (idx == sel)
+        is_launch = (idx == len(rows) - 1)
+        if is_s:
+            safe_put(win, ry, mx + 2, "▎", 1, curses.color_pair(C_CORAL if is_launch else C_SEL_BAR) | curses.A_BOLD)
+            safe_put(win, ry, mx + 3, pad_w(f"[{k_hint}] {lbl}", 24), 24, curses.color_pair(C_SEL_BG) | curses.A_BOLD)
+            safe_put(win, ry, mx + 27, pad_w(val, max(6, inner_w - 25)), max(6, inner_w - 25), curses.color_pair(C_SEL_BG) | curses.A_BOLD)
+        else:
+            safe_put(win, ry, mx + 2, f" [{k_hint}] ", 6, curses.color_pair(C_CORAL if is_launch else C_MUTED))
+            safe_put(win, ry, mx + 8, pad_w(lbl, 19), 19, curses.color_pair(C_CORAL if is_launch else C_TEXT) | (curses.A_BOLD if is_launch else 0))
+            safe_put(win, ry, mx + 27, pad_w(val, max(6, inner_w - 25)), max(6, inner_w - 25), curses.color_pair(tone_map.get(tone, C_TEXT)))
+    foot_y = my + mh - 2
+    safe_put(win, foot_y, mx + 2, "↑↓ move · ⏎/Space toggle · s/r/a/b/d/u quick-toggle · y launch · esc cancel", inner_w, curses.color_pair(C_MUTED))
 
 
 def draw_help_modal(win, h: int, w: int) -> None:
@@ -2915,8 +2965,10 @@ def tui_main(stdscr) -> None:
     pending_confirm: dict | None = None
     pending_input: dict | None = None
     pending_picker: dict | None = None
-    active_modal: str | None = None  # None | 'config' | 'help'
+    active_modal: str | None = None  # None | 'config' | 'help' | 'pipeline_launch'
     cfg_sel = 0
+    pl_sel = 0
+    pending_modal_action: dict | None = None
     log_meta: dict = {"buttons": {}, "log_y": 0, "log_x": 0, "log_h": 0, "text_w": 0, "visible": []}
 
     def toggle_build_log_mode() -> None:
@@ -3467,6 +3519,8 @@ def tui_main(stdscr) -> None:
                 draw_config_modal(stdscr, h, w, st, cfg_sel)
             elif active_modal == "help":
                 draw_help_modal(stdscr, h, w)
+            elif active_modal == "pipeline_launch":
+                draw_pipeline_modal(stdscr, h, w, st, pl_sel)
 
             stdscr.noutrefresh()
             curses.doupdate()
@@ -3608,6 +3662,59 @@ def tui_main(stdscr) -> None:
                         st.nvme_fallback = not st.nvme_fallback
                 continue
 
+            if active_modal == "pipeline_launch":
+                n_pl = len(_pipeline_modal_items(st))
+                def _cycle_backup() -> None:
+                    order = ("full", "minimal", "off")
+                    st.backup_mode = order[(order.index(st.backup_mode) + 1) % len(order)] if st.backup_mode in order else "full"
+                def _launch_pl() -> None:
+                    nonlocal active_modal, pending_modal_action, focus
+                    act = pending_modal_action
+                    active_modal = None
+                    pending_modal_action = None
+                    if act is not None:
+                        lbl = act.get("label", "Full Pipeline")
+                        streamer.active_action = lbl
+                        _safe_invoke(lbl, act["fn"])
+                        focus = "right"
+                if key in (27, ord("q"), ord("Q"), ord("n"), ord("N")):
+                    active_modal = None
+                    pending_modal_action = None
+                elif key in (curses.KEY_UP, ord("k")):
+                    pl_sel = (pl_sel - 1) % n_pl
+                elif key in (curses.KEY_DOWN, ord("j")):
+                    pl_sel = (pl_sel + 1) % n_pl
+                elif key in (ord("s"), ord("S")):
+                    st.skip_sync = not st.skip_sync
+                elif key in (ord("r"), ord("R")):
+                    st.auto_restore = not st.auto_restore
+                elif key in (ord("a"), ord("A")):
+                    st.with_vanilla = not st.with_vanilla
+                elif key in (ord("b"), ord("B")):
+                    _cycle_backup()
+                elif key in (ord("d"), ord("D")):
+                    st.no_delete = not st.no_delete
+                elif key in (ord("u"), ord("U")):
+                    st.nvme_fallback = not st.nvme_fallback
+                elif key in (ord("y"), ord("Y"), ord("g"), ord("G")):
+                    _launch_pl()
+                elif key in (curses.KEY_ENTER, 10, 13, ord(" ")):
+                    if pl_sel == 0:
+                        st.skip_sync = not st.skip_sync
+                    elif pl_sel == 1:
+                        st.auto_restore = not st.auto_restore
+                    elif pl_sel == 2:
+                        st.with_vanilla = not st.with_vanilla
+                    elif pl_sel == 3:
+                        _cycle_backup()
+                    elif pl_sel == 4:
+                        st.no_delete = not st.no_delete
+                    elif pl_sel == 5:
+                        st.nvme_fallback = not st.nvme_fallback
+                    elif pl_sel == 6:
+                        _launch_pl()
+                continue
+
             if pending_confirm is not None:
                 if key in (ord("y"), ord("Y")):
                     fn_run = pending_confirm["fn"]
@@ -3652,6 +3759,10 @@ def tui_main(stdscr) -> None:
                         if cur_item.get("input"):
                             inp = cur_item["input"]
                             pending_input = {"label": inp["label"], "value": inp.get("default", ""), "on_submit": inp["on_submit"], "focus_right": True}
+                        elif cur_item.get("modal"):
+                            active_modal = cur_item["modal"]
+                            pl_sel = 0
+                            pending_modal_action = cur_item
                         elif cur_item.get("confirm"):
                             pending_confirm = {"prompt": cur_item["confirm"], "fn": cur_item["fn"], "action_label": cur_item.get("label", "")}
                         elif cur_item.get("inline"):
@@ -3989,6 +4100,10 @@ def tui_main(stdscr) -> None:
                 if cur_item.get("input"):
                     inp = cur_item["input"]
                     pending_input = {"label": inp["label"], "value": inp.get("default", ""), "on_submit": inp["on_submit"], "focus_right": True}
+                elif cur_item.get("modal"):
+                    active_modal = cur_item["modal"]
+                    pl_sel = 0
+                    pending_modal_action = cur_item
                 elif cur_item.get("confirm"):
                     pending_confirm = {"prompt": cur_item["confirm"], "fn": cur_item["fn"], "action_label": cur_item.get("label", "")}
                 elif cur_item.get("inline"):
