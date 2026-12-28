@@ -178,6 +178,16 @@ index 6a85ddc..af07ac4 100644
          <effect name="haptic_generator" library="haptic_generator" uuid="97c4acd1-8b82-4f2f-832e-c2fe5d7a9931"/>
          <effect name="aec" library="pre_processing" uuid="bb392ec0-8d4d-11e0-a896-0002a5d5c51b"/>
          <effect name="ns" library="pre_processing" uuid="c06c8400-8e06-11e0-9cb6-0002a5d5c51b"/>
+diff --git a/sepolicy/private/hwservice_contexts b/sepolicy/private/hwservice_contexts
+new file mode 100644
+index 0000000..2bc5b70
+--- /dev/null
++++ b/sepolicy/private/hwservice_contexts
+@@ -0,0 +1,4 @@
++# Android 17 dropped android.frameworks.displayservice; LineageOS serves the
++# same HIDL interface from SurfaceFlinger as lineage.frameworks.displayservice
++# (surfaceflinger.register_displayservice). Give it the old label.
++lineage.frameworks.displayservice::IDisplayService u:object_r:fwk_display_hwservice:s0
 diff --git a/sepolicy/vendor/hwservice_contexts b/sepolicy/vendor/hwservice_contexts
 index afd4517..fc881cd 100644
 --- a/sepolicy/vendor/hwservice_contexts
