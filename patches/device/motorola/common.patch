@@ -11,6 +11,60 @@ index e69df8d..8089679 100644
 +        "hardware/google/pixel/usb",
      ],
  }
+diff --git a/common-prop.mk b/common-prop.mk
+index b3919a8..d01e6c9 100644
+--- a/common-prop.mk
++++ b/common-prop.mk
+@@ -35,9 +35,7 @@ PRODUCT_PROPERTY_OVERRIDES += \
+     bluetooth.profile.pan.nap.enabled=true \
+     bluetooth.profile.pan.panu.enabled=true \
+     bluetooth.profile.pbap.server.enabled=true \
+-    bluetooth.profile.sap.server.enabled=true \
+-    bluetooth.profile.tbs.server.enabled=true \
+-    bluetooth.profile.vc.server.enabled=true
++    bluetooth.profile.sap.server.enabled=true
+ 
+ ## Set the Bluetooth Class of Device
+ # Service Field: 0x5A -> 90
+@@ -159,9 +157,7 @@ PRODUCT_VENDOR_PROPERTIES += \
+     ro.recovery.usb.adb.pid=2E81 \
+     ro.recovery.usb.fastboot.pid=2E81
+ 
+-# RIL
+-PRODUCT_PROPERTY_OVERRIDES += \
+-    ril.subscription.types=NV,RUIM
++# RIL (GSM/LTE DSDS — omit legacy CDMA NV,RUIM subscription type)
+ 
+ ## Enable advanced power saving for data connectivity
+ PRODUCT_PROPERTY_OVERRIDES += \
+@@ -187,7 +183,13 @@ PRODUCT_PROPERTY_OVERRIDES += \
+     persist.vendor.radio.unicode_op_names=true \
+     persist.vendor.radio.sib16_support=1 \
+     persist.vendor.radio.oem_socket=true \
+-    persist.vendor.radio.msgtunnel.start=true
++    persist.vendor.radio.msgtunnel.start=true \
++    persist.vendor.radio.rat_on=combine \
++    persist.vendor.radio.data_ltd_sys_ind=1 \
++    persist.vendor.radio.data_con_rprt=1 \
++    persist.vendor.radio.force_on_dc=true \
++    persist.vendor.radio.hw_mbn_update=1 \
++    persist.vendor.radio.sw_mbn_update=1
+ 
+ ## Platform specific default properties
+ PRODUCT_PROPERTY_OVERRIDES += \
+@@ -209,11 +211,7 @@ PRODUCT_PROPERTY_OVERRIDES += \
+ PRODUCT_PRODUCT_PROPERTIES += \
+     masterclear.allow_retain_esim_profiles_after_fdr=true
+ 
+-## VoLTE / VT / WFC
+-PRODUCT_PROPERTY_OVERRIDES += \
+-    persist.dbg.volte_avail_ovr=1 \
+-    persist.dbg.vt_avail_ovr=1  \
+-    persist.dbg.wfc_avail_ovr=1
++## VoLTE / VT / WFC props moved to PRODUCT_PRODUCT_PROPERTIES in device.mk (vendor_init rejects persist.dbg.*).
+ 
+ # Stagefright
+ PRODUCT_PROPERTY_OVERRIDES += \
 diff --git a/common.mk b/common.mk
 index 7207c9e..e36f9c5 100644
 --- a/common.mk
@@ -124,16 +178,6 @@ index 6a85ddc..af07ac4 100644
          <effect name="haptic_generator" library="haptic_generator" uuid="97c4acd1-8b82-4f2f-832e-c2fe5d7a9931"/>
          <effect name="aec" library="pre_processing" uuid="bb392ec0-8d4d-11e0-a896-0002a5d5c51b"/>
          <effect name="ns" library="pre_processing" uuid="c06c8400-8e06-11e0-9cb6-0002a5d5c51b"/>
-diff --git a/sepolicy/private/hwservice_contexts b/sepolicy/private/hwservice_contexts
-new file mode 100644
-index 0000000..2bc5b70
---- /dev/null
-+++ b/sepolicy/private/hwservice_contexts
-@@ -0,0 +1,4 @@
-+# Android 17 dropped android.frameworks.displayservice; LineageOS serves the
-+# same HIDL interface from SurfaceFlinger as lineage.frameworks.displayservice
-+# (surfaceflinger.register_displayservice). Give it the old label.
-+lineage.frameworks.displayservice::IDisplayService u:object_r:fwk_display_hwservice:s0
 diff --git a/sepolicy/vendor/hwservice_contexts b/sepolicy/vendor/hwservice_contexts
 index afd4517..fc881cd 100644
 --- a/sepolicy/vendor/hwservice_contexts
@@ -145,7 +189,7 @@ index afd4517..fc881cd 100644
 +com.motorola.hardware.biometric.fingerprint::IMotoFingerPrint u:object_r:hal_fingerprint_hwservice:s0
 +com.motorola.hardware.biometric.fingerprint::IMotoFingerPrintSensorTest u:object_r:hal_fingerprint_hwservice:s0
 diff --git a/sepolicy/vendor_qcom/hal_usb_impl.te b/sepolicy/vendor_qcom/hal_usb_impl.te
-index 49a23af..3689b0b 100644
+index 49a23af..5c04379 100644
 --- a/sepolicy/vendor_qcom/hal_usb_impl.te
 +++ b/sepolicy/vendor_qcom/hal_usb_impl.te
 @@ -3,7 +3,8 @@ r_dir_file(hal_usb_impl, vendor_sysfs_battery_supply)
@@ -158,6 +202,25 @@ index 49a23af..3689b0b 100644
  r_dir_file(hal_usb_impl, vendor_sysfs_usb_supply)
  allow hal_usb_impl vendor_sysfs_usb_supply:file w_file_perms;
 +allow hal_usb_gadget_impl sysfs_udc:dir search;
+diff --git a/usb/usb/Usb.cpp b/usb/usb/Usb.cpp
+index 377b827..2629910 100644
+--- a/usb/usb/Usb.cpp
++++ b/usb/usb/Usb.cpp
+@@ -643,6 +643,14 @@ done:
+ Status queryPowerTransferStatus(std::vector<PortStatus> *currentPortStatus) {
+     string enabled;
+ 
++    // 4.14 qpnp-smb5 does not expose usb_limit_sink_enable; skip silently when absent.
++    if (access(SINK_LIMIT_ENABLE_PATH, F_OK) != 0) {
++        if (!currentPortStatus->empty()) {
++            (*currentPortStatus)[0].powerTransferLimited = false;
++        }
++        return Status::SUCCESS;
++    }
++
+     if (!ReadFileToString(SINK_LIMIT_ENABLE_PATH, &enabled)) {
+         ALOGE("Failed to open limit_sink_enable");
+         return Status::ERROR;
 diff --git a/vintf/manifest-qcom.xml b/vintf/manifest-qcom.xml
 index fbb2b3c..fba9521 100644
 --- a/vintf/manifest-qcom.xml
@@ -209,57 +272,3 @@ index fbb2b3c..fba9521 100644
      </hal>
 -    <kernel target-level="5"/>
  </manifest>
-diff --git a/common-prop.mk b/common-prop.mk
-index b3919a8..6b72e6f 100644
---- a/common-prop.mk
-+++ b/common-prop.mk
-@@ -35,9 +35,7 @@ PRODUCT_PROPERTY_OVERRIDES += \
-     bluetooth.profile.pan.nap.enabled=true \
-     bluetooth.profile.pan.panu.enabled=true \
-     bluetooth.profile.pbap.server.enabled=true \
--    bluetooth.profile.sap.server.enabled=true \
--    bluetooth.profile.tbs.server.enabled=true \
--    bluetooth.profile.vc.server.enabled=true
-+    bluetooth.profile.sap.server.enabled=true
- 
- ## Set the Bluetooth Class of Device
- # Service Field: 0x5A -> 90
-@@ -159,9 +157,7 @@ PRODUCT_VENDOR_PROPERTIES += \
-     ro.recovery.usb.adb.pid=2E81 \
-     ro.recovery.usb.fastboot.pid=2E81
- 
--# RIL
--PRODUCT_PROPERTY_OVERRIDES += \
--    ril.subscription.types=NV,RUIM
-+# RIL (GSM/LTE DSDS — omit legacy CDMA NV,RUIM subscription type)
- 
- ## Enable advanced power saving for data connectivity
- PRODUCT_PROPERTY_OVERRIDES += \
-@@ -187,7 +183,13 @@ PRODUCT_PROPERTY_OVERRIDES += \
-     persist.vendor.radio.unicode_op_names=true \
-     persist.vendor.radio.sib16_support=1 \
-     persist.vendor.radio.oem_socket=true \
--    persist.vendor.radio.msgtunnel.start=true
-+    persist.vendor.radio.msgtunnel.start=true \
-+    persist.vendor.radio.rat_on=combine \
-+    persist.vendor.radio.data_ltd_sys_ind=1 \
-+    persist.vendor.radio.data_con_rprt=1 \
-+    persist.vendor.radio.force_on_dc=true \
-+    persist.vendor.radio.hw_mbn_update=1 \
-+    persist.vendor.radio.sw_mbn_update=1
- 
- ## Platform specific default properties
- PRODUCT_PROPERTY_OVERRIDES += \
-@@ -209,11 +211,7 @@ PRODUCT_PROPERTY_OVERRIDES += \
- PRODUCT_PRODUCT_PROPERTIES += \
-     masterclear.allow_retain_esim_profiles_after_fdr=true
- 
--## VoLTE / VT / WFC
--PRODUCT_PROPERTY_OVERRIDES += \
--    persist.dbg.volte_avail_ovr=1 \
--    persist.dbg.vt_avail_ovr=1  \
--    persist.dbg.wfc_avail_ovr=1
-+## VoLTE / VT / WFC props moved to PRODUCT_PRODUCT_PROPERTIES in device.mk (vendor_init rejects persist.dbg.*).
- 
- # Stagefright
- PRODUCT_PROPERTY_OVERRIDES += \
