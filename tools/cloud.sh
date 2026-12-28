@@ -889,16 +889,40 @@ need_vm() {
 # OAuth token, so it is mode 600.
 push_prereqs() {
   gcloud_ compute scp --quiet "$RCLONE_CONF" "$NAME:.rclone.conf.tmp" >/dev/null
-  gcloud_ compute ssh "$NAME" --command "
+  gcloud_ compute ssh "$NAME" --command "bash -s -- '${BACKUP_REMOTE%%:*}'" <<'PREREQ_EOF' || { echo "prereqs failed: is the Drive remote authorised? try: rclone config reconnect ${BACKUP_REMOTE%%:*}" >&2; exit 1; }
     set -e
+    REMOTE="$1"
     mkdir -p ~/.config/rclone && mv ~/.rclone.conf.tmp ~/.config/rclone/rclone.conf
     chmod 600 ~/.config/rclone/rclone.conf
-    if ! command -v rclone >/dev/null || ! command -v restic >/dev/null; then
-      sudo apt-get -o DPkg::Lock::Timeout=900 update -qq
-      sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq rclone restic
+    if [ ! -x /usr/local/bin/restic ] || [ ! -x /usr/local/bin/rclone ]; then
+      if ! command -v curl >/dev/null || ! command -v bzip2 >/dev/null || ! command -v unzip >/dev/null; then
+        sudo apt-get -o DPkg::Lock::Timeout=900 update -qq
+        sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq curl bzip2 unzip
+      fi
+      if [ ! -x /usr/local/bin/restic ]; then
+        url=$(curl -fsSL https://api.github.com/repos/restic/restic/releases/latest           | grep -oE 'https://github\.com/restic/restic/releases/download/[^"]+linux_amd64\.bz2' | head -n1 || true)
+        if [ -n "$url" ] && curl -fsSL "$url" -o /tmp/restic.bz2 && bzip2 -df /tmp/restic.bz2; then
+          sudo install -m 755 /tmp/restic /usr/local/bin/restic
+          rm -f /tmp/restic
+        elif ! command -v restic >/dev/null; then
+          sudo apt-get -o DPkg::Lock::Timeout=900 update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq restic
+        fi
+      fi
+      if [ ! -x /usr/local/bin/rclone ]; then
+        rm -rf /tmp/rclone-dl && mkdir -p /tmp/rclone-dl
+        if curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone-dl/rclone.zip           && unzip -q -o /tmp/rclone-dl/rclone.zip -d /tmp/rclone-dl; then
+          sudo install -m 755 /tmp/rclone-dl/rclone-*-linux-amd64/rclone /usr/local/bin/rclone
+        elif ! command -v rclone >/dev/null; then
+          sudo apt-get -o DPkg::Lock::Timeout=900 update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq rclone
+        fi
+        rm -rf /tmp/rclone-dl
+      fi
     fi
-    rclone lsd '${BACKUP_REMOTE%%:*}:' >/dev/null
-  " || { echo "prereqs failed: is the Drive remote authorised? try: rclone config reconnect ${BACKUP_REMOTE%%:*}" >&2; exit 1; }
+    hash -r
+    rclone lsd "${REMOTE}:" >/dev/null
+PREREQ_EOF
 }
 
 # restic cannot read the repository without the passphrase, and a fresh VM has
@@ -1014,14 +1038,17 @@ TAIL_PID=$!
 trap 'kill "$TAIL_PID" 2>/dev/null || true' EXIT INT TERM
 
 while tmux has-session -t "$JOB" 2>/dev/null; do
-  if [ "$JOB" = restore ] && [ "${EST_TOTAL:-0}" -gt 0 ] && ! grep -q '^\[restore ' "$LOG" 2>/dev/null; then
+  if [ "$JOB" = restore ] && ! grep -q '^\[restore ' "$LOG" 2>/dev/null; then
     cur=$(du -sb /mnt/build/src /mnt/build/cache/ccache /mnt/cache/ccache 2>/dev/null | awk '{s+=$1} END {printf "%.0f\n", s+0}')
-    python3 - "$cur" "$EST_TOTAL" <<'PY'
+    python3 - "$cur" "${EST_TOTAL:-0}" <<'PY'
 import sys
 cur, tot = float(sys.argv[1]), float(sys.argv[2])
-pct = min(99.9, (cur * 100.0 / tot)) if tot > 0 else 0.0
 fmt = lambda b: f"{b/(1024**3):.1f} GiB" if b >= 1024**3 else f"{b/(1024**2):.1f} MiB"
-print(f"[restore {pct:5.1f}%] {fmt(cur)} / {fmt(tot)} (live disk poll)", flush=True)
+if tot > 0:
+    pct = min(99.9, (cur * 100.0 / tot))
+    print(f"[restore {pct:5.1f}%] {fmt(cur)} / {fmt(tot)} (live disk poll)", flush=True)
+else:
+    print(f"[restore] {fmt(cur)} restored (live disk poll)", flush=True)
 PY
   fi
   sleep 2
@@ -2778,8 +2805,26 @@ rm -f "$HOME/.gh_token"
 # Stage 4: Incremental Google Drive restic backup directly on VM
 if [ "$DO_BACKUP" = 1 ]; then
   echo ">>> [$((TOTAL_STAGES-1))/$TOTAL_STAGES] Running incremental Google Drive backup (restic)..."
-  if ! command -v rclone >/dev/null || ! command -v restic >/dev/null; then
-    sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q nvme-cli bzip2q rclone restic || fail "failed to install rclone/restic"
+  if [ ! -x /usr/local/bin/restic ] || [ ! -x /usr/local/bin/rclone ]; then
+    sudo apt-get -o DPkg::Lock::Timeout=900 update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq curl bzip2 unzip || true
+    if [ ! -x /usr/local/bin/restic ]; then
+      _rurl=$(curl -fsSL https://api.github.com/repos/restic/restic/releases/latest         | grep -oE 'https://github\.com/restic/restic/releases/download/[^"]+linux_amd64\.bz2' | head -n1 || true)
+      if [ -n "$_rurl" ] && curl -fsSL "$_rurl" -o /tmp/restic.bz2 && bzip2 -df /tmp/restic.bz2; then
+        sudo install -m 755 /tmp/restic /usr/local/bin/restic && rm -f /tmp/restic
+      elif ! command -v restic >/dev/null; then
+        sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq restic || fail "failed to install restic"
+      fi
+    fi
+    if [ ! -x /usr/local/bin/rclone ]; then
+      rm -rf /tmp/rclone-dl && mkdir -p /tmp/rclone-dl
+      if curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone-dl/rclone.zip         && unzip -q -o /tmp/rclone-dl/rclone.zip -d /tmp/rclone-dl; then
+        sudo install -m 755 /tmp/rclone-dl/rclone-*-linux-amd64/rclone /usr/local/bin/rclone
+      elif ! command -v rclone >/dev/null; then
+        sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq rclone || fail "failed to install rclone"
+      fi
+      rm -rf /tmp/rclone-dl
+    fi
+    hash -r
   fi
   export RESTIC_REPOSITORY="$RESTIC_REPO"
   export RESTIC_PASSWORD_FILE="$HOME/.restic-pass"
