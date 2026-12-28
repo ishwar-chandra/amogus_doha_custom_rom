@@ -232,6 +232,7 @@ mkdir -p -m 700 "$SSH_MUX_DIR" 2>/dev/null || true
 SSH_MUX_SOCK="$SSH_MUX_DIR/master.sock"
 SSH_MUX_LAST_OK="$SSH_MUX_DIR/last_ok"
 VM_CACHE="$SSH_MUX_DIR/vm.env"
+SSH_CONTROL_PERSIST="${DOHA_SSH_PERSIST:-4h}"
 GCE_SSH_KEY="${GCE_SSH_KEY:-$HOME/.ssh/google_compute_engine}"
 GCE_KNOWN_HOSTS="${GCE_KNOWN_HOSTS:-$HOME/.ssh/google_compute_known_hosts}"
 
@@ -263,8 +264,10 @@ _ssh_mux_alive() {
   local now last=0
   now=$(date +%s)
   [ -f "$SSH_MUX_LAST_OK" ] && last=$(cat "$SSH_MUX_LAST_OK" 2>/dev/null || echo 0)
-  if [ $((now - last)) -ge 15 ]; then
-    if ! timeout 4 ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "$target_addr" true >/dev/null 2>&1; then
+  # Master already runs ServerAliveInterval=15 / ServerAliveCountMax=3 and exits
+  # automatically if the TCP path dies; only run an explicit probe every 120s.
+  if [ $((now - last)) -ge 120 ]; then
+    if ! timeout 4 ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no -o ConnectTimeout=4 "$target_addr" true >/dev/null 2>&1; then
       _ssh_mux_drop
       return 1
     fi
@@ -340,10 +343,12 @@ gcloud_() {
         -o StrictHostKeyChecking=accept-new
         -o UserKnownHostsFile="$GCE_KNOWN_HOSTS"
         -o ControlMaster=auto
-        -o ControlPersist=30m
+        -o ControlPersist="$SSH_CONTROL_PERSIST"
         -o ControlPath="$SSH_MUX_SOCK"
-        -o ServerAliveInterval=10
-        -o ServerAliveCountMax=2
+        -o ServerAliveInterval=15
+        -o ServerAliveCountMax=3
+        -o TCPKeepAlive=yes
+        -o Compression=no
       )
       [ -n "$cmd" ] && direct_opts+=(-o BatchMode=yes)
       rc=0
@@ -382,10 +387,12 @@ gcloud_() {
       "${g_extra[@]}" \
       --ssh-flag="-o ConnectTimeout=10" \
       --ssh-flag="-o ControlMaster=auto" \
-      --ssh-flag="-o ControlPersist=30m" \
+      --ssh-flag="-o ControlPersist=$SSH_CONTROL_PERSIST" \
       --ssh-flag="-o ControlPath=$SSH_MUX_SOCK" \
-      --ssh-flag="-o ServerAliveInterval=10" \
-      --ssh-flag="-o ServerAliveCountMax=2" \
+      --ssh-flag="-o ServerAliveInterval=15" \
+      --ssh-flag="-o ServerAliveCountMax=3" \
+      --ssh-flag="-o TCPKeepAlive=yes" \
+      --ssh-flag="-o Compression=no" \
       "${post[@]}" || rc=$?
     [ "$rc" -ne 255 ] && _ssh_mux_touch
     return "$rc"
@@ -394,18 +401,29 @@ gcloud_() {
     local orig_scp=("$@")
     if [ -n "${VM_IP:-}" ] && [ -f "$GCE_SSH_KEY" ]; then
       local mux_user="${VUSER:-$BUILD_USER}"
-      local scp_args=(
-        -i "$GCE_SSH_KEY"
-        -o IdentitiesOnly=yes
-        -o ConnectTimeout=10
-        -o StrictHostKeyChecking=accept-new
-        -o UserKnownHostsFile="$GCE_KNOWN_HOSTS"
-        -o ControlMaster=auto
-        -o ControlPersist=30m
-        -o ControlPath="$SSH_MUX_SOCK"
-        -o ServerAliveInterval=10
-        -o ServerAliveCountMax=2
-      )
+      local scp_args=()
+      if _ssh_mux_alive "${mux_user}@${VM_IP}"; then
+        scp_args=(
+          -o ControlMaster=no
+          -o ControlPath="$SSH_MUX_SOCK"
+          -o ConnectTimeout=10
+        )
+      else
+        scp_args=(
+          -i "$GCE_SSH_KEY"
+          -o IdentitiesOnly=yes
+          -o ConnectTimeout=10
+          -o StrictHostKeyChecking=accept-new
+          -o UserKnownHostsFile="$GCE_KNOWN_HOSTS"
+          -o ControlMaster=auto
+          -o ControlPersist="$SSH_CONTROL_PERSIST"
+          -o ControlPath="$SSH_MUX_SOCK"
+          -o ServerAliveInterval=15
+          -o ServerAliveCountMax=3
+          -o TCPKeepAlive=yes
+          -o Compression=no
+        )
+      fi
       local a mapped
       for a in "${orig_scp[@]}"; do
         case "$a" in
@@ -426,10 +444,12 @@ gcloud_() {
     gcloud compute scp "${orig_scp[@]}" --project "$PROJECT" --zone "$ZONE" \
       --scp-flag="-o ConnectTimeout=10" \
       --scp-flag="-o ControlMaster=auto" \
-      --scp-flag="-o ControlPersist=30m" \
+      --scp-flag="-o ControlPersist=$SSH_CONTROL_PERSIST" \
       --scp-flag="-o ControlPath=$SSH_MUX_SOCK" \
-      --scp-flag="-o ServerAliveInterval=10" \
-      --scp-flag="-o ServerAliveCountMax=2"
+      --scp-flag="-o ServerAliveInterval=15" \
+      --scp-flag="-o ServerAliveCountMax=3" \
+      --scp-flag="-o TCPKeepAlive=yes" \
+      --scp-flag="-o Compression=no"
     return $?
   fi
   case ${PROJECT:-} in ''|'(unset)') PROJECT=$(gcloud config get-value project 2>/dev/null) ;; esac
@@ -792,7 +812,7 @@ stream_remote_log() {
     if [ "$fmt" = 1 ]; then
       local skip=""
       [ "$first" = 1 ] && [ "$off" -gt 0 ] && skip=--skip-first
-      gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
+      gcloud_ compute ssh "$VM" \
         --command "tail -c +$((off + 1)) -F $rfile" 2>/dev/null \
         | python3 -u "$LOGFMT" --logfmt --pending "$pending" --state "$state" --seen "$seen" --color "$log_color" $skip || true
       first=0
@@ -800,15 +820,15 @@ stream_remote_log() {
       case ${off:-} in ''|*[!0-9]*) off=0 ;; esac
     else
       if [ "$first" = 1 ]; then
-        gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
+        gcloud_ compute ssh "$VM" \
           --command "tail -c +$((off + 1)) -F $rfile" 2>/dev/null || true
         first=0
       else
-        gcloud_ compute ssh "$VM" --ssh-flag="-o ServerAliveInterval=30" --ssh-flag="-o ServerAliveCountMax=3" \
+        gcloud_ compute ssh "$VM" \
           --command "tail -n 50 -F $rfile" 2>/dev/null || true
       fi
     fi
-    sleep 3
+    sleep 1
   done
 }
 
@@ -2596,7 +2616,30 @@ setup)
 state|verify) remote_exec "$1" ;;
 
 att)    gcloud_ compute ssh "$VM" -- -t tmux attach -t "$SESSION" ;;
-ssh-warm) gcloud_ compute ssh "$VM" --command "true" >/dev/null 2>&1 || true ;;
+ssh-warm)
+  if gcloud_ compute ssh "$VM" --command "true" >/dev/null 2>&1; then
+    printf 'CONNECTED %s %s
+' "${NAME:-vm}" "${VM_IP:-}"
+  else
+    printf 'OFFLINE
+'
+    exit 1
+  fi ;;
+ssh-status)
+  if [ -S "$SSH_MUX_SOCK" ] && ssh -S "$SSH_MUX_SOCK" -O check _ >/dev/null 2>&1; then
+    _sn=""
+    [ -f "$VM_CACHE" ] && _sn=$(bash -c 'source "$1" 2>/dev/null && printf "%s" "${c_name:-}"' _ "$VM_CACHE" 2>/dev/null || true)
+    printf 'CONNECTED %s
+' "${_sn:-vm}"
+  else
+    printf 'DISCONNECTED
+'
+    exit 1
+  fi ;;
+ssh-close)
+  _ssh_mux_drop
+  printf 'CLOSED
+' ;;
 # Two traps here, both of which look like "the build died": a wrong account has
 # an empty home, so the file is simply not there; and ssh only flushes a remote
 # command's output when that command exits, so `tail -f` prints nothing while the

@@ -111,27 +111,32 @@ _nf_env = os.environ.get("NERD_FONTS", "0")
 _NF = _nf_env.lower() in ("1", "true", "yes", "on")
 
 ICONS = {
-    "brand":    "" if _NF else "◆",   # nf-fa-android
-    "folder":   "" if _NF else "~",   # nf-fa-folder_open
-    "branch":   "" if _NF else "»",   # nf-dev-git_branch
+    "brand":    "" if _NF else "✦",   # nf-fa-android
+    "folder":   "" if _NF else "◫",   # nf-fa-folder_open
+    "branch":   "" if _NF else "⎇",   # nf-dev-git_branch
     "theme":    "" if _NF else "◐",   # nf-fae-palette_color
-    "layout":   "" if _NF else "≡",   # nf-fa-columns
-    "cloud":    "" if _NF else "↻",   # nf-fa-cloud
-    "github":   "" if _NF else "●",   # nf-oct-mark_github
-    "vm":       "" if _NF else "◈",   # nf-fa-server
-    "build":    "" if _NF else "▸",   # nf-fa-cogs
-    "pipeline": "" if _NF else "❖",   # nf-fa-rocket
-    "device":   "" if _NF else "◎",   # nf-fa-mobile
-    "shell":    "" if _NF else "$",   # nf-fa-terminal
-    "cpu":      "" if _NF else "◈",   # nf-fa-microchip
+    "layout":   "" if _NF else "⊞",   # nf-fa-columns
+    "cloud":    "" if _NF else "◈",   # nf-fa-cloud
+    "github":   "" if _NF else "◎",   # nf-oct-mark_github
+    "vm":       "" if _NF else "⬡",   # nf-fa-server
+    "build":    "" if _NF else "❖",   # nf-fa-cogs
+    "pipeline": "" if _NF else "▸",   # nf-fa-rocket
+    "device":   "" if _NF else "▣",   # nf-fa-mobile
+    "shell":    "" if _NF else "❯",   # nf-fa-terminal
+    "cpu":      "" if _NF else "⬢",   # nf-fa-microchip
     "cube":     "" if _NF else "◇",   # nf-fa-cube
-    "done":     "" if _NF else "✓",   # nf-fa-check_circle
-    "next":     "" if _NF else "▸",   # nf-fa-play_circle
+    "done":     "" if _NF else "✔",   # nf-fa-check_circle
+    "next":     "" if _NF else "▶",   # nf-fa-play_circle
     "pending":  "" if _NF else "○",   # nf-fa-circle_o
     "warn":     "" if _NF else "▲",   # nf-fa-warning
+    "err":      "" if _NF else "✖",   # nf-fa-times_circle
     "live":     "" if _NF else "●",   # nf-fa-circle
-    "tty":      "" if _NF else "◆",   # nf-fa-terminal
-    "config":   "" if _NF else "≡",   # nf-fa-cog
+    "tty":      "" if _NF else "❯",   # nf-fa-terminal
+    "config":   "" if _NF else "⌘",   # nf-fa-cog
+    "ssh":      "" if _NF else "⇄",   # nf-fa-link
+    "stage":    "" if _NF else "◆",   # nf-oct-chevron_right
+    "follow":   "" if _NF else "↓",   # nf-fa-arrow_down
+    "pause":    "" if _NF else "‖",   # nf-fa-pause
 }
 
 CAT_META = {
@@ -506,6 +511,16 @@ def set_drag_tracking(enabled: bool) -> None:
 
 def git_branch() -> str:
     try:
+        head_p = ROOT / ".git" / "HEAD"
+        if head_p.is_file():
+            raw = head_p.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw.startswith("ref: refs/heads/"):
+                return raw[len("ref: refs/heads/"):] or "detached"
+            if raw:
+                return raw[:8]
+    except Exception:
+        pass
+    try:
         out = subprocess.check_output(
             ["git", "-C", str(ROOT), "rev-parse", "--abbrev-ref", "HEAD"],
             stderr=subprocess.DEVNULL,
@@ -591,6 +606,8 @@ class LogStreamer:
         self.progress_pct: float | None = None
         self.progress_label: str = ""
         self.stage_label: str = ""
+        self.err_count: int = 0
+        self.warn_count: int = 0
         self._proc: subprocess.Popen | None = None
         self._thread: threading.Thread | None = None
         self._stop_event: threading.Event | None = None
@@ -671,26 +688,53 @@ class LogStreamer:
             self.progress_pct = min(100.0, float(m_pct.group(1)))
             self.progress_label = ""
 
-    def _append_locked(self, line: str) -> None:
+    def _count_severity_locked(self, line: str) -> None:
+        if not line or line.startswith("─── "):
+            return
+        low = line.lower()
+        if (
+            "error:" in low or "fatal:" in low or "failed" in low
+            or "traceback" in low or line.startswith("│ ✖") or line.startswith("✖ ")
+        ):
+            self.err_count += 1
+        elif "warn:" in low or "warning:" in low or line.startswith("│ ▲") or line.startswith("▲ "):
+            self.warn_count += 1
+
+    def _append_locked(self, line: str, bump_ver: bool = True) -> None:
         if len(self.lines) == self._max_lines:
             self._evicted += 1
         self.lines.append(line)
         self.last_output_at = time.monotonic()
         self._parse_progress_locked(line)
+        self._count_severity_locked(line)
         self._seq += 1
-        self._ver += 1
+        if bump_ver:
+            self._ver += 1
 
-    def _replace_last_locked(self, line: str) -> None:
-        """Update the last line in-place for carriage-return (\r) progress streams."""
+    def _replace_last_locked(self, line: str, bump_ver: bool = True) -> None:
+        """Update the last line in-place in O(1) for carriage-return (\r) progress streams."""
         if not self.lines:
-            self._append_locked(line)
+            self._append_locked(line, bump_ver=bump_ver)
             return
         self.lines[-1] = line
         self.last_output_at = time.monotonic()
         self._parse_progress_locked(line)
-        # Invalidate wrap cache cleanly for the mutated tail line
-        self._v_gen = -1
-        self._ver += 1
+        # O(1) tail-only wrap cache update instead of re-wrapping all 8,000 lines
+        if self._v_gen == self._gen and self._v_w > 0 and self._v_counts and self._v_seq == self._seq:
+            last_cnt = self._v_counts.pop()
+            if last_cnt > 0:
+                del self._v_lines[-last_cnt:]
+            chunks = _fast_wrap(line, self._v_w)
+            self._v_lines.extend(chunks)
+            self._v_counts.append(len(chunks))
+        else:
+            self._v_gen = -1
+        if bump_ver:
+            self._ver += 1
+
+    def counts(self) -> tuple[int, int]:
+        with self._lock:
+            return self.err_count, self.warn_count
 
     def show_error(self, title: str, message: str) -> None:
         """Display a non-fatal error cleanly inside the right log pane."""
@@ -720,6 +764,8 @@ class LogStreamer:
             self.progress_pct = None
             self.progress_label = ""
             self.stage_label = ""
+            self.err_count = 0
+            self.warn_count = 0
             for ln in str(message).splitlines() or ["Unknown error"]:
                 self._append_locked(f"ERROR: {ln}")
             self._append_locked("")
@@ -788,6 +834,8 @@ class LogStreamer:
             self.progress_pct = None
             self.progress_label = ""
             self.stage_label = ""
+            self.err_count = 0
+            self.warn_count = 0
             self._ver += 1
 
         def _fail_early(err_msg: str, code: int) -> None:
@@ -855,63 +903,81 @@ class LogStreamer:
                 buf = ""
                 post_exit_deadline: float | None = None
                 while True:
-                    # Wait briefly so we detect child exit even if a background
-                    # grandchild (e.g. ssh ControlPersist master) kept the pipe open.
-                    rlist, _, _ = select.select([fd], [], [], 0.20)
+                    # Short 50ms poll detects child exit 4x faster even when a
+                    # persistent ssh ControlMaster grandchild inherits the pipe.
+                    rlist, _, _ = select.select([fd], [], [], 0.05)
                     if rlist:
-                        chunk = os.read(fd, 4096)
-                        if not chunk:
-                            break
-                        dec = chunk.decode("utf-8", errors="replace")
-                        if eat_leading_nl:
-                            eat_leading_nl = False
-                            if dec.startswith("\n"):
-                                dec = dec[1:]
-                                cr_pending = False
-                        buf += dec
-                        # Handle both \n and standalone \r progress updates (restic/rclone/repo/curl)
-                        while True:
-                            nl_i = buf.find("\n")
-                            cr_i = buf.find("\r")
-                            if nl_i == -1 and cr_i == -1:
+                        chunks = []
+                        total_bytes = 0
+                        eof = False
+                        while total_bytes < 262144:
+                            data = os.read(fd, 65536)
+                            if not data:
+                                eof = True
                                 break
-                            if cr_i != -1 and (nl_i == -1 or cr_i < nl_i):
-                                if cr_i + 1 < len(buf) and buf[cr_i + 1] == "\n":
-                                    raw = buf[:cr_i]
-                                    buf = buf[cr_i + 2:]
-                                    is_cr_only = False
+                            chunks.append(data)
+                            total_bytes += len(data)
+                            if not select.select([fd], [], [], 0.0)[0]:
+                                break
+                        if chunks:
+                            dec = b"".join(chunks).decode("utf-8", errors="replace")
+                            if eat_leading_nl:
+                                eat_leading_nl = False
+                                if dec.startswith("\n"):
+                                    dec = dec[1:]
+                                    cr_pending = False
+                            buf += dec
+                            batch: list[tuple[bool, str]] = []
+                            # Handle both \n and standalone \r progress updates (restic/rclone/repo/curl)
+                            while True:
+                                nl_i = buf.find("\n")
+                                cr_i = buf.find("\r")
+                                if nl_i == -1 and cr_i == -1:
+                                    break
+                                if cr_i != -1 and (nl_i == -1 or cr_i < nl_i):
+                                    if cr_i + 1 < len(buf) and buf[cr_i + 1] == "\n":
+                                        raw = buf[:cr_i]
+                                        buf = buf[cr_i + 2:]
+                                        is_cr_only = False
+                                    else:
+                                        if cr_i == len(buf) - 1:
+                                            eat_leading_nl = True
+                                        raw = buf[:cr_i]
+                                        buf = buf[cr_i + 1:]
+                                        is_cr_only = True
                                 else:
-                                    # Emit immediately (even if \r is at end of chunk) so
-                                    # flushed progress bars update live; eat a following \n if CRLF.
-                                    if cr_i == len(buf) - 1:
-                                        eat_leading_nl = True
-                                    raw = buf[:cr_i]
-                                    buf = buf[cr_i + 1:]
-                                    is_cr_only = True
-                            else:
-                                raw = buf[:nl_i]
-                                buf = buf[nl_i + 1:]
-                                is_cr_only = False
-                            clean = ANSI_RE.sub("", raw).expandtabs(4)
-                            with self._lock:
-                                if self._gen != gen:
-                                    return
+                                    raw = buf[:nl_i]
+                                    buf = buf[nl_i + 1:]
+                                    is_cr_only = False
+                                clean = ANSI_RE.sub("", raw).expandtabs(4) if ("\x1b" in raw or "\t" in raw) else raw
                                 if cr_pending:
                                     if clean:
-                                        self._replace_last_locked(clean)
+                                        batch.append((True, clean))
                                     cr_pending = is_cr_only
                                 elif is_cr_only:
                                     if clean:
-                                        self._append_locked(clean)
+                                        batch.append((False, clean))
                                         cr_pending = True
                                 else:
-                                    self._append_locked(clean)
+                                    batch.append((False, clean))
+                            if batch:
+                                with self._lock:
+                                    if self._gen != gen:
+                                        return
+                                    for is_rep, clean in batch:
+                                        if is_rep:
+                                            self._replace_last_locked(clean, bump_ver=False)
+                                        else:
+                                            self._append_locked(clean, bump_ver=False)
+                                    self._ver += 1
+                        if eof:
+                            break
                     else:
                         if ev.is_set():
                             break
                         if p.poll() is not None:
                             if post_exit_deadline is None:
-                                post_exit_deadline = time.monotonic() + 0.35
+                                post_exit_deadline = time.monotonic() + 0.25
                             elif time.monotonic() >= post_exit_deadline:
                                 break
                 if buf:
@@ -1173,6 +1239,119 @@ class LogStreamer:
             self._ver += 1
 
 
+
+class SSHMasterManager:
+    """Maintains one persistent SSH ControlMaster for the entire TUI session."""
+
+    def __init__(self, st: "State", streamer: LogStreamer) -> None:
+        self._st = st
+        self._streamer = streamer
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._lock = threading.Lock()
+        self._warming = False
+        # Share one persistent master across every tools/cloud.sh child process
+        os.environ.setdefault("DOHA_SSH_PERSIST", "yes")
+        self._thread = threading.Thread(target=self._loop, name="doha-ssh-mux", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake.set()
+        if os.environ.get("DOHA_SSH_CLOSE_ON_EXIT", "0") == "1":
+            try:
+                subprocess.run(
+                    ["tools/cloud.sh", "ssh-close"],
+                    cwd=str(ROOT),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    timeout=3,
+                )
+            except Exception:
+                pass
+
+    def reconnect_async(self) -> None:
+        self._set_state("connecting", self._st.ssh_host)
+        self._wake.set()
+
+    def _set_state(self, state: str, host: str = "") -> None:
+        changed = (self._st.ssh_state != state) or (host and self._st.ssh_host != host)
+        self._st.ssh_state = state
+        if host:
+            self._st.ssh_host = host
+        if changed:
+            self._streamer.notify_ui()
+
+    def _check_local(self) -> tuple[bool, str]:
+        try:
+            p = subprocess.run(
+                ["tools/cloud.sh", "ssh-status"],
+                cwd=str(ROOT),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                timeout=3,
+            )
+            if p.returncode == 0 and p.stdout.startswith("CONNECTED"):
+                parts = p.stdout.strip().split()
+                return True, (parts[1] if len(parts) > 1 else "vm")
+        except Exception:
+            pass
+        return False, ""
+
+    def _warm_once(self) -> None:
+        with self._lock:
+            if self._warming:
+                return
+            self._warming = True
+        try:
+            ok, host = self._check_local()
+            if ok:
+                self._set_state("connected", host)
+                return
+            self._set_state("connecting", self._st.ssh_host)
+            p = subprocess.run(
+                ["tools/cloud.sh", "ssh-warm"],
+                cwd=str(ROOT),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                timeout=15,
+            )
+            if p.returncode == 0 and p.stdout.startswith("CONNECTED"):
+                parts = p.stdout.strip().split()
+                self._set_state("connected", parts[1] if len(parts) > 1 else "vm")
+            else:
+                self._set_state("offline", self._st.ssh_host)
+        except Exception:
+            self._set_state("offline", self._st.ssh_host)
+        finally:
+            with self._lock:
+                self._warming = False
+
+    def _loop(self) -> None:
+        self._warm_once()
+        while not self._stop.is_set():
+            woke = self._wake.wait(timeout=45.0)
+            self._wake.clear()
+            if self._stop.is_set():
+                break
+            if woke:
+                self._warm_once()
+            else:
+                ok, host = self._check_local()
+                if ok:
+                    self._set_state("connected", host)
+                elif self._st.ssh_state == "connected":
+                    # Previously connected master dropped (e.g. Wi-Fi switch): heal silently
+                    self._warm_once()
+
+
 class State:
     def __init__(self) -> None:
         self.profile_idx = 0
@@ -1193,6 +1372,8 @@ class State:
         self.tab_idx = self._default_tab_idx()
         self.rclone_state = "checking"   # ok | unconfigured | missing | checking
         self.gh_state = "checking"       # ok | missing | checking
+        self.ssh_state = "connecting"    # connected | connecting | offline
+        self.ssh_host = ""
         self.refresh_health()
 
     def _default_tab_idx(self) -> int:
@@ -2378,6 +2559,16 @@ def draw_welcome_box(win, y: int, x: int, w: int, st: State, total_actions: int,
         hdr_btns["rclone"] = (y, rc_x, rc_x + disp_width(rc_lbl) - 1)
         right_edge = rc_x - 2
 
+    ssh_col = C_GREEN if st.ssh_state == "connected" else (C_AMBER if st.ssh_state == "connecting" else C_MUTED)
+    ssh_ico = ICONS["ssh"] if st.ssh_state == "connected" else ("◌" if st.ssh_state == "connecting" else "○")
+    ssh_lbl = f"{ssh_ico} ssh"
+    ssh_x = right_edge - disp_width(ssh_lbl)
+    if ssh_x > cx + 2:
+        safe_put(win, y, ssh_x, ssh_ico, 1, curses.color_pair(ssh_col) | (curses.A_BOLD if st.ssh_state == "connected" else 0))
+        safe_put(win, y, ssh_x + 1, " ssh", 4, curses.color_pair(C_GREEN if st.ssh_state == "connected" else C_MUTED))
+        hdr_btns["ssh"] = (y, ssh_x, ssh_x + disp_width(ssh_lbl) - 1)
+        right_edge = ssh_x - 2
+
     if st.layout_id == "zen":
         return 1, hdr_btns
 
@@ -2734,28 +2925,35 @@ def draw_log_pane(
             buttons[b_name] = (y, bx, bx + bw - 1)
             bx += bw + 1
 
-    # Row 1: Command subtitle + copy/follow status
-    sub = f"└ $ {cmd_str}"
+    # Row 1: Command subtitle + live error/warn counters + follow status
+    err_n, warn_n = streamer.counts()
+    sev_bits = []
+    if err_n:
+        sev_bits.append(f"{ICONS['err']} {err_n}")
+    if warn_n:
+        sev_bits.append(f"{ICONS['warn']} {warn_n}")
+    sev_str = (" · ".join(sev_bits) + " · ") if sev_bits else ""
+    sub = f"└ {ICONS['shell']} {cmd_str}"
     if notice:
         sub_r = f"  {notice}"
-        sub_col = C_GREEN if notice.startswith("✓") else C_AMBER
+        sub_col = C_GREEN if notice.startswith(("✓", "✔")) else C_AMBER
     elif running and not follow:
-        sub_r = f"  [paused +{eff_sb}]"
+        sub_r = f"  [{sev_str}{ICONS['pause']} paused +{eff_sb}]"
         sub_col = C_CORAL
     elif running and n_raw == 0:
-        sub_r = "  [connecting…]" if is_remote else "  [starting…]"
+        sub_r = f"  [{ICONS['ssh']} connecting…]" if is_remote else "  [starting…]"
         sub_col = C_AMBER
     elif running:
         idle_s = (now - last_out_at) if last_out_at else elapsed
         if idle_s >= 5.0:
-            sub_r = f"  [{n_raw} lines · silent {int(idle_s)}s]"
+            sub_r = f"  [{sev_str}{n_raw} lines · idle {int(idle_s)}s]"
             sub_col = C_AMBER
         else:
-            sub_r = f"  [{n_raw} lines · follow]"
-            sub_col = C_GREEN
+            sub_r = f"  [{sev_str}{n_raw} lines · {ICONS['follow']} live]"
+            sub_col = C_RED if err_n else C_GREEN
     else:
-        sub_r = f"  [{n_raw} lines]"
-        sub_col = C_MUTED
+        sub_r = f"  [{sev_str}{n_raw} lines]"
+        sub_col = C_RED if err_n else (C_AMBER if warn_n else C_MUTED)
     safe_put(win, y + 1, x, sub, max(6, w - disp_width(sub_r) - 1), curses.color_pair(C_BLUE))
     safe_put(win, y + 1, x + w - disp_width(sub_r), sub_r, disp_width(sub_r), curses.color_pair(sub_col))
 
@@ -2840,42 +3038,56 @@ def draw_log_pane(
     norm_sel = sorted(sel_range) if sel_range else None
 
     for i, ln in enumerate(slice_lines):
+        bold = 0
         if ln.startswith("─── ✔ DONE:"):
-            col = C_GREEN
+            col, bold = C_GREEN, curses.A_BOLD
         elif ln.startswith("─── ✖ FAILED:"):
-            col = C_RED
+            col, bold = C_RED, curses.A_BOLD
         elif ln.startswith("─── ■ STOPPED:"):
-            col = C_AMBER
+            col, bold = C_AMBER, curses.A_BOLD
         elif raw_mode:
             # Full raw mode: print completely as-is in crisp uniform text
             col = C_TEXT
         else:
             low = ln.lower()
-            if "error" in low or "fail" in low or "fatal" in low or "missing" in low or ln.startswith("│ ✖"):
-                col = C_RED
-            elif "warn" in low or ln.startswith("│ ▲"):
+            s_ln = ln.lstrip()
+            if (
+                "error:" in low or "fatal:" in low or "failed" in low
+                or "traceback" in low or "permission denied" in low
+                or "missing" in low or s_ln.startswith(("│ ✖", "✖ ", "ERROR"))
+            ):
+                col, bold = C_RED, curses.A_BOLD
+            elif "warn:" in low or "warning:" in low or s_ln.startswith(("│ ▲", "▲ ", "WARN")):
                 col = C_AMBER
-            elif "completed successfully" in low or "pipeline succeeded" in low or ln.startswith("│ ✔") or ln.startswith("✓"):
-                col = C_GREEN
-            elif ln.startswith("===") or ln.startswith(">>>") or ln.startswith("---") or ln.startswith("│ ▸"):
+            elif (
+                "completed successfully" in low or "pipeline succeeded" in low
+                or "all checks passed" in low or s_ln.startswith(("│ ✔", "✔ ", "✓ ", "OK:"))
+            ):
+                col, bold = C_GREEN, curses.A_BOLD
+            elif s_ln.startswith(("Stage ", "=== ", ">>> ", "│ ▸")):
+                col, bold = C_PURPLE if s_ln.startswith("Stage ") else C_BLUE, curses.A_BOLD
+            elif s_ln.startswith(("===", "---")):
                 col = C_BLUE
-            elif ln.startswith("│ ▰"):
-                col = C_PURPLE
+            elif s_ln.startswith("│ ▰") or "MiB/s" in ln or "GiB/s" in ln or "ETA " in ln:
+                col = C_TEAL
+            elif s_ln.startswith(("+ ", "DEBUG", "[debug]")):
+                col = C_MUTED
             else:
                 col = C_SUB
 
+        line_attr = curses.color_pair(col) | bold
         if norm_sel and norm_sel[0][0] <= i <= norm_sel[1][0]:
             (r1, c1), (r2, c2) = norm_sel
             s_col = max(0, c1) if i == r1 else 0
             e_col = min(len(ln), c2 + 1) if i == r2 else len(ln)
             if s_col > 0:
-                safe_put(win, log_y + i, x, ln[:s_col], s_col, curses.color_pair(col))
+                safe_put(win, log_y + i, x, ln[:s_col], s_col, line_attr)
             if e_col > s_col:
                 safe_put(win, log_y + i, x + s_col, ln[s_col:e_col], text_w - s_col, curses.color_pair(C_LOG_SEL))
             if e_col < len(ln):
-                safe_put(win, log_y + i, x + e_col, ln[e_col:], text_w - e_col, curses.color_pair(col))
+                safe_put(win, log_y + i, x + e_col, ln[e_col:], text_w - e_col, line_attr)
         else:
-            safe_put(win, log_y + i, x, ln, text_w, curses.color_pair(col))
+            safe_put(win, log_y + i, x, ln, text_w, line_attr)
 
     if total_v > log_h:
         sb_x = x + w - 1
@@ -2941,19 +3153,8 @@ def tui_main(stdscr) -> None:
         mouse_on = False
 
     streamer = LogStreamer()
-    def _warm_ssh() -> None:
-        try:
-            subprocess.run(
-                ["tools/cloud.sh", "ssh-warm"],
-                cwd=str(ROOT),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                stdin=subprocess.DEVNULL,
-                timeout=12,
-            )
-        except Exception:
-            pass
-    threading.Thread(target=_warm_ssh, daemon=True).start()
+    ssh_mgr = SSHMasterManager(st, streamer)
+    ssh_mgr.start()
     sel_pos = 0
     focus = "left"
     guide_scroll = 0
@@ -3040,12 +3241,18 @@ def tui_main(stdscr) -> None:
 
     _cached_sig = None
     _was_running = False
+    _last_draw_ts = 0.0
+    _guide_cache_key = None
+    _guide_cache_rows: list = []
     menu: list = []
     selectable: list[int] = []
+    sel_pos_by_midx: dict[int, int] = {}
     try:
         while True:
             if _was_running and not streamer.running and streamer.active:
                 _s0, _, _e0, _, _, _ = streamer.progress_info()
+                if st.ssh_state != "connected" and "cloud.sh" in (streamer.cmd_str or ""):
+                    ssh_mgr.reconnect_async()
                 if _s0 and _e0 and (_e0 - _s0) >= 2.0:
                     try:
                         curses.beep()
@@ -3072,6 +3279,7 @@ def tui_main(stdscr) -> None:
             if sig != _cached_sig:
                 menu = build_menu(st, streamer)
                 selectable = [i for i, item in enumerate(menu) if item["type"] == "ACTION"]
+                sel_pos_by_midx = {mi: sp for sp, mi in enumerate(selectable)}
                 _cached_sig = sig
             if selectable:
                 sel_pos = max(0, min(sel_pos, len(selectable) - 1))
@@ -3173,7 +3381,7 @@ def tui_main(stdscr) -> None:
                         h_txt = f"{h_meta['icon']} {item['label'].upper()}"
                         safe_put(stdscr, ry, list_x, h_txt, list_w, curses.color_pair(h_meta["color"]) | curses.A_BOLD)
                     else:
-                        menu_row_map[ry] = selectable.index(m_idx)
+                        menu_row_map[ry] = sel_pos_by_midx[m_idx]
                         is_sel = (m_idx == cur_idx)
                         is_live = _item_is_live(item, streamer)
                         blink = _live_blink()
@@ -3239,128 +3447,135 @@ def tui_main(stdscr) -> None:
                 log_meta = draw_log_pane(stdscr, right_y, right_x, right_h, right_w, streamer, zoomed=zoomed, sel_range=sel_r)
             elif cur_item is not None:
                 gw = max(16, right_w - 1)
-                cur_step = cur_item.get("step")
-                cat_key = cur_item.get("cat", "BUILD")
-
-                if cur_step and cur_step in st.done_steps:
-                    tag_right, tag_attr = f"{ICONS['done']} done", curses.color_pair(C_GREEN) | curses.A_BOLD
-                elif cur_step and cur_step == st.next_step():
-                    tag_right, tag_attr = f"{ICONS['next']} next step", curses.color_pair(C_CORAL) | curses.A_BOLD
-                elif cur_item["danger"]:
-                    tag_right, tag_attr = f"{ICONS['warn']} confirm", curses.color_pair(C_RED) | curses.A_BOLD
-                elif cur_item.get("inline"):
-                    tag_right, tag_attr = "● live stream", curses.color_pair(C_GREEN)
+                _gk = (cur_idx, gw, sig, st.rclone_state, st.gh_state, st.ssh_state, st.theme_idx)
+                if _gk == _guide_cache_key:
+                    g_rows = _guide_cache_rows
                 else:
-                    tag_right, tag_attr = "○ interactive", curses.color_pair(C_MUTED)
+                    cur_step = cur_item.get("step")
+                    cat_key = cur_item.get("cat", "BUILD")
 
-                g_rows: list[tuple] = [("__HEADER__", (cur_item["label"], tag_right, tag_attr))]
+                    if cur_step and cur_step in st.done_steps:
+                        tag_right, tag_attr = f"{ICONS['done']} done", curses.color_pair(C_GREEN) | curses.A_BOLD
+                    elif cur_step and cur_step == st.next_step():
+                        tag_right, tag_attr = f"{ICONS['next']} next step", curses.color_pair(C_CORAL) | curses.A_BOLD
+                    elif cur_item["danger"]:
+                        tag_right, tag_attr = f"{ICONS['warn']} confirm", curses.color_pair(C_RED) | curses.A_BOLD
+                    elif cur_item.get("inline"):
+                        tag_right, tag_attr = "● live stream", curses.color_pair(C_GREEN)
+                    else:
+                        tag_right, tag_attr = "○ interactive", curses.color_pair(C_MUTED)
 
-                # Quiet single-line metadata subtitle (no A_REVERSE badge clutter)
-                meta_parts = [cat_key.lower(), st.branch, st.profile["name"]]
-                if st.with_vanilla:
-                    meta_parts.append("+vanilla")
-                if cat_key == "BACKUP" and st.rclone_state != "ok":
-                    meta_parts.append("rclone setup needed")
-                g_rows.append((" · ".join(meta_parts), curses.color_pair(C_MUTED)))
-                g_rows.append(("", 0))
+                    g_rows: list[tuple] = [("__HEADER__", (cur_item["label"], tag_right, tag_attr))]
 
-                # Optional left-gutter warning callout (no heavy 4-sided box)
-                if cur_item.get("warn"):
-                    w_danger = cur_item.get("warn_level", "danger") == "danger"
-                    w_col = C_RED if w_danger else C_AMBER
-                    w_lbl = "Warning" if w_danger else "Note"
-                    g_rows.append(("__GUTTER__", ("▎ ", w_lbl, w_col, True)))
-                    for wl in textwrap.wrap(cur_item["warn"], width=max(12, gw - 3)):
-                        g_rows.append(("__GUTTER__", ("▎ ", wl, w_col, False)))
+                    # Quiet single-line metadata subtitle (no A_REVERSE badge clutter)
+                    meta_parts = [cat_key.lower(), st.branch, st.profile["name"]]
+                    if st.with_vanilla:
+                        meta_parts.append("+vanilla")
+                    if cat_key == "BACKUP" and st.rclone_state != "ok":
+                        meta_parts.append("rclone setup needed")
+                    g_rows.append((" · ".join(meta_parts), curses.color_pair(C_MUTED)))
                     g_rows.append(("", 0))
 
-                # Clean body description
-                for line in textwrap.wrap(cur_item["desc"], width=min(gw, 88)):
-                    g_rows.append((line, curses.color_pair(C_SUB)))
+                    # Optional left-gutter warning callout (no heavy 4-sided box)
+                    if cur_item.get("warn"):
+                        w_danger = cur_item.get("warn_level", "danger") == "danger"
+                        w_col = C_RED if w_danger else C_AMBER
+                        w_lbl = "Warning" if w_danger else "Note"
+                        g_rows.append(("__GUTTER__", ("▎ ", w_lbl, w_col, True)))
+                        for wl in textwrap.wrap(cur_item["warn"], width=max(12, gw - 3)):
+                            g_rows.append(("__GUTTER__", ("▎ ", wl, w_col, False)))
+                        g_rows.append(("", 0))
 
-                g_rows.append(("", 0))
+                    # Clean body description
+                    for line in textwrap.wrap(cur_item["desc"], width=min(gw, 88)):
+                        g_rows.append((line, curses.color_pair(C_SUB)))
 
-                # Claude-Code-style left-gutter syntax-highlighted command preview
-                mode_lbl = "live" if cur_item.get("inline") else "tty"
-                g_rows.append((f"Command ({mode_lbl})", curses.color_pair(C_MUTED)))
-                inner_w = max(10, gw - 4)
-                toks = cur_item["cmd"].split(" ")
-                segs: list[tuple[str, int, bool]] = [("$", C_CORAL, True)]
-                seen_c = False
-                seen_sub = False
-                for tok in toks:
-                    if not tok:
-                        continue
-                    if not seen_c and "=" in tok and not tok.startswith("-"):
-                        ek, ev = tok.split("=", 1)
-                        segs.append((ek + "=", C_AMBER, False))
-                        if ev:
-                            segs.append((ev, C_TEAL, False))
-                    elif not seen_c:
-                        segs.append((tok, C_TEXT, True))
-                        seen_c = True
-                        seen_sub = False
-                    elif tok in ("&&", "||", "|", ";"):
-                        segs.append((tok, C_CORAL, True))
-                        seen_c = False
-                        seen_sub = False
-                    elif tok.startswith("-"):
-                        segs.append((tok, C_PURPLE, False))
-                    elif not seen_sub and not tok.startswith(("/", "./", "~", "'", '"')):
-                        segs.append((tok, C_GREEN, False))
-                        seen_sub = True
-                    elif tok.startswith(("/", "./", "~", "'", '"', "http://", "https://")) or "=" in tok:
-                        segs.append((tok, C_TEAL, False))
-                    else:
-                        segs.append((tok, C_SUB, False))
-
-                c_lines: list[list[tuple[str, int, bool]]] = [[]]
-                cw_cur = 0
-                for idx_s, (txt_s, cid, bld) in enumerate(segs):
-                    tw = disp_width(txt_s)
-                    no_sep = idx_s > 0 and segs[idx_s - 1][0].endswith("=") and segs[idx_s - 1][1] == C_AMBER
-                    sep = 0 if (not c_lines[-1] or no_sep) else 1
-                    if cw_cur + sep + tw <= inner_w:
-                        if sep:
-                            c_lines[-1].append((" ", C_TEXT, False))
-                            cw_cur += 1
-                        c_lines[-1].append((txt_s, cid, bld))
-                        cw_cur += tw
-                    else:
-                        if c_lines[-1]:
-                            c_lines.append([])
-                            cw_cur = 0
-                        c_lines[-1].append((txt_s, cid, bld))
-                        cw_cur = tw
-                for cl in c_lines:
-                    g_rows.append(("__CMD__", (cl, gw)))
-
-                g_rows.append(("", 0))
-                for idx_l, line in enumerate(textwrap.wrap(cur_item["tip"], width=max(12, min(gw, 88) - 4))):
-                    prefix = "Tip: " if idx_l == 0 else "     "
-                    g_rows.append((prefix + line, curses.color_pair(C_MUTED)))
-
-                if cur_step:
-                    step_hint = "Press Enter to run  ·  Space to uncheck step" if cur_step in st.done_steps else "Press Enter to run  ·  Space to mark step done"
                     g_rows.append(("", 0))
-                    g_rows.append((step_hint, curses.color_pair(C_MUTED)))
 
-                # Active Configuration Dashboard Table (clean typography + subtle hairlines)
-                g_rows.append(("", 0))
-                t_style = THEMES[st.theme_idx % len(THEMES)].get("table", "rounded")
-                cfg_rows = [
-                    ["Branch", st.branch, "erofs primary track"],
-                    ["Profile", st.profile["name"], f"[p] {st.profile['detail']}"],
-                    ["Release Tag", "auto (completion date)" if st.tag == "auto" else st.tag, "[t] override tag"],
-                    ["Sync", "SKIP_SYNC=1" if st.skip_sync else f"SYNC_JOBS={st.sync_jobs}", "[s] skip · [n] jobs"],
-                    ["VM Policy", "Keep (NO_DELETE=1)" if st.no_delete else "Auto-delete after pipeline", "[d] toggle NO_DELETE"],
-                    ["VM Profile", "Fallback (on-demand n2-64G + 2x NVMe)" if st.nvme_fallback else "Default (on-demand n2-48G + 1x 375G NVMe)", "[u] toggle NVMe fallback"],
-                    ["Variants", ("debloat + vanilla (WITH_VANILLA=1)" if st.with_vanilla else "debloat only (vanilla OFF)"), "[a] toggle vanilla"],
-                    ["Rclone / Drive", "configured (gdrive:)" if st.rclone_state == "ok" else ("installed, not configured" if st.rclone_state == "unconfigured" else "not installed"), "click ● rclone"],
-                    ["Theme / Layout", f"{st.theme_name} · {st.layout_label}", "[g] theme · [v] layout"],
-                    ["Pipeline Steps", f"{st.core_done_count()}/6 complete", "Next: " + (STEP_LABELS[st.next_step()] if st.next_step() else "All done")],
-                ]
-                g_rows.extend(build_table_rows("Active Configuration  [c] edit", ["Setting", "Value", "Shortcut / Notes"], cfg_rows, gw, style=t_style))
+                    # Claude-Code-style left-gutter syntax-highlighted command preview
+                    mode_lbl = "live" if cur_item.get("inline") else "tty"
+                    g_rows.append((f"Command ({mode_lbl})", curses.color_pair(C_MUTED)))
+                    inner_w = max(10, gw - 4)
+                    toks = cur_item["cmd"].split(" ")
+                    segs: list[tuple[str, int, bool]] = [("$", C_CORAL, True)]
+                    seen_c = False
+                    seen_sub = False
+                    for tok in toks:
+                        if not tok:
+                            continue
+                        if not seen_c and "=" in tok and not tok.startswith("-"):
+                            ek, ev = tok.split("=", 1)
+                            segs.append((ek + "=", C_AMBER, False))
+                            if ev:
+                                segs.append((ev, C_TEAL, False))
+                        elif not seen_c:
+                            segs.append((tok, C_TEXT, True))
+                            seen_c = True
+                            seen_sub = False
+                        elif tok in ("&&", "||", "|", ";"):
+                            segs.append((tok, C_CORAL, True))
+                            seen_c = False
+                            seen_sub = False
+                        elif tok.startswith("-"):
+                            segs.append((tok, C_PURPLE, False))
+                        elif not seen_sub and not tok.startswith(("/", "./", "~", "'", '"')):
+                            segs.append((tok, C_GREEN, False))
+                            seen_sub = True
+                        elif tok.startswith(("/", "./", "~", "'", '"', "http://", "https://")) or "=" in tok:
+                            segs.append((tok, C_TEAL, False))
+                        else:
+                            segs.append((tok, C_SUB, False))
+
+                    c_lines: list[list[tuple[str, int, bool]]] = [[]]
+                    cw_cur = 0
+                    for idx_s, (txt_s, cid, bld) in enumerate(segs):
+                        tw = disp_width(txt_s)
+                        no_sep = idx_s > 0 and segs[idx_s - 1][0].endswith("=") and segs[idx_s - 1][1] == C_AMBER
+                        sep = 0 if (not c_lines[-1] or no_sep) else 1
+                        if cw_cur + sep + tw <= inner_w:
+                            if sep:
+                                c_lines[-1].append((" ", C_TEXT, False))
+                                cw_cur += 1
+                            c_lines[-1].append((txt_s, cid, bld))
+                            cw_cur += tw
+                        else:
+                            if c_lines[-1]:
+                                c_lines.append([])
+                                cw_cur = 0
+                            c_lines[-1].append((txt_s, cid, bld))
+                            cw_cur = tw
+                    for cl in c_lines:
+                        g_rows.append(("__CMD__", (cl, gw)))
+
+                    g_rows.append(("", 0))
+                    for idx_l, line in enumerate(textwrap.wrap(cur_item["tip"], width=max(12, min(gw, 88) - 4))):
+                        prefix = "Tip: " if idx_l == 0 else "     "
+                        g_rows.append((prefix + line, curses.color_pair(C_MUTED)))
+
+                    if cur_step:
+                        step_hint = "Press Enter to run  ·  Space to uncheck step" if cur_step in st.done_steps else "Press Enter to run  ·  Space to mark step done"
+                        g_rows.append(("", 0))
+                        g_rows.append((step_hint, curses.color_pair(C_MUTED)))
+
+                    # Active Configuration Dashboard Table (clean typography + subtle hairlines)
+                    g_rows.append(("", 0))
+                    t_style = THEMES[st.theme_idx % len(THEMES)].get("table", "rounded")
+                    cfg_rows = [
+                        ["Branch", st.branch, "erofs primary track"],
+                        ["Profile", st.profile["name"], f"[p] {st.profile['detail']}"],
+                        ["Release Tag", "auto (completion date)" if st.tag == "auto" else st.tag, "[t] override tag"],
+                        ["Sync", "SKIP_SYNC=1" if st.skip_sync else f"SYNC_JOBS={st.sync_jobs}", "[s] skip · [n] jobs"],
+                        ["VM Policy", "Keep (NO_DELETE=1)" if st.no_delete else "Auto-delete after pipeline", "[d] toggle NO_DELETE"],
+                        ["VM Profile", "Fallback (on-demand n2-64G + 2x NVMe)" if st.nvme_fallback else "Default (on-demand n2-48G + 1x 375G NVMe)", "[u] toggle NVMe fallback"],
+                        ["Variants", ("debloat + vanilla (WITH_VANILLA=1)" if st.with_vanilla else "debloat only (vanilla OFF)"), "[a] toggle vanilla"],
+                        ["Rclone / Drive", "configured (gdrive:)" if st.rclone_state == "ok" else ("installed, not configured" if st.rclone_state == "unconfigured" else "not installed"), "click ● rclone"],
+                        ["Theme / Layout", f"{st.theme_name} · {st.layout_label}", "[g] theme · [v] layout"],
+                        ["Pipeline Steps", f"{st.core_done_count()}/6 complete", "Next: " + (STEP_LABELS[st.next_step()] if st.next_step() else "All done")],
+                    ]
+                    g_rows.extend(build_table_rows("Active Configuration  [c] edit", ["Setting", "Value", "Shortcut / Notes"], cfg_rows, gw, style=t_style))
+
+                    _guide_cache_key = _gk
+                    _guide_cache_rows = g_rows
 
                 max_gs = max(0, len(g_rows) - right_h)
                 guide_scroll = max(0, min(guide_scroll, max_gs))
@@ -3524,12 +3739,13 @@ def tui_main(stdscr) -> None:
 
             stdscr.noutrefresh()
             curses.doupdate()
+            _last_draw_ts = time.monotonic()
 
             # ── 4. INPUT HANDLING ─────────────────────────────────────────
             key = -1
             while True:
                 _wait_anim = streamer.running or (pending_picker is not None and bool(pending_picker.get("loading")))
-                stdscr.timeout(80 if _wait_anim else -1)
+                stdscr.timeout(30 if _wait_anim else 250)
                 try:
                     key = stdscr.getch()
                 except KeyboardInterrupt:
@@ -3537,11 +3753,14 @@ def tui_main(stdscr) -> None:
                     break
                 if key != -1:
                     break
+                now_w = time.monotonic()
                 if streamer.version_token() != last_stream_ver:
-                    break
+                    if (now_w - _last_draw_ts) >= 0.030:
+                        break
+                    continue
                 if not _wait_anim:
                     continue
-                if (time.monotonic() - last_spin_ts) >= 0.15:
+                if (now_w - last_spin_ts) >= 0.14:
                     break
             if key == -2:
                 break
@@ -3860,6 +4079,9 @@ def tui_main(stdscr) -> None:
                         st.refresh_health()
                         streamer.start("GitHub Token Check", ["tools/cloud.sh", "gh-check"])
                         continue
+                    elif hit_hdr == "ssh":
+                        ssh_mgr.reconnect_async()
+                        continue
                     elif hit_hdr and hit_hdr.startswith("tab:"):
                         st.tab_idx = int(hit_hdr.split(":", 1)[1]) % len(SPRINT_TABS)
                         target_tab = SPRINT_TABS[st.tab_idx]["id"]
@@ -3867,6 +4089,7 @@ def tui_main(stdscr) -> None:
                         st.filtering = False
                         menu = build_menu(st, streamer)
                         selectable = [i for i, item in enumerate(menu) if item["type"] == "ACTION"]
+                        sel_pos_by_midx = {mi: sp for sp, mi in enumerate(selectable)}
                         _cached_sig = st.menu_sig()
                         sel_pos = next((sp for sp, mi in enumerate(selectable) if menu[mi].get("tab") == target_tab), 0)
                         guide_scroll = 0
@@ -4123,6 +4346,7 @@ def tui_main(stdscr) -> None:
                             set_drag_tracking(True)
     finally:
         set_drag_tracking(False)
+        ssh_mgr.stop()
         streamer.stop()
 
 
