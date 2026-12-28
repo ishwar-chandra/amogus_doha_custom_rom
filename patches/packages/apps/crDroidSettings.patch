@@ -280,7 +280,7 @@ new file mode 100644
 index 0000000..3c2a11c
 --- /dev/null
 +++ b/src/com/crdroid/settings/utils/PreferenceAvailability.java
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,174 @@
 +/*
 + * Copyright (C) 2026 crDroid Android Project
 + *
@@ -400,7 +400,6 @@ index 0000000..3c2a11c
 +            Intent intent = preference.getIntent();
 +            if (intent != null && !isTargetInstalled(intent, context)) {
 +                preference.setVisible(false);
-+                group.removePreference(preference);
 +                continue;
 +            }
 +            if (preference instanceof PreferenceGroup) {
