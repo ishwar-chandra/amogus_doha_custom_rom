@@ -373,162 +373,11 @@ mv "$STAMP.new" "$STAMP"
 # and crDroid/LineageOS userdebug builds set ro.debuggable=0.
 product=$SRC/out/target/product/$DEVICE
 key_files=("$product/recovery/root/system/product/etc/security/adb_keys" "$product/product/etc/security/adb_keys")
-# Bake official crDroid NikGapps and BigKaka AGC 9.6 GCam (_snap) into Debloat EROFS builds.
+# Bake official crDroid Core NikGapps into Debloat EROFS builds (stock Lineage Aperture camera kept).
+rm -rf "$SRC/vendor/doha-gcam"
 if [ "$WITH_GAPPS" = 1 ]; then
   nikgapps_cache=${NIKGAPPS_CACHE_DIR:-$(dirname "$SRC")/cache/nikgapps}
   python3 "$HERE/tools/studio.py" --extract-nikgapps "$SRC/vendor/nikgapps" --cache-dir "$nikgapps_cache"
-
-  gcam_cache=${GCAM_CACHE_DIR:-$(dirname "$SRC")/cache/gcam}
-  python3 - "$SRC/vendor/doha-gcam" "$gcam_cache" "$HERE/assets/gcam/doha_dslr.agc" "${GCAM_APK:-}" << 'PY_GCAM'
-import hashlib, html, os, re, shutil, subprocess, sys, zipfile
-from pathlib import Path
-
-out_dir = Path(sys.argv[1])
-cache_dir = Path(sys.argv[2])
-cfg_src = Path(sys.argv[3])
-override_apk = sys.argv[4].strip()
-
-PAGE_URL = "https://www.celsoazevedo.com/files/android/google-camera/dev-BigKaka/f/dl98/"
-APK_NAME = "AGC9.6.19_V7.0_snap.apk"
-UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-
-def valid_apk(p: Path) -> bool:
-    if not p.is_file() or p.stat().st_size < 50_000_000 or not zipfile.is_zipfile(p):
-        return False
-    try:
-        with zipfile.ZipFile(p) as zf:
-            return "AndroidManifest.xml" in zf.namelist()
-    except Exception:
-        return False
-
-def sha256(p: Path) -> str:
-    h = hashlib.sha256()
-    with p.open("rb") as f:
-        for ch in iter(lambda: f.read(1 << 20), b""):
-            h.update(ch)
-    return h.hexdigest()
-
-cache_dir.mkdir(parents=True, exist_ok=True)
-apk_path = Path(override_apk) if override_apk else (cache_dir / APK_NAME)
-
-if not valid_apk(apk_path):
-    if override_apk:
-        raise RuntimeError(f"GCAM_APK is missing or invalid: {apk_path}")
-    print(f"build.sh: fetching {APK_NAME} from Celso Azevedo...", flush=True)
-    page = subprocess.check_output(
-        ["curl", "-fsSL", "--max-time", "30", "-A", UA, PAGE_URL],
-        text=True,
-    )
-    m = re.search(r'href="([^"]*' + re.escape(APK_NAME) + r')"', page)
-    if not m:
-        raise RuntimeError(f"Could not find {APK_NAME} link on {PAGE_URL}")
-    dl_url = html.unescape(m.group(1))
-    if dl_url.startswith("//"):
-        dl_url = "https:" + dl_url
-    elif dl_url.startswith("/"):
-        dl_url = "https://www.celsoazevedo.com" + dl_url
-    tmp = apk_path.with_suffix(".apk.part")
-    subprocess.run(
-        ["curl", "-fL", "-sS", "-A", UA, "-e", PAGE_URL, "-o", str(tmp), dl_url],
-        check=True,
-    )
-    if not valid_apk(tmp):
-        tmp.unlink(missing_ok=True)
-        raise RuntimeError(f"Downloaded {APK_NAME} failed APK validation")
-    tmp.replace(apk_path)
-    print(f"build.sh: downloaded {APK_NAME} ({apk_path.stat().st_size // 1048576} MB)", flush=True)
-else:
-    print(f"build.sh: using cached {apk_path.name} ({apk_path.stat().st_size // 1048576} MB)", flush=True)
-
-stamp_val = f"v3:{sha256(apk_path)[:24]}:{sha256(cfg_src)[:24]}"
-stamp_file = out_dir / ".gcam_stamp"
-if (
-    stamp_file.is_file()
-    and stamp_file.read_text().strip() == stamp_val
-    and (out_dir / "Android.bp").is_file()
-    and (out_dir / "Android.mk").is_file()
-    and (out_dir / "gcam.mk").is_file()
-    and (out_dir / APK_NAME).is_file()
-):
-    print("build.sh: vendor/doha-gcam already up to date", flush=True)
-    sys.exit(0)
-
-out_dir.mkdir(parents=True, exist_ok=True)
-shutil.copy2(apk_path, out_dir / APK_NAME)
-shutil.copy2(cfg_src, out_dir / "doha_dslr.agc")
-
-# Pre-extract native libraries for preprocessed=true + extractNativeLibs=true:
-# PackageManager does not extract .so files from read-only /product/app APKs,
-# causing BigKaka's KillerApplication.unpackLib() to NPE on first launch.
-# Install via BUILD_PREBUILT (LOCAL_MODULE_CLASS := ETC) instead of
-# PRODUCT_COPY_FILES so Android 17's ELF prebuilt copy check never rejects them.
-lib_root = out_dir / "lib"
-if lib_root.exists():
-    shutil.rmtree(lib_root)
-abi_map = {"arm64-v8a": "arm64", "armeabi-v7a": "arm"}
-mk_blocks = ["LOCAL_PATH := $(call my-dir)", ""]
-pkg_names = ["DohaGCam"]
-with zipfile.ZipFile(apk_path) as zf:
-    for info in sorted(zf.infolist(), key=lambda x: x.filename):
-        if not info.filename.startswith("lib/") or not info.filename.endswith(".so"):
-            continue
-        parts = info.filename.split("/")
-        if len(parts) != 3 or parts[1] not in abi_map:
-            continue
-        dst_abi = abi_map[parts[1]]
-        so_name = parts[2]
-        dst = lib_root / dst_abi / so_name
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        with zf.open(info) as src_f, dst.open("wb") as dst_f:
-            shutil.copyfileobj(src_f, dst_f)
-        safe_stem = "".join(c if c.isalnum() or c == "_" else "_" for c in so_name[:-3])
-        mod_name = f"DohaGCam_lib_{dst_abi}_{safe_stem}"
-        pkg_names.append(mod_name)
-        mk_blocks.extend([
-            "include $(CLEAR_VARS)",
-            f"LOCAL_MODULE := {mod_name}",
-            "LOCAL_MODULE_CLASS := ETC",
-            f"LOCAL_MODULE_PATH := $(TARGET_OUT_PRODUCT)/app/DohaGCam/lib/{dst_abi}",
-            f"LOCAL_SRC_FILES := lib/{dst_abi}/{so_name}",
-            f"LOCAL_MODULE_STEM := {so_name}",
-            "LOCAL_PRODUCT_MODULE := true",
-            "include $(BUILD_PREBUILT)",
-            "",
-        ])
-
-(out_dir / "Android.bp").write_text(f"""// Auto-generated by build.sh from {APK_NAME}
-soong_namespace {{}}
-
-android_app_import {{
-    name: "DohaGCam",
-    apk: "{APK_NAME}",
-    filename: "DohaGCam.apk",
-    presigned: true,
-    preprocessed: true,
-    skip_preprocessed_apk_checks: true,
-    dex_preopt: {{
-        enabled: false,
-    }},
-    product_specific: true,
-    overrides: ["Aperture", "Camera2"],
-}}
-""")
-
-(out_dir / "Android.mk").write_text("\n".join(mk_blocks))
-
-pkg_lines = [f"    {m}" for m in pkg_names]
-(out_dir / "gcam.mk").write_text(
-    "# Auto-generated by build.sh (BigKaka AGC 9.6 V7.0 _snap + doha DSLR config)\n"
-    "PRODUCT_PACKAGES += \\\n"
-    + " \\\n".join(pkg_lines)
-    + "\n\n"
-    "PRODUCT_COPY_FILES += \\\n"
-    "    vendor/doha-gcam/doha_dslr.agc:$(TARGET_COPY_OUT_PRODUCT)/etc/gcam/doha_dslr.agc\n"
-)
-
-stamp_file.write_text(stamp_val + "\n")
-print("build.sh: generated vendor/doha-gcam (DohaGCam overrides Aperture + Camera2)", flush=True)
-PY_GCAM
 fi
 
 rm -rf vendor/extra
@@ -1240,6 +1089,7 @@ prev_flavor=$(cat "$variant_stamp" 2>/dev/null || echo "")
 if [ "${FORCE_INSTALLCLEAN:-0}" = 1 ] ||
    [ -d "$product/system/app/AudioFX" ] ||
    [ -d "$product/system/priv-app/AudioFX" ] ||
+   [ -d "$product/product/app/DohaGCam" ] ||
    { [ -n "$prev_flavor" ] && [ "$prev_flavor" != "$cur_flavor" ]; }; then
   echo "Stale staged packages or variant change ($prev_flavor -> $cur_flavor) detected in $product: running installclean"
   mka installclean || exit 1

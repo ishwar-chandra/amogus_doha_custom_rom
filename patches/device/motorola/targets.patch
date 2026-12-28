@@ -52,7 +52,7 @@ diff --git a/rom/lineage.mk b/rom/lineage.mk
 index 1fb3410..1091469 100644
 --- a/rom/lineage.mk
 +++ b/rom/lineage.mk
-@@ -12,12 +12,39 @@
+@@ -12,12 +12,38 @@
  # See the License for the specific language governing permissions and
  # limitations under the License.
  
@@ -65,9 +65,8 @@ index 1fb3410..1091469 100644
  # Inherit some common Lineage stuff.
  $(call inherit-product, vendor/lineage/config/common_full_phone.mk)
  
-+# AudioFX/MusicFX are superseded by Dolby Atmos; Aperture/Camera2 are removed
-+# completely in favor of BigKaka AGC 9.6 GCam (DohaGCam).
-+PRODUCT_PACKAGES := $(filter-out AudioFX MusicFX Aperture Camera2,$(PRODUCT_PACKAGES))
++# AudioFX/MusicFX are superseded by Dolby Atmos.
++PRODUCT_PACKAGES := $(filter-out AudioFX MusicFX,$(PRODUCT_PACKAGES))
 +
 +# Extra debloat packages (keeps OmniJaws, HTMLViewer, SystemUIClocks, Stk).
 +ifeq ($(DEBLOAT_BUILD),1)

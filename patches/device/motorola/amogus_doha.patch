@@ -66,7 +66,7 @@ diff --git a/device.mk b/device.mk
 index 9051022..5d7beb4 100644
 --- a/device.mk
 +++ b/device.mk
-@@ -44,4 +44,178 @@ PRODUCT_BUILD_PROP_OVERRIDES += \
+@@ -44,4 +44,176 @@ PRODUCT_BUILD_PROP_OVERRIDES += \
      BuildDesc="doha_retail-user 10 QPIS30.28-Q3-28-26-4-1-3 f0a9a release-keys" \
      BuildFingerprint=motorola/doha_retail/doha:10/QPIS30.28-Q3-28-26-4-1-3/f0a9a:user/release-keys
  
@@ -86,18 +86,16 @@ index 9051022..5d7beb4 100644
 +
  $(call inherit-product-if-exists, vendor/motorola/amogus_doha/amogus_doha-vendor.mk)
 +
-+# Baked official crDroid NikGapps + BigKaka AGC 9.6 GCam (_snap) for Debloat
-+# EROFS builds (Aperture/Camera2 removed completely). Rendered by build.sh.
++# Baked official crDroid Core NikGapps for Debloat EROFS builds. Rendered by build.sh.
 +WITH_NIKGAPPS := @WITH_GAPPS@
 +ifeq ($(WITH_NIKGAPPS),1)
-+PRODUCT_SOONG_NAMESPACES += vendor/nikgapps vendor/doha-gcam
++PRODUCT_SOONG_NAMESPACES += vendor/nikgapps
 +$(call inherit-product, vendor/nikgapps/nikgapps.mk)
-+$(call inherit-product, vendor/doha-gcam/gcam.mk)
 +endif
 +
-+# Expose doha's 16 MP ultra-wide aux lens (id=3) to GCam (_snap) and camera apps.
++# Expose doha's 16 MP ultra-wide aux lens (id=3) to Aperture and third-party camera apps.
 +PRODUCT_VENDOR_PROPERTIES += \
-+    vendor.camera.aux.packagelist=org.codeaurora.snapcam,com.agc.gcam96,net.sourceforge.opencamera \
++    vendor.camera.aux.packagelist=org.lineageos.aperture,org.codeaurora.snapcam,com.agc.gcam96,net.sourceforge.opencamera \
 +    persist.vendor.camera.expose.aux=1 \
 +    persist.camera.HAL3.enabled=1
 +
