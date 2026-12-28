@@ -1,0 +1,65 @@
+diff --git a/keystore2/postprocessor_client/src/lib.rs b/keystore2/postprocessor_client/src/lib.rs
+index b75be20..c736279 100644
+--- a/keystore2/postprocessor_client/src/lib.rs
++++ b/keystore2/postprocessor_client/src/lib.rs
+@@ -27,19 +27,13 @@ use binder::binder_impl::IBinderInternal;
+ use binder::{StatusCode, Strong};
+ use log::{error, info, warn};
+ use message_macro::source_location_msg;
+-use std::sync::atomic::{AtomicBool, Ordering};
+-use std::sync::mpsc;
+ use std::sync::Mutex;
+-use std::thread;
+-use std::time::Duration;
+ 
+ /// Errors occurred during the interaction with Certificate Processor
+ #[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
+ #[error("Binder transaction error {0:?}")]
+ pub struct Error(pub StatusCode);
+ 
+-static CERT_PROCESSOR_FAILURE: AtomicBool = AtomicBool::new(false);
+-
+ // Resolving the service through servicemanager on every call adds hundreds of
+ // milliseconds to the RKP attestation path; cache the proxy and reuse it.
+ static CERT_PROCESSOR: Mutex<Option<Strong<dyn IKeystoreCertificatePostProcessor>>> =
+@@ -149,29 +143,15 @@ fn get_cert_processor() -> Result<Strong<dyn IKeystoreCertificatePostProcessor>>
+ }
+ 
+ fn connect_cert_processor() -> Result<Strong<dyn IKeystoreCertificatePostProcessor>> {
+-    if CERT_PROCESSOR_FAILURE.load(Ordering::Relaxed) {
+-        return Err(Error(StatusCode::INVALID_OPERATION).into());
+-    }
+-    let (sender, receiver) = mpsc::channel();
+-    let _t = thread::spawn(move || {
+-        // Use a dedicated trickystore service name rather than Google's
+-        // "rkp_cert_processor.service": the latter is registered by the rkpd daemon
+-        // and its sepolicy neverallow forbids system_server from adding it.
+-        let service = binder::wait_for_interface::<dyn IKeystoreCertificatePostProcessor>(
+-            "trickystore_cert_processor.service",
+-        );
+-        if let Err(e) = sender.send(service) {
+-            error!("failed to send result of wait_for_interface, likely due to timeout: {e:?}");
+-        }
+-    });
+-
+-    match receiver.recv_timeout(Duration::from_secs(5)) {
+-        Ok(service_binder) => Ok(service_binder?),
+-        Err(e) => {
+-            error!("Timed out while connecting to post processor service: {e:#?}");
+-            // Cert processor has failed. Retry only after reboot.
+-            CERT_PROCESSOR_FAILURE.store(true, Ordering::Relaxed);
+-            Err(e.into())
+-        }
+-    }
++    // Use a dedicated trickystore service name rather than Google's
++    // "rkp_cert_processor.service": the latter is registered by the rkpd daemon
++    // and its sepolicy neverallow forbids system_server from adding it.
++    //
++    // Use non-blocking check_interface instead of wait_for_interface + a
++    // permanent failure latch: keystore2 starts long before system_server
++    // registers trickystore_cert_processor.service on slower devices, so a
++    // 5s boot timeout would otherwise lock out TrickyStore until reboot.
++    Ok(binder::check_interface::<dyn IKeystoreCertificatePostProcessor>(
++        "trickystore_cert_processor.service",
++    )?)
+ }
