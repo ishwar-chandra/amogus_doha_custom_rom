@@ -1185,7 +1185,7 @@ else
 fi
 RESTIC_PACK_OPT=""
 restic --help 2>&1 | grep -q -- '--pack-size' && RESTIC_PACK_OPT="--pack-size 64"
-RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=4 -o rclone.args="serve restic --stdio --drive-chunk-size 32M --buffer-size 16M --tpslimit 8 --tpslimit-burst 8 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" $RESTIC_PACK_OPT backup --json --tag doha --one-file-system "${excludes[@]}" "${paths[@]}" 2>&1 \
+RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=8 -o rclone.args="serve restic --stdio --drive-chunk-size 64M --buffer-size 32M --tpslimit 10 --tpslimit-burst 12 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" $RESTIC_PACK_OPT backup --json --tag doha --one-file-system "${excludes[@]}" "${paths[@]}" 2>&1 \
   | python3 -u -c '
 import json, sys, time
 def fmt_b(b):
@@ -1251,7 +1251,7 @@ restic forget --tag doha --keep-latest 2 >/dev/null 2>&1 || true
 if [ "$PRUNE" = 1 ]; then
   PRUNE_OPT=""
   restic prune --help 2>&1 | grep -q -- '--max-unused' && PRUNE_OPT="--max-unused 20%"
-  restic -o rclone.connections=4 -o rclone.args="serve restic --stdio --drive-chunk-size 32M --buffer-size 16M --tpslimit 8 --tpslimit-burst 8 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" prune $PRUNE_OPT || echo "warning: restic prune returned non-zero"
+  restic -o rclone.connections=8 -o rclone.args="serve restic --stdio --drive-chunk-size 64M --buffer-size 32M --tpslimit 10 --tpslimit-burst 12 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" prune $PRUNE_OPT || echo "warning: restic prune returned non-zero"
 fi
 restic snapshots --no-lock --tag doha --compact | tail -5
 echo 0 > "$HOME/backup.exit"
@@ -1298,7 +1298,7 @@ snap=$(restic snapshots --tag doha --latest 1 --json | sed -n 's/.*"short_id":"\
 echo "restoring snapshot $snap..."
 RESTIC_JSON=""
 restic restore --help 2>&1 | grep -q -- '--json' && RESTIC_JSON="--json"
-RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=8 -o rclone.args="serve restic --stdio --drive-chunk-size 32M --buffer-size 16M --tpslimit 12 --tpslimit-burst 16 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" restore "$snap" --target / $RESTIC_JSON 2>&1 \
+RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=12 -o rclone.args="serve restic --stdio --drive-chunk-size 64M --buffer-size 32M --tpslimit 14 --tpslimit-burst 20 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" restore "$snap" --target / $RESTIC_JSON 2>&1 \
   | python3 -u -c '
 import json, sys, time
 def fmt_b(b):
@@ -2546,7 +2546,12 @@ pipeline)
   TAG_SPEC=${USER_TAG:-auto}
   export TAG_SPEC
   status=$(instance_status)
-  [ "$status" = RUNNING ] || { echo "pipeline: VM $NAME is $status (run create + setup first)" >&2; exit 1; }
+  if [ "$status" = MISSING ]; then
+    echo "pipeline: VM $NAME does not exist — creating automatically..."
+    "$0" create || exit 1
+    status=$(instance_status)
+  fi
+  [ "$status" = RUNNING ] || { echo "pipeline: VM $NAME is $status (start or delete it first)" >&2; exit 1; }
   guard_vm_idle pipeline
   if ! gcloud_ compute ssh "$VM" --command '[ -f "$HOME/.deps-installed" ] && [ -x "$HOME/bin/repo" ]' >/dev/null 2>&1; then
     echo "pipeline: VM $NAME is not set up yet — running setup automatically..."
@@ -2566,9 +2571,14 @@ pipeline)
   RESTIC_REPO=${RESTIC_REPOSITORY:-rclone:$BACKUP_REMOTE/restic}
   PASS_REMOTE=${PASS_REMOTE:-$BACKUP_REMOTE/restic-pass.txt}
   DO_BACKUP=${BACKUP:-1}
+  DO_RESTORE=${AUTO_RESTORE:-1}
   DO_DELETE=$(( ${NO_DELETE:-0} == 1 ? 0 : 1 ))
+  NEED_DRIVE=0
+  if [ "$DO_BACKUP" = 1 ] || { [ "$DO_RESTORE" = 1 ] && [ -s "$RCLONE_CONF" ]; }; then
+    NEED_DRIVE=1
+  fi
 
-  if [ "$DO_BACKUP" = 1 ]; then
+  if [ "$NEED_DRIVE" = 1 ]; then
     [ -s "$RCLONE_CONF" ] || { echo "pipeline: missing $RCLONE_CONF (run tools/cloud.sh backup-auth, or set BACKUP=0)" >&2; exit 1; }
     if [ -z "${RESTIC_PASSWORD:-}" ] && [ ! -s "$RESTIC_PASS_FILE" ]; then
       echo "pipeline: missing $RESTIC_PASS_FILE — attempting recovery from $PASS_REMOTE..."
@@ -2595,7 +2605,7 @@ pipeline)
     DO_SKIP_DEBLOAT=$(( ${RESUME:-0} == 1 || ${SKIP_DEBLOAT:-0} == 1 ? 1 : 0 ))
     DO_SKIP_VANILLA=$(( ${RESUME:-0} == 1 || ${SKIP_VANILLA:-0} == 1 ? 1 : 0 ))
     printf 'export TAG_SPEC=%q TAG=%q GHR=%q OTAR=%q OTAB=%q SKIP_SYNC=%q SKIP_DEBLOAT=%q SKIP_VANILLA=%q WITH_VANILLA=%q\n' "$TAG_SPEC" "$TAG_SPEC" "$GH_REPO" "$OTA_REPO" "$OTA_BRANCH" "${SKIP_SYNC:-0}" "$DO_SKIP_DEBLOAT" "$DO_SKIP_VANILLA" "$DO_WITH_VANILLA"
-    printf 'export DO_BACKUP=%q DO_DELETE=%q RESTIC_REPO=%q PASS_REMOTE=%q\n'       "$DO_BACKUP" "$DO_DELETE" "$RESTIC_REPO" "$PASS_REMOTE"
+    printf 'export DO_BACKUP=%q DO_RESTORE=%q DO_DELETE=%q RESTIC_REPO=%q PASS_REMOTE=%q\n' "$DO_BACKUP" "$DO_RESTORE" "$DO_DELETE" "$RESTIC_REPO" "$PASS_REMOTE" 
     printf 'export VM_NAME=%q VM_ZONE=%q VM_PROJECT=%q ONLY_VARIANT=%q RESUME_MODE=%q NOTIFY_URL=%q\n' "$NAME" "$ZONE" "$PROJECT" "${ONLY_VARIANT:-}" "${RESUME:-0}" "${NOTIFY_URL_VAL:-}"
     printf 'export BACKUP_REMOTE=%q DELETE_ON_FAIL=%q FAIL_DELETE_GRACE_MIN=%q FULL_TREE=%q PRUNE=%q\n' "$BACKUP_REMOTE" "${DELETE_ON_FAIL:-1}" "${FAIL_DELETE_GRACE_MIN:-15}" "${FULL_TREE:-1}" "${PRUNE:-0}"
   } > "$tmpd/doha-pipeline.sh"
@@ -2709,10 +2719,82 @@ save_prop() {
   return 0
 }
 
+ensure_restic_rclone() {
+  if [ ! -x /usr/local/bin/restic ] || [ ! -x /usr/local/bin/rclone ]; then
+    sudo apt-get -o DPkg::Lock::Timeout=900 update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq curl bzip2 unzip || true
+    if [ ! -x /usr/local/bin/restic ]; then
+      local _rurl
+      _rurl=$(curl -fsSL https://api.github.com/repos/restic/restic/releases/latest         | grep -oE 'https://github\.com/restic/restic/releases/download/[^"]+linux_amd64\.bz2' | head -n1 || true)
+      if [ -n "$_rurl" ] && curl -fsSL "$_rurl" -o /tmp/restic.bz2 && bzip2 -df /tmp/restic.bz2; then
+        sudo install -m 755 /tmp/restic /usr/local/bin/restic && rm -f /tmp/restic
+      elif ! command -v restic >/dev/null; then
+        sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq restic || return 1
+      fi
+    fi
+    if [ ! -x /usr/local/bin/rclone ]; then
+      rm -rf /tmp/rclone-dl && mkdir -p /tmp/rclone-dl
+      if curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone-dl/rclone.zip         && unzip -q -o /tmp/rclone-dl/rclone.zip -d /tmp/rclone-dl; then
+        sudo install -m 755 /tmp/rclone-dl/rclone-*-linux-amd64/rclone /usr/local/bin/rclone
+      elif ! command -v rclone >/dev/null; then
+        sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq rclone || return 1
+      fi
+      rm -rf /tmp/rclone-dl
+    fi
+    hash -r
+  fi
+}
+
 echo "============================================================"
 echo "=== PIPELINE START $(date -u) | tag=${TAG_SPEC} (auto=build completion date) | branch=$BRANCH ==="
-echo "=== backup=$DO_BACKUP | auto_delete=$DO_DELETE | skip_sync=$SKIP_SYNC | with_vanilla=${WITH_VANILLA:-0} | only=${ONLY_VARIANT:-none} ==="
+echo "=== restore=${DO_RESTORE:-1} | backup=$DO_BACKUP | auto_delete=$DO_DELETE | skip_sync=$SKIP_SYNC | with_vanilla=${WITH_VANILLA:-0} | only=${ONLY_VARIANT:-none} ==="
 echo "============================================================"
+
+# Stage 0: Auto-restore latest Drive backup if /mnt/build/src/.repo is absent
+if [ "${DO_RESTORE:-1}" = 1 ] && [ ! -d /mnt/build/src/.repo ] && [ -s "$HOME/.config/rclone/rclone.conf" ] && [ -s "$HOME/.restic-pass" ]; then
+  echo ">>> [0] Fresh /mnt/build detected — auto-restoring latest Drive backup..."
+  ensure_restic_rclone || fail "failed to install restic/rclone for auto-restore"
+  export RESTIC_REPOSITORY="$RESTIC_REPO"
+  export RESTIC_PASSWORD_FILE="$HOME/.restic-pass"
+  _snap=$(restic snapshots --tag doha --latest 1 --json 2>/dev/null     | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d[-1]["short_id"] if d else "")' 2>/dev/null || true)
+  if [ -n "$_snap" ]; then
+    echo ">>> [0] Restoring snapshot $_snap from $RESTIC_REPO..."
+    _rjson=""
+    restic restore --help 2>&1 | grep -q -- '--json' && _rjson="--json"
+    RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=12 -o rclone.args="serve restic --stdio --drive-chunk-size 64M --buffer-size 32M --tpslimit 14 --tpslimit-burst 20 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" restore "$_snap" --target / $_rjson 2>&1       | python3 -u -c '
+import json, sys, time
+def fmt_b(b):
+    b = float(b or 0)
+    for u in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if b < 1024 or u == "TiB":
+            return f"{b:.1f} {u}" if u != "B" else f"{int(b)} B"
+        b /= 1024.0
+last_t = 0.0
+for raw in sys.stdin:
+    s = raw.strip()
+    if not s: continue
+    if not s.startswith("{"): print(s, flush=True); continue
+    try: d = json.loads(s)
+    except Exception: print(s, flush=True); continue
+    mt = d.get("message_type")
+    if mt == "status":
+        now = time.monotonic()
+        pct = min(100.0, float(d.get("percent_done", 0.0)) * 100.0)
+        if (now - last_t) < 5.0 and pct < 100.0: continue
+        last_t = now
+        bd = fmt_b(d.get("bytes_restored", d.get("bytes_done", 0)))
+        tb = fmt_b(d.get("total_bytes", 0))
+        print(f"[restore {pct:5.1f}%] {bd} / {tb}", flush=True)
+    elif mt == "summary":
+        bd = fmt_b(d.get("bytes_restored", d.get("total_bytes", 0)))
+        print(f"[restore 100.0%] done · {bd}", flush=True)
+    elif mt == "error":
+        print(f"restic error: {d.get("error", d)}", flush=True)
+' || fail "auto-restore of snapshot $_snap failed"
+    echo ">>> [0] Auto-restore complete!"
+  else
+    echo ">>> [0] No existing Drive snapshot found — proceeding with clean repo sync."
+  fi
+fi
 if [ "${RESUME_MODE:-0}" != 1 ] && [ -z "${ONLY_VARIANT:-}" ]; then
   echo ">>> Fresh pipeline run: clearing stale /mnt/build/zips and ~/build.prop.*"
   rm -rf /mnt/build/zips/* "$HOME"/build.prop.* "$HOME"/stage.release.*.done 2>/dev/null || true
@@ -2786,97 +2868,66 @@ export TAG
 printf '%s\n' "$TAG" > "$HOME/pipeline.tag"
 echo ">>> Resolved completion release tag: $TAG (completed $(date -u))"
 
-# Publish GitHub Release + all branch OTA feeds
-REL_STAMP="$HOME/stage.release.${TAG}.done"
-if [ "${RESUME_MODE:-0}" = 1 ] && [ -f "$REL_STAMP" ]; then
-  echo ">>> [$idx/$TOTAL_STAGES] Resuming — Release & OTA already published ($TAG)"
-else
-  echo ">>> [$idx/$TOTAL_STAGES] Publishing GitHub Release ($TAG) + OTA feeds (${VARIANTS[*]})..."
-  token; run release 1 "$TAG" "$GHR" || fail "GitHub Release upload failed"
-  for ch in "${VARIANTS[@]}"; do
-    token; run ota 1 "$TAG" "$OTAR" "" "$GHR" "$ch" "$OTAB" || fail "$ch OTA update failed"
-  done
-  touch "$REL_STAMP"
-  echo ">>> Release & OTA feeds (${VARIANTS[*]}) published under $TAG!"
-fi
-shred -u "$HOME/.gh_token_master" 2>/dev/null || rm -f "$HOME/.gh_token_master"
-rm -f "$HOME/.gh_token"
-
-# Stage 4: Incremental Google Drive restic backup directly on VM
+# Kick off Stage 4 (Incremental Drive Backup) in parallel with Stage 3 (GitHub Release + OTA)
+# because Release only reads /mnt/build/zips while restic reads /mnt/build/src + ccache.
+BACKUP_PID=""
+BACKUP_LOG="$HOME/pipeline-backup.log"
 if [ "$DO_BACKUP" = 1 ]; then
-  echo ">>> [$((TOTAL_STAGES-1))/$TOTAL_STAGES] Running incremental Google Drive backup (restic)..."
-  if [ ! -x /usr/local/bin/restic ] || [ ! -x /usr/local/bin/rclone ]; then
-    sudo apt-get -o DPkg::Lock::Timeout=900 update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq curl bzip2 unzip || true
-    if [ ! -x /usr/local/bin/restic ]; then
-      _rurl=$(curl -fsSL https://api.github.com/repos/restic/restic/releases/latest         | grep -oE 'https://github\.com/restic/restic/releases/download/[^"]+linux_amd64\.bz2' | head -n1 || true)
-      if [ -n "$_rurl" ] && curl -fsSL "$_rurl" -o /tmp/restic.bz2 && bzip2 -df /tmp/restic.bz2; then
-        sudo install -m 755 /tmp/restic /usr/local/bin/restic && rm -f /tmp/restic
-      elif ! command -v restic >/dev/null; then
-        sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq restic || fail "failed to install restic"
-      fi
+  echo ">>> [$((TOTAL_STAGES-1))/$TOTAL_STAGES] Starting incremental Drive backup in parallel with Release/OTA..."
+  (
+    set -o pipefail
+    ensure_restic_rclone || exit 1
+    export RESTIC_REPOSITORY="$RESTIC_REPO"
+    export RESTIC_PASSWORD_FILE="$HOME/.restic-pass"
+    BUILD=/mnt/build
+    CACHE=$([ -b /dev/nvme0n2 ] && echo /mnt/cache || echo "$BUILD/cache")
+    case $RESTIC_REPOSITORY in
+      rclone:*) rclone mkdir "${RESTIC_REPOSITORY#rclone:}" || exit 1 ;;
+    esac
+    [ -d "$HOME/.cache/restic" ] && sudo chown -R "$(id -un):$(id -gn)" "$HOME/.cache/restic" 2>/dev/null || true
+    restic snapshots --no-lock >/dev/null 2>&1 || restic init || exit 1
+    excludes=()
+    if [ "${FULL_TREE:-1}" = 1 ]; then
+      paths=("$BUILD/src" "$CACHE/ccache")
+      excludes=(
+        --exclude "$BUILD/src/out/target/product/*/obj/PACKAGING"
+        --exclude "$BUILD/src/out/target/product/*/*.zip"
+        --exclude "$BUILD/src/out/target/product/*/*.img"
+        --exclude "$BUILD/src/out/target/product/*/*.md5sum"
+        --exclude "$BUILD/src/out/target/product/*/*.sha256sum"
+        --exclude "$BUILD/src/out/soong/.temp"
+        --exclude "$BUILD/src/out/siso.android-build.*"
+        --exclude "$BUILD/src/out/siso_trace.*"
+        --exclude "$BUILD/src/out/siso_metrics.*"
+        --exclude "$BUILD/src/out/siso_localexec.*"
+        --exclude "$BUILD/src/out/siso_explain.*"
+        --exclude "$BUILD/src/out/siso_output.*"
+        --exclude "$BUILD/src/out/verbose.log*"
+        --exclude "$BUILD/src/out/build.trace*"
+        --exclude "$BUILD/src/out/soong_metrics*"
+        --exclude "$BUILD/src/out/soong.log"
+        --exclude "$BUILD/src/out/target/product/*/system"
+        --exclude "$BUILD/src/out/target/product/*/vendor"
+        --exclude "$BUILD/src/out/target/product/*/product"
+        --exclude "$BUILD/src/out/target/product/*/system_ext"
+        --exclude "$BUILD/src/out/target/product/*/odm"
+        --exclude "$BUILD/src/out/target/product/*/recovery"
+        --exclude "$BUILD/src/out/target/product/*/ramdisk"
+        --exclude "$BUILD/src/out/target/product/*/root"
+        --exclude "$BUILD/src/out/target/product/*/installed-files*"
+        --exclude "$BUILD/src/out/dist"
+        --exclude "$BUILD/src/out/error.log"
+        --exclude "$BUILD/src/out/verbose.log.gz"
+      )
+      echo ">>> Backup mode: FULL_TREE=1 (src/ + pruned out/ + ccache)"
+    else
+      paths=("$BUILD/src/.repo" "$CACHE/ccache")
+      echo ">>> Backup mode: FULL_TREE=0 (.repo + ccache)"
     fi
-    if [ ! -x /usr/local/bin/rclone ]; then
-      rm -rf /tmp/rclone-dl && mkdir -p /tmp/rclone-dl
-      if curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone-dl/rclone.zip         && unzip -q -o /tmp/rclone-dl/rclone.zip -d /tmp/rclone-dl; then
-        sudo install -m 755 /tmp/rclone-dl/rclone-*-linux-amd64/rclone /usr/local/bin/rclone
-      elif ! command -v rclone >/dev/null; then
-        sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq rclone || fail "failed to install rclone"
-      fi
-      rm -rf /tmp/rclone-dl
-    fi
-    hash -r
-  fi
-  export RESTIC_REPOSITORY="$RESTIC_REPO"
-  export RESTIC_PASSWORD_FILE="$HOME/.restic-pass"
-  BUILD=/mnt/build
-  CACHE=$([ -b /dev/nvme0n2 ] && echo /mnt/cache || echo "$BUILD/cache")
-  case $RESTIC_REPOSITORY in
-    rclone:*) rclone mkdir "${RESTIC_REPOSITORY#rclone:}" || fail "rclone mkdir failed" ;;
-  esac
-  [ -d "$HOME/.cache/restic" ] && sudo chown -R "$(id -un):$(id -gn)" "$HOME/.cache/restic" 2>/dev/null || true
-  restic snapshots --no-lock >/dev/null 2>&1 || restic init || fail "restic init failed"
-  excludes=()
-  if [ "${FULL_TREE:-1}" = 1 ]; then
-    paths=("$BUILD/src" "$CACHE/ccache")
-    excludes=(
-      --exclude "$BUILD/src/out/target/product/*/obj/PACKAGING"
-      --exclude "$BUILD/src/out/target/product/*/*.zip"
-      --exclude "$BUILD/src/out/target/product/*/*.img"
-      --exclude "$BUILD/src/out/target/product/*/*.md5sum"
-      --exclude "$BUILD/src/out/target/product/*/*.sha256sum"
-      --exclude "$BUILD/src/out/soong/.temp"
-      --exclude "$BUILD/src/out/siso.android-build.*"
-      --exclude "$BUILD/src/out/siso_trace.*"
-      --exclude "$BUILD/src/out/siso_metrics.*"
-      --exclude "$BUILD/src/out/siso_localexec.*"
-      --exclude "$BUILD/src/out/siso_explain.*"
-      --exclude "$BUILD/src/out/siso_output.*"
-      --exclude "$BUILD/src/out/verbose.log*"
-      --exclude "$BUILD/src/out/build.trace*"
-      --exclude "$BUILD/src/out/soong_metrics*"
-      --exclude "$BUILD/src/out/soong.log"
-      --exclude "$BUILD/src/out/target/product/*/system"
-      --exclude "$BUILD/src/out/target/product/*/vendor"
-      --exclude "$BUILD/src/out/target/product/*/product"
-      --exclude "$BUILD/src/out/target/product/*/system_ext"
-      --exclude "$BUILD/src/out/target/product/*/odm"
-      --exclude "$BUILD/src/out/target/product/*/recovery"
-      --exclude "$BUILD/src/out/target/product/*/ramdisk"
-      --exclude "$BUILD/src/out/target/product/*/root"
-      --exclude "$BUILD/src/out/target/product/*/installed-files*"
-      --exclude "$BUILD/src/out/dist"
-      --exclude "$BUILD/src/out/error.log"
-      --exclude "$BUILD/src/out/verbose.log.gz"
-    )
-    echo ">>> Backup mode: FULL_TREE=1 (src/ + pruned out/ + ccache)"
-  else
-    paths=("$BUILD/src/.repo" "$CACHE/ccache")
-    echo ">>> Backup mode: FULL_TREE=0 (.repo + ccache)"
-  fi
-  RESTIC_PACK_OPT=""
-  restic --help 2>&1 | grep -q -- '--pack-size' && RESTIC_PACK_OPT="--pack-size 64"
-  RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=4 -o rclone.args="serve restic --stdio --drive-chunk-size 32M --buffer-size 16M --tpslimit 8 --tpslimit-burst 8 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" $RESTIC_PACK_OPT backup --json --tag doha --one-file-system "${excludes[@]}" "${paths[@]}" 2>&1 \
-    | python3 -u -c '
+    RESTIC_PACK_OPT=""
+    restic --help 2>&1 | grep -q -- '--pack-size' && RESTIC_PACK_OPT="--pack-size 64"
+    RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=8 -o rclone.args="serve restic --stdio --drive-chunk-size 64M --buffer-size 32M --tpslimit 10 --tpslimit-burst 12 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" $RESTIC_PACK_OPT backup --json --tag doha --one-file-system "${excludes[@]}" "${paths[@]}" 2>&1 \
+      | python3 -u -c '
 import json, sys, time
 def fmt_b(b):
     b = float(b or 0)
@@ -2920,16 +2971,42 @@ for raw in sys.stdin:
     elif mt == "error":
         err = d.get("error", d)
         print(f"restic error: {err}", flush=True)
-' || fail "restic backup failed"
-  restic forget --tag doha --keep-latest 2 >/dev/null 2>&1 || true
-  if [ "${PRUNE:-0}" = 1 ]; then
-    PRUNE_OPT=""
-    restic prune --help 2>&1 | grep -q -- '--max-unused' && PRUNE_OPT="--max-unused 20%"
-    restic -o rclone.connections=4 -o rclone.args="serve restic --stdio --drive-chunk-size 32M --buffer-size 16M --tpslimit 8 --tpslimit-burst 8 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" prune $PRUNE_OPT || echo "warning: restic prune returned non-zero"
-  fi
-  rclone copyto "$HOME/.restic-pass" "$PASS_REMOTE" 2>/dev/null || true
-  restic snapshots --tag doha --compact | tail -5
-  echo ">>> Incremental Drive backup complete!"
+' || exit 1
+    restic forget --tag doha --keep-latest 2 >/dev/null 2>&1 || true
+    if [ "${PRUNE:-0}" = 1 ]; then
+      PRUNE_OPT=""
+      restic prune --help 2>&1 | grep -q -- '--max-unused' && PRUNE_OPT="--max-unused 20%"
+      restic -o rclone.connections=8 -o rclone.args="serve restic --stdio --drive-chunk-size 64M --buffer-size 32M --tpslimit 10 --tpslimit-burst 12 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" prune $PRUNE_OPT || echo "warning: restic prune returned non-zero"
+    fi
+    rclone copyto "$HOME/.restic-pass" "$PASS_REMOTE" 2>/dev/null || true
+    restic snapshots --tag doha --compact | tail -5
+    echo ">>> Incremental Drive backup complete!"
+  ) >"$BACKUP_LOG" 2>&1 &
+  BACKUP_PID=$!
+fi
+
+# Publish GitHub Release + all branch OTA feeds (runs concurrently with Drive backup)
+REL_STAMP="$HOME/stage.release.${TAG}.done"
+if [ "${RESUME_MODE:-0}" = 1 ] && [ -f "$REL_STAMP" ]; then
+  echo ">>> [$idx/$TOTAL_STAGES] Resuming — Release & OTA already published ($TAG)"
+else
+  echo ">>> [$idx/$TOTAL_STAGES] Publishing GitHub Release ($TAG) + OTA feeds (${VARIANTS[*]})..."
+  token; run release 1 "$TAG" "$GHR" || { [ -n "$BACKUP_PID" ] && kill "$BACKUP_PID" 2>/dev/null || true; fail "GitHub Release upload failed"; }
+  for ch in "${VARIANTS[@]}"; do
+    token; run ota 1 "$TAG" "$OTAR" "" "$GHR" "$ch" "$OTAB" || { [ -n "$BACKUP_PID" ] && kill "$BACKUP_PID" 2>/dev/null || true; fail "$ch OTA update failed"; }
+  done
+  touch "$REL_STAMP"
+  echo ">>> Release & OTA feeds (${VARIANTS[*]}) published under $TAG!"
+fi
+shred -u "$HOME/.gh_token_master" 2>/dev/null || rm -f "$HOME/.gh_token_master"
+rm -f "$HOME/.gh_token"
+
+if [ -n "$BACKUP_PID" ]; then
+  echo ">>> Waiting for parallel Drive backup to finish..."
+  bk_rc=0
+  wait "$BACKUP_PID" || bk_rc=$?
+  cat "$BACKUP_LOG" 2>/dev/null || true
+  [ "$bk_rc" = 0 ] || fail "restic backup failed (exit $bk_rc)"
 else
   echo ">>> [$((TOTAL_STAGES-1))/$TOTAL_STAGES] Drive backup skipped (BACKUP=0)"
 fi
@@ -2952,7 +3029,7 @@ PIPELINE_SH
   gcloud_ compute scp --quiet "$tmpd/doha-remote.sh" "$VM:doha-remote.sh" >/dev/null
   gcloud_ compute scp --quiet "$tmpd/doha-pipeline.sh" "$VM:doha-pipeline.sh" >/dev/null
   printf '%s' "$tok" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.gh_token_master'
-  if [ "$DO_BACKUP" = 1 ]; then
+  if [ "$NEED_DRIVE" = 1 ]; then
     gcloud_ compute scp --quiet "$RCLONE_CONF" "$VM:.rclone.conf.tmp" >/dev/null
     gcloud_ compute ssh "$VM" --command 'mkdir -p ~/.config/rclone && mv ~/.rclone.conf.tmp ~/.config/rclone/rclone.conf && chmod 600 ~/.config/rclone/rclone.conf'
     if [ -n "${RESTIC_PASSWORD:-}" ]; then
