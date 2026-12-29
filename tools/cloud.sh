@@ -12,7 +12,7 @@
 #   finish    wait for the build, verify, release, update OTA, then delete
 #   auto-finish              build both variants, then publish them together in one
 #                            release; runs on the VM, nothing to babysit, no delete
-#   att|logs|state|stop|ssh|delete
+#   att|logs|state|stop|ssh|pause|resume|delete
 #   fetch                    copy zips/ into $OUT and retry until every file's
 #                            size matches the VM (scp truncates big files and
 #                            still exits 0)
@@ -2199,6 +2199,12 @@ EOS
         sleep 3; tmux ls
         echo "started in tmux '$SESSION'; log: $LOG" ;;
 
+resume) ensure_swap
+        echo ">>> NVMe preserved & remounted at $BUILD:"
+        df -h "$BUILD"
+        [ -d "$BUILD/src" ] && echo ">>> source tree intact: $BUILD/src" || true
+        [ -d "$BUILD/zips" ] && ls -lh "$BUILD/zips" 2>/dev/null || true ;;
+
 state)  [ -f "$EXIT" ] && echo "finished exit=$(cat "$EXIT")" || echo "no exit file yet"
         tmux ls 2>/dev/null || echo "no tmux session"
         tail -n 3 "$LOG" 2>/dev/null || true ;;
@@ -2730,6 +2736,45 @@ fetch)
     shift
     exec python3 "$ROOT/tools/studio.py" --gh-fetch "$@"
   fi ;;
+pause)
+  status=$(instance_status)
+  [ "$status" != MISSING ] || die "VM $NAME does not exist in $ZONE"
+  if [ "$status" = TERMINATED ] || [ "$status" = STOPPED ]; then
+    echo "VM $NAME is already paused ($status)."
+    exit 0
+  fi
+  guard_vm_idle pause
+  ssh_mux_close
+  echo ">>> Pausing $NAME (preserving Local NVMe SSD; vCPU/RAM billing -> \$0/hr)..."
+  gcloud compute instances stop "$NAME" --project "$PROJECT" --zone "$ZONE"     --discard-local-ssd=false --quiet
+  rm -f "${VM_CACHE_FILE:-$HOME/.cache/doha-vm-cache}" 2>/dev/null || true
+  echo ">>> Paused $NAME. Local NVMe kept (~\$0.04/hr); 30m idle auto-delete is paused while off."
+  echo ">>> Run 'Resume VM' when ready to rebuild, or 'Delete VM' when done testing." ;;
+
+resume)
+  status=$(instance_status)
+  [ "$status" != MISSING ] || die "VM $NAME does not exist in $ZONE (use Create VM first)"
+  ssh_mux_close
+  rm -f "${VM_CACHE_FILE:-$HOME/.cache/doha-vm-cache}" 2>/dev/null || true
+  if [ "$status" != RUNNING ]; then
+    echo ">>> Starting paused VM $NAME in $ZONE..."
+    gcloud compute instances start "$NAME" --project "$PROJECT" --zone "$ZONE" --quiet
+    echo ">>> Waiting for SSH on $NAME..."
+    _ok=0
+    for _i in $(seq 1 24); do
+      if gcloud_ compute ssh "$VM" --command true >/dev/null 2>&1; then
+        _ok=1; break
+      fi
+      sleep 5
+    done
+    [ "$_ok" = 1 ] || die "timed out waiting for SSH on $NAME after start"
+  else
+    echo ">>> VM $NAME is already RUNNING; verifying NVMe mount & idle guard..."
+  fi
+  remote_exec resume
+  install_idle_guard || true
+  echo ">>> VM $NAME is ready and 30m idle auto-delete watchdog is active." ;;
+
 delete) delete_instance ;;
 pipeline)
   # 100% unattended VM-side full pipeline in tmux 'pipeline':
