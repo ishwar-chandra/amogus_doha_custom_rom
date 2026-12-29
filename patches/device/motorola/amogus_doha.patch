@@ -380,13 +380,16 @@ diff --git a/sepolicy/vendor/doha_fixes.te b/sepolicy/vendor/doha_fixes.te
 new file mode 100644
 --- /dev/null
 +++ b/sepolicy/vendor/doha_fixes.te
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,35 @@
 +# Health HAL reading SoC name prop on trinket.
 +get_prop(hal_health_default, vendor_soc_name_prop)
 +
 +# vendor_moto_init_shell (modprobe cmdline read + FT8719 touch firmware props).
 +allow vendor_moto_init_shell proc_cmdline:file r_file_perms;
 +set_prop(vendor_moto_init_shell, vendor_hw_touch_prop)
++
++# Allow vendor_netmgrd to set vendor.net.qmi.rev_ip_info cleanly (fixes 8x denials).
++set_prop(vendor_netmgrd, vendor_net_qmi_prop)
 +
 +# Silence harmless quota/stat probes on read-only vendor/modem partitions.
 +dontaudit installd { firmware_file bt_firmware_file vendor_fsg_file }:filesystem quotaget;
@@ -409,18 +412,24 @@ new file mode 100644
 +
 +# Silence harmless Bluetooth HAL ssrdump directory getattr probe.
 +dontaudit hal_bluetooth_default vendor_ramdump_vendor_data_file:dir getattr;
++
++# Silence harmless boot probes: e2fsck on modem partitions and early vendor_modprobe setprop.
++dontaudit fsck vendor_modem_block_device:blk_file { read write };
++dontaudit vendor_modprobe property_socket:sock_file write;
 diff --git a/sepolicy/vendor/property.te b/sepolicy/vendor/property.te
 new file mode 100644
 --- /dev/null
 +++ b/sepolicy/vendor/property.te
-@@ -0,0 +1,1 @@
+@@ -0,0 +1,2 @@
 +vendor_restricted_prop(vendor_hw_touch_prop)
++vendor_restricted_prop(vendor_net_qmi_prop)
 diff --git a/sepolicy/vendor/property_contexts b/sepolicy/vendor/property_contexts
 new file mode 100644
 --- /dev/null
 +++ b/sepolicy/vendor/property_contexts
-@@ -0,0 +1,1 @@
+@@ -0,0 +1,2 @@
 +vendor.hw.touch. u:object_r:vendor_hw_touch_prop:s0
++vendor.net.qmi. u:object_r:vendor_net_qmi_prop:s0
 diff --git a/dolby/DaxUI.apk b/dolby/DaxUI.apk
 new file mode 100644
 index 0000000000000000000000000000000000000000..c0ec1038ed4590837cf73acdc1c1e5a832697f87

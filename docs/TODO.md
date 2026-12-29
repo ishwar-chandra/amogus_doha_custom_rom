@@ -4,7 +4,7 @@ Historical completed items live in [`CHANGELOG.md`](../CHANGELOG.md) and git his
 
 ## Immediate (Next EROFS Build & On-Device Verification)
 - [ ] Run first rebuild on `crdroid-build` without `SKIP_SYNC=1` (so `repo` switches `kernel/motorola/msm-4.14` from `beta` to `erofs`) and with `FORCE_INSTALLCLEAN=1` in `build.sh` so stale non-core NikGapps APKs are purged from `out/` and `debloat` compiles cleanly (`vanilla` is disabled by default unless `WITH_VANILLA=1`).
-- [ ] Debug Widevine L1 TA load failure (`2026-12-28` bugreport: still L3 — `trusted_app_loader: BAD_INPUT_ERROR(1) at ReadFileToBuf : 283` ×5, `QCOM-OEMCrypto: TA Result : 10`; zero SELinux denials — check `/vendor/firmware_mnt/image/widevine*` filename & DAC permissions on-device).
+- [ ] Widevine L1 (`2026-12-29` bugreport): `7123a83` fixed QSEECom TA load (`widevine` now loads cleanly), but v16.3 `liboemcrypto.so` fails `trusted_app_get_api_version` (`TA Result: 2147483647`, `OEMCryptoResult: 25`) on unlocked `doha`'s Android 10 TZ app — L3 fallback expected unless stock-matched Android 10 `liboemcrypto.so` works.
 - [ ] Confirm 4K EROFS `pcluster` + 2.5 GiB LZ4 ZRAM + LMKD PSI (`70 ms`) + SF client composition cache + USAP pool resolve `kswapd0` thrashing and UI lag.
 - [ ] Verify `d472330` & `1861272` on-device: zero `TetherScreen` `SubSettings` ANRs, sensors loading directly from `/vendor/etc/sensors/config/`, and zero `mediacodeclist_generator` / `fsck` denials.
 
@@ -34,3 +34,5 @@ Historical completed items live in [`CHANGELOG.md`](../CHANGELOG.md) and git his
 - [x] **`crDroidSettings` `PreferenceAvailability` hardening & 17.0 rebase**: Rebased `StatusBar.java` onto upstream 17.0 (`SIGNAL_ICONS`), switched `isTargetInstalled()` to verify `resolveActivity()` (preventing `ThemeStore` `ActivityNotFoundException` crashes), and removed hidden prefs from their `PreferenceGroup`.
 - [x] **`Seedvault`/`Etar` `DEBLOAT=1` gating**: Moved `Seedvault` and `Etar` inside `ifneq ($(DEBLOAT_BUILD),1)` in `patches/vendor/lineage.patch` (`config/common_mobile_full.mk`).
 - [x] **`hal_bluetooth_default` `/data/vendor/ssrdump` denial (3×)**: Added `dontaudit hal_bluetooth_default vendor_ramdump_vendor_data_file:dir getattr;` in `patches/device/motorola/amogus_doha.patch` (`sepolicy/vendor/doha_fixes.te`).
+- [x] **`LockScreen` tab 7× NPE crash (`fe3d8cc`)**: Kept hidden prefs in `PreferenceGroup` (`setVisible(false)` only) inside `PreferenceAvailability.prune()` so `LockScreen.onCreate:94` never passes `null` to `removePreference()`.
+- [x] **2026-12-29 bugreport SELinux & Play Integrity cleanup**: Allowed `vendor_netmgrd` `vendor.net.qmi.*` (`8×` denials), silenced `fsck` `vendor_modem_block_device` (`5×`), `vendor_modprobe` `property_socket` (`1×`), and `system_app` `privapp_data_file` (`2×`); upgraded `tools/device.sh integrity` to enforce `!` cert-gen mode on GMS/Vending/GSF and warn on ECDSA-only keyboxes.

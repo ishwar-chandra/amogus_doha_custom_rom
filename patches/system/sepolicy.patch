@@ -35,3 +35,10 @@ new file mode 100644
 @@ -0,0 +1,2 @@
 +# Silence harmless fsck.f2fs sysfs getattr probe on 4.14.
 +dontaudit fsck sysfs:file getattr;
+diff --git a/private/system_app_doha.te b/private/system_app_doha.te
+new file mode 100644
+--- /dev/null
++++ b/private/system_app_doha.te
+@@ -0,0 +1,2 @@
++# Silence benign Settings app-info search probe on privapp_data_file (GMS).
++dontaudit system_app privapp_data_file:dir search;

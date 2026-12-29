@@ -1421,9 +1421,9 @@ NEEDED_PROMPT_KEY=spoof_trickystore_needed_prompt
 ATTEST_STATE_KEY=spoof_trickystore_attest_state
 KA_PKG=io.github.vvb2060.keyattestation
 DEFAULT_TARGETS="android
-com.android.vending
-com.google.android.gsf
-com.google.android.gms"
+com.android.vending!
+com.google.android.gsf!
+com.google.android.gms!"
 LEGACY_TARGETS="android
 com.android.vending
 com.google.android.gsf"
@@ -1485,16 +1485,22 @@ target_present() {
 # Appends whichever defaults are absent. Existing lines, order and mode suffixes are kept;
 # the literal `null` sentinel is never carried into a written list.
 merge_default_targets() {
-    local merged pkg
+    local merged entry pkg
     merged=$(clean_list "$1" | grep -vx -- 'null' || true)
-    while IFS= read -r pkg; do
-        [ -n "$pkg" ] || continue
+    # On doha, hardware Keymaster cannot mint an attestation leaf cert (-10003),
+    # so bare GMS/Vending/GSF entries fail with keystore2 "No leaf certificate provided".
+    # Upgrade bare entries to '!' (software cert-gen) while preserving explicit user modes.
+    merged=$(printf '%s
+' "$merged" | sed -E 's/^(com\.google\.android\.gms|com\.android\.vending|com\.google\.android\.gsf)$/\1!/')
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        pkg=${entry%[?!-]}
         if ! target_present "$merged" "$pkg"; then
             if [ -n "$merged" ]; then
                 merged="$merged
-$pkg"
+$entry"
             else
-                merged=$pkg
+                merged=$entry
             fi
         fi
     done <<<"$DEFAULT_TARGETS"
@@ -1559,6 +1565,12 @@ validate_keybox_xml() {
     if command -v python3 >/dev/null 2>&1; then
         python3 -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])' "$xml" \
             || die "$label is not well-formed XML"
+    fi
+    if ! grep -qi 'algorithm="rsa"' "$xml"; then
+        printf 'warning: %s has no RSA keypair (ECDSA-only keyboxes fail RSA attestation checks)\n' "$label" >&2
+    fi
+    if ! grep -qi 'algorithm="ecdsa"' "$xml"; then
+        printf 'warning: %s has no ECDSA keypair (RSA-only keyboxes fail ECDSA attestation checks)\n' "$label" >&2
     fi
 }
 
