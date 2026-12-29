@@ -43,6 +43,7 @@
 [/SPOILER]
 
 [SIZE=4][B]Downloads[/B][/SIZE]
+[URL='https://github.com/ishwar-chandra/amogus_doha_custom_rom/releases/latest'][B]→ GitHub Releases (Always Latest)[/B][/URL]
 [LIST]
 [*][B]Debloat (Recommended):[/B] [ICODE]crDroid-doha-YYYYMMDD-erofs-debloat.zip[/ICODE] — EROFS + Core NikGapps baked in, unused extras removed.
 [*][B]Vanilla (Optional):[/B] [ICODE]crDroid-doha-YYYYMMDD-erofs-vanilla.zip[/ICODE] — EROFS + full crDroid, [B]no GApps[/B] (use microG if needed).
