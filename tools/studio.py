@@ -2223,8 +2223,27 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         {
             "type": "ACTION",
             "cat": "BUILD",
+            "label": "Sync Repo (Manual)",
+            "desc": "Pulls latest pushed manifest on the VM and runs a manual 'repo sync' (with 429 fallback & clang/siso self-heal) in tmux 'doha' without starting a compile.",
+            "tip": "Starts sync in tmux 'doha' and streams live ~/build.log output in the right pane. Use 'Stop Build' to abort.",
+            "cmd": fmt_cmd(["tools/cloud.sh", "sync"], {k: v for k, v in b_env.items() if k in ("SYNC_JOBS", "REPO_DEPTH")}),
+            "danger": False,
+            "inline": True,
+            "fn": lambda: streamer.start(
+                "Manual Repo Sync",
+                ["tools/cloud.sh", "sync"],
+                extra_env={k: v for k, v in b_env.items() if k in ("SYNC_JOBS", "REPO_DEPTH")},
+                on_complete=lambda rc: (
+                    streamer.start("Repo Sync Logs", ["tools/cloud.sh", "logs", "--full"], raw_mode=True, is_build_log=False)
+                    if rc == 0 else None
+                ),
+            ),
+        },
+        {
+            "type": "ACTION",
+            "cat": "BUILD",
             "label": "Start Build",
-            "desc": "Pulls latest pushed commits on the VM, syncs sources, applies all 33 patches, and launches crDroid build in tmux 'doha'.",
+            "desc": "Pulls latest pushed commits on the VM, syncs sources, applies all 34 patches, and launches crDroid build in tmux 'doha'.",
             "warn": "REUSE TIP: Builds VARIANT=user and saves ~/build.prop.<variant>. When done, run 'Resume Pipeline' (NOT fresh Full Pipeline) so Stage 1 is reused in seconds.",
             "warn_level": "caution",
             "tip": "Streams launch output directly in the right pane without switching screens.",

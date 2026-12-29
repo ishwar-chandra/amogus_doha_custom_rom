@@ -32,6 +32,7 @@
 #   DEV_BUILD=1   skip dexpreopt/R8 and trim debug info for faster
 #                 iteration; the zip gets a -dev suffix and must not ship
 #   SKIP_SYNC=1   don't run repo init or repo sync
+#   SYNC_ONLY=1   run repo init/sync (plus clang/siso self-heal) and exit without building
 #   VARIANT       build variant: userdebug (default), user or eng.
 #                 crDroid sets PRODUCT_NOT_DEBUGGABLE_IN_USERDEBUG, so both
 #                 userdebug and user report ro.build.type=user and
@@ -272,6 +273,11 @@ if [ ! -x prebuilts/siso/linux-x86/siso ]; then
          .repo/project-objects/platform/prebuilts/siso.git
   repo sync -c -j"$SYNC_JOBS" --retry-fetches=5 --force-sync --force-checkout --no-tags --no-clone-bundle \
     prebuilts/siso
+fi
+
+if [ "${SYNC_ONLY:-0}" = 1 ]; then
+  echo "build.sh: SYNC_ONLY=1 — repo sync complete; skipping patches and build"
+  exit 0
 fi
 
 # The tree object of a project's working tree, including untracked files, so

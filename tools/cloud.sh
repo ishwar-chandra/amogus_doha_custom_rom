@@ -6,6 +6,7 @@
 # Local commands (they drive gcloud/ssh; the work happens on the VM):
 #   create    the instance: MACHINE + two 375 GB local NVMe
 #   setup     build deps in the VM, clone the recipe
+#   sync      manually sync sources in tmux 'doha' (no compile)
 #   build     start the build in a tmux session (sync, then compile)
 #   gh-check  preflight the GitHub token -- run this before a build
 #   finish    wait for the build, verify, release, update OTA, then delete
@@ -2095,6 +2096,7 @@ build)
         CHANNEL=${2:-}
         SKIP_SYNC_BUILD=${3:-${SKIP_SYNC:-0}}
         BUILD_TARGET_BUILD=${4:-${BUILD_TARGET:-bacon}}
+        SYNC_ONLY_BUILD=${5:-${SYNC_ONLY:-0}}
         [ -n "$CHANNEL" ] || {
           if [ "$DEBLOAT_BUILD" = 0 ]; then CHANNEL=vanilla; else CHANNEL=debloat; fi
         }
@@ -2171,7 +2173,7 @@ fi
 cd "$BUILD/manifest" || exit 90
 rm -f "$HOME/build.exit"
 ./build.sh "$BUILD/src"; code=$?
-if [ "$code" = 0 ] && [ "${VARIANT:-user}" = "user" ]; then
+if [ "$code" = 0 ] && [ "${SYNC_ONLY:-0}" != 1 ] && [ "${VARIANT:-user}" = "user" ]; then
   _ch=${OTA_CHANNEL:-$([ "${DEBLOAT:-1}" = 0 ] && echo vanilla || echo debloat)}
   for _bp in "$BUILD/src/out/target/product/amogus_doha/system/build.prop" \
              "$BUILD/src/out/target/product/amogus_doha/obj/ETC/system_build_prop_intermediates/build.prop"; do
@@ -2193,7 +2195,7 @@ EOS
         adb_env=
         [ "$ADB_KEY_BUILD" = 1 ] && adb_env="ADB_KEY='$HOME/adbkey.pub' "
         tmux new-session -d -s "$SESSION" \
-          "$adb_env DOHA_LOCK_HELD='${DOHA_LOCK_HELD:-0}' SKIP_SYNC='$SKIP_SYNC_BUILD' BUILD_TARGET='$BUILD_TARGET_BUILD' VARIANT='$VARIANT' DEBLOAT='$DEBLOAT_BUILD' WITH_GAPPS='$WITH_GAPPS_BUILD' OTA_CHANNEL='$CHANNEL' SYNC_JOBS='$SYNC_JOBS' JOBS='$JOBS_BUILD' REPO_DEPTH='$REPO_DEPTH' '$HOME/run-build.sh' 2>&1 | tee '$LOG'"
+          "$adb_env DOHA_LOCK_HELD='${DOHA_LOCK_HELD:-0}' SKIP_SYNC='$SKIP_SYNC_BUILD' SYNC_ONLY='$SYNC_ONLY_BUILD' BUILD_TARGET='$BUILD_TARGET_BUILD' VARIANT='$VARIANT' DEBLOAT='$DEBLOAT_BUILD' WITH_GAPPS='$WITH_GAPPS_BUILD' OTA_CHANNEL='$CHANNEL' SYNC_JOBS='$SYNC_JOBS' JOBS='$JOBS_BUILD' REPO_DEPTH='$REPO_DEPTH' '$HOME/run-build.sh' 2>&1 | tee '$LOG'"
         sleep 3; tmux ls
         echo "started in tmux '$SESSION'; log: $LOG" ;;
 
@@ -2331,7 +2333,7 @@ REMOTE
 # create/delete never log in (and create is the first call on a fresh VM, so
 # there is no metadata to read yet); everything that talks to the VM does.
 case "${1:-}" in
-  setup|build|state|stop|verify|release|ota|att|logs|ssh|ssh-warm|finish|auto-finish|delete|pipeline|pipeline-logs|pipeline-stop)
+  setup|sync|build|state|stop|verify|release|ota|att|logs|ssh|ssh-warm|finish|auto-finish|delete|pipeline|pipeline-logs|pipeline-stop)
     resolve_instance; resolve_vuser ;;
   fetch)
     [ "${FROM_VM:-0}" = 1 ] && { resolve_instance; resolve_vuser; } || true ;;
@@ -2572,6 +2574,17 @@ finish)
     echo "backup complete"
   fi
   [ "${NO_DELETE:-0}" = 1 ] && echo "NO_DELETE=1: $NAME left running" || delete_instance ;;
+
+sync)
+  guard_vm_idle sync
+  if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+    echo "WARN: $ROOT has uncommitted changes; the VM syncs origin/$BRANCH only" >&2
+  fi
+  if [ -n "$(git -C "$ROOT" log --oneline "origin/$BRANCH..HEAD" 2>/dev/null)" ]; then
+    echo "WARN: local commits are not pushed to origin/$BRANCH; the VM will not see them" >&2
+  fi
+  install_idle_guard || true
+  remote_exec build 0 "$(ota_channel)" 0 "${BUILD_TARGET:-bacon}" 1 ;;
 
 build)
   guard_vm_idle build
