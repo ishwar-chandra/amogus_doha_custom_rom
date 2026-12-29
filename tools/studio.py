@@ -1008,29 +1008,27 @@ class LogStreamer:
                 should_cb_ok = False
                 should_cb_fail = False
                 with self._lock:
-                    if self._gen != gen:
-                        # A newer command has already superseded this generation; do not touch its state!
-                        return
-                    if self._proc is p:
-                        self._proc = None
-                    self.rc = rc
-                    self.running = False
-                    self.stopped = was_stopped
-                    self.ended_at = time.monotonic()
-                    self.active_action = ""
-                    if rc == 0 and not was_stopped and self.progress_pct is not None:
-                        self.progress_pct = 100.0
-                    _dur = max(0.0, self.ended_at - self.started_at) if self.started_at else 0.0
-                    self._append_locked("")
-                    if was_stopped:
-                        self._append_locked(f"─── ■ STOPPED: {self.title} cancelled after {fmt_elapsed(_dur)} ───")
-                    elif rc == 0:
-                        self._append_locked(f"─── ✔ DONE: {self.title} completed (exit 0) in {fmt_elapsed(_dur)} ───")
-                        should_cb_ok = on_success is not None
-                    else:
-                        self._append_locked(f"─── ✖ FAILED: {self.title} exited with code {rc} after {fmt_elapsed(_dur)} ───")
-                        should_cb_fail = on_failure is not None
-                    self._ver += 1
+                    if self._gen == gen:
+                        if self._proc is p:
+                            self._proc = None
+                        self.rc = rc
+                        self.running = False
+                        self.stopped = was_stopped
+                        self.ended_at = time.monotonic()
+                        self.active_action = ""
+                        if rc == 0 and not was_stopped and self.progress_pct is not None:
+                            self.progress_pct = 100.0
+                        _dur = max(0.0, self.ended_at - self.started_at) if self.started_at else 0.0
+                        self._append_locked("")
+                        if was_stopped:
+                            self._append_locked(f"─── ■ STOPPED: {self.title} cancelled after {fmt_elapsed(_dur)} ───")
+                        elif rc == 0:
+                            self._append_locked(f"─── ✔ DONE: {self.title} completed (exit 0) in {fmt_elapsed(_dur)} ───")
+                            should_cb_ok = on_success is not None
+                        else:
+                            self._append_locked(f"─── ✖ FAILED: {self.title} exited with code {rc} after {fmt_elapsed(_dur)} ───")
+                            should_cb_fail = on_failure is not None
+                        self._ver += 1
 
                 # Invoke callbacks AFTER finalizing this generation so chained streamer.start()
                 # (e.g. Full Pipeline -> Pipeline Logs) starts a fresh generation cleanly.
