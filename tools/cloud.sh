@@ -2970,7 +2970,8 @@ for raw in sys.stdin:
         bd = fmt_b(d.get("bytes_restored", d.get("total_bytes", 0)))
         print(f"[restore 100.0%] done · {bd}", flush=True)
     elif mt == "error":
-        print(f"restic error: {d.get("error", d)}", flush=True)
+        err = d.get("error", d)
+        print(f"restic error: {err}", flush=True)
 ' || fail "auto-restore of snapshot $_snap failed"
     echo ">>> [0] Auto-restore complete!"
   else
