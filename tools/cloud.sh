@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build amogus_doha on a Google Cloud VM and publish the result as a GitHub
-# release. No Google Drive backup: the VM is disposable and every shipped
-# artifact is copied to the GitHub release (and the OTA feed) before deletion.
+# release. The VM is disposable (optional Google Drive restic cache is supported)
+# and every shipped artifact is copied to the GitHub release and OTA feed before deletion.
 #
 # Local commands (they drive gcloud/ssh; the work happens on the VM):
 #   create    the instance: MACHINE + two 375 GB local NVMe
@@ -42,7 +42,7 @@
 #                 build.exit, build.channel, the tmux socket and the gh
 #                 token all live in its $HOME (default: the account `setup`
 #                 recorded in instance metadata, else $USER)
-#   MACHINE       compile machine      (default: n2-custom-12-49152)
+#   MACHINE       compile machine      (default: n2-custom-10-49152)
 #   SYNC_MACHINE  separate sync box    (default: MACHINE)
 #   DISK, DISK_TYPE                    boot disk (default: 50GB pd-standard)
 #   SSD_COUNT     local NVMe count     (default: 1; 0/1/2/4/8/16/24)
@@ -3258,7 +3258,7 @@ pipeline-logs)
 
 build-both)
   export RELEASE=1 VARIANT=user
-  export MACHINE=${MACHINE:-n2-custom-12-49152}
+  export MACHINE=${MACHINE:-n2-custom-10-49152}
   export TAG=${TAG:-$(default_tag)}
   echo "VM: $NAME | tag: $TAG | machine: $MACHINE"
   if [ "$(instance_status)" = RUNNING ]; then

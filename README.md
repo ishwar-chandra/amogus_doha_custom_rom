@@ -2,14 +2,14 @@
 
 Unofficial **crDroid 13.2 (Android 17)** build kit for the **Motorola Moto G8 Plus** (`doha`, XT2019-1/2, Snapdragon 665 / SM6125 `trinket`, 4 GB RAM / 3.5 GB usable, eMMC 5.1), maintained by **Ishwar Chandra** ([@ishwar-chandra](https://github.com/ishwar-chandra)).
 
-The device tree and vendor blobs come from the community `doha` port (Aldair402 / moto-common). This repo holds the pinned manifest, the 33-patch set that makes it build, boot, and run smoothly on Android 17 + kernel `4.14.357-openela+`, the in-repo OTA feeds (`debloat`, `vanilla`, `test`), and the interactive TUI + GCP/device automation tooling.
+The device tree and vendor blobs come from the community `doha` port (Aldair402 / moto-common). This repo holds the pinned manifest, the 34-patch set that makes it build, boot, and run smoothly on Android 17 + kernel `4.14.357-openela+`, the in-repo OTA feeds (`debloat`, `vanilla`, `test`), and the interactive TUI + GCP/device automation tooling.
 
 ## Repository layout
 
 | Path | Purpose |
 | --- | --- |
 | `default.xml`, `snippets/` | crDroid 17.0 manifest + pinned `doha` projects (`snippets/doha.xml`, kernel pinned to `erofs`) + crDroid overrides (`snippets/crdroid.xml`) |
-| `patches/` | 33 project patches (`patches/<project path>.patch`) applied automatically by `build.sh` |
+| `patches/` | 34 project patches (`patches/<project path>.patch`) applied automatically by `build.sh` |
 | `build.sh` | Syncs sources (`--jobs-network` / `--jobs-checkout` split with 429 fallback), extracts Core-only NikGapps, applies patches, manages `80G` `ccache`, and builds the ROM (`BUILD_TARGET=bacon\|bootimage\|systemimage\|vendorimage`) |
 | `tools/studio.py` | Interactive multi-color TUI + embedded CLI utilities (`--gh-fetch`, `--stock-fw`, `--check-patches`, `--logfmt`, `--bugreport`, `--extract-nikgapps`) |
 | `tools/cloud.sh` | GCP VM lifecycle with 3-layer idle-billing protection (`HOURS=10`, fail-delete grace + log upload, 30m idle cron watchdog), unattended VM-side `tmux` `pipeline`, GitHub Releases fetch/publish, OTA, and Google Drive `restic` backup/restore |
