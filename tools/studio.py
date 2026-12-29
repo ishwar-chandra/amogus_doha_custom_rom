@@ -2233,9 +2233,8 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
                 "Manual Repo Sync",
                 ["tools/cloud.sh", "sync"],
                 extra_env={k: v for k, v in b_env.items() if k in ("SYNC_JOBS", "REPO_DEPTH")},
-                on_complete=lambda rc: (
-                    streamer.start("Repo Sync Logs", ["tools/cloud.sh", "logs", "--full"], raw_mode=True, is_build_log=False)
-                    if rc == 0 else None
+                on_success=lambda: streamer.start(
+                    "Repo Sync Logs", ["tools/cloud.sh", "logs", "--full"], raw_mode=True, is_build_log=False
                 ),
             ),
         },
@@ -2375,7 +2374,8 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "fn": lambda: streamer.start(
                 "Pause VM (Keep NVMe)",
                 ["tools/cloud.sh", "pause"],
-                on_complete=lambda _rc: st.refresh_health(),
+                on_success=lambda: st.refresh_health(),
+                on_failure=lambda: st.refresh_health(),
             ),
         },
         {
@@ -2390,7 +2390,8 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "fn": lambda: streamer.start(
                 "Resume GCP VM",
                 ["tools/cloud.sh", "resume"],
-                on_complete=lambda _rc: st.refresh_health(),
+                on_success=lambda: st.refresh_health(),
+                on_failure=lambda: st.refresh_health(),
             ),
         },
         {
