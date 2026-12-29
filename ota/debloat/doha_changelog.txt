@@ -6,5 +6,7 @@ BUG FIXES
 • crDroidSettings: Keep hidden prefs in tree to prevent LockScreen NPE crash
 
 FEATURES & IMPROVEMENTS
+• Device & Performance: Port mbn_fallback from lineage-24.0 with XT2019-2 super.mbn support
+• Extract bootanim stamper, pin kernel SHA, sync docs/defaults, add LICENSE
 • Gcam: full DSLR-calibrated AGC 9.6 config for Moto G8 Plus (doha)
 • Doha: remove baked BigKaka GCam and restore stock Lineage Aperture camera
