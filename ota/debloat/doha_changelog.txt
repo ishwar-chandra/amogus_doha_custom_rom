@@ -1,16 +1,10 @@
-crDroid 13.2 (Android 17) · 2026-12-28 · erofs
+crDroid 13.2 (Android 17) · 2026-12-29 · erofs
 Security patch: 2026-12-01
 
-PERFORMANCE & RESPONSIVENESS
-• Device & Performance: Disable GPU blur, cap ART madvise, tighten lmkd swap ceiling, tune eMMC writeback & AOT TeleService
-
 BUG FIXES
-• keystore: Use non-blocking check_interface for trickystore_cert_processor to prevent permanent boot-race lockout
-• Widevine / DRM: Force QSEECom backend in liboemcrypto for Widevine L1 on doha
-• Camera (DohaGCam): Install extracted DohaGCam .so libs via BUILD_PREBUILT instead of PRODUCT_COPY_FILES
-• Patches: Preserve sepolicy/private/hwservice_contexts in common.patch
-• USB: Skip missing usb_limit_sink_enable probe on 4.14 qpnp-smb5
-• Camera (DohaGCam), crDroid Settings, Debloat, SELinux: Fix DohaGCam NPE, harden PreferenceAvailability, gate Seedvault, silence BT ssrdump
+• SELinux, integrity: Resolve 2026-12-29 bugreport denials and enforce TrickyStore cert-gen mode
+• crDroidSettings: Keep hidden prefs in tree to prevent LockScreen NPE crash
 
 FEATURES & IMPROVEMENTS
+• Gcam: full DSLR-calibrated AGC 9.6 config for Moto G8 Plus (doha)
 • Doha: remove baked BigKaka GCam and restore stock Lineage Aperture camera
