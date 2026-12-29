@@ -593,6 +593,10 @@ resolve_instance() {
   local rows n
   rows=$(_discover_instances_json 'labels.doha-build=1 AND status=RUNNING')
   [ -n "$rows" ] || rows=$(_discover_instances_json 'status=RUNNING')
+  if [ -z "$rows" ] && [ "${ALLOW_STOPPED:-0}" = 1 ]; then
+    rows=$(_discover_instances_json 'labels.doha-build=1')
+    [ -n "$rows" ] || rows=$(_discover_instances_json 'status=TERMINATED')
+  fi
   n=$(printf '%s\n' "$rows" | sed '/^$/d' | wc -l)
   case $n in
     0) echo "no running instance in $PROJECT; set NAME or create one" >&2; exit 1 ;;
@@ -2339,8 +2343,10 @@ REMOTE
 # create/delete never log in (and create is the first call on a fresh VM, so
 # there is no metadata to read yet); everything that talks to the VM does.
 case "${1:-}" in
-  setup|sync|build|state|stop|verify|release|ota|att|logs|ssh|ssh-warm|finish|auto-finish|delete|pipeline|pipeline-logs|pipeline-stop)
+  setup|sync|build|state|stop|verify|release|ota|att|logs|ssh|ssh-warm|finish|auto-finish|pause|delete|pipeline|pipeline-logs|pipeline-stop)
     resolve_instance; resolve_vuser ;;
+  resume)
+    ALLOW_STOPPED=1 resolve_instance; resolve_vuser ;;
   fetch)
     [ "${FROM_VM:-0}" = 1 ] && { resolve_instance; resolve_vuser; } || true ;;
   create|build-both|validate|backup-auth|rclone-status|backup|restore|backup-status|backup-watch|backup-reset|-h|--help|help|'')
@@ -2747,7 +2753,7 @@ pause)
   ssh_mux_close
   echo ">>> Pausing $NAME (preserving Local NVMe SSD; vCPU/RAM billing -> \$0/hr)..."
   gcloud compute instances stop "$NAME" --project "$PROJECT" --zone "$ZONE"     --discard-local-ssd=false --quiet
-  rm -f "${VM_CACHE_FILE:-$HOME/.cache/doha-vm-cache}" 2>/dev/null || true
+  rm -f "$VM_CACHE" 2>/dev/null || true
   echo ">>> Paused $NAME. Local NVMe kept (~\$0.04/hr); 30m idle auto-delete is paused while off."
   echo ">>> Run 'Resume VM' when ready to rebuild, or 'Delete VM' when done testing." ;;
 
@@ -2755,11 +2761,13 @@ resume)
   status=$(instance_status)
   [ "$status" != MISSING ] || die "VM $NAME does not exist in $ZONE (use Create VM first)"
   ssh_mux_close
-  rm -f "${VM_CACHE_FILE:-$HOME/.cache/doha-vm-cache}" 2>/dev/null || true
+  rm -f "$VM_CACHE" 2>/dev/null || true
   if [ "$status" != RUNNING ]; then
     echo ">>> Starting paused VM $NAME in $ZONE..."
     gcloud compute instances start "$NAME" --project "$PROJECT" --zone "$ZONE" --quiet
-    echo ">>> Waiting for SSH on $NAME..."
+    VM_IP=""
+    resolve_vuser
+    echo ">>> Waiting for SSH on $NAME (${VM_IP:-resolving})..."
     _ok=0
     for _i in $(seq 1 24); do
       if gcloud_ compute ssh "$VM" --command true >/dev/null 2>&1; then
