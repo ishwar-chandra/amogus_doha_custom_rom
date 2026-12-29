@@ -26677,10 +26677,10 @@ index 0000000..4766435
 +on property:persist.vendor.radio.mcfg_version=*
 +    start vendor.mbn_fallback
 diff --git a/props/build_doha.prop b/props/build_doha.prop
-index f48afb7..97fb6e1 100644
+index f48afb7..06df031 100644
 --- a/props/build_doha.prop
 +++ b/props/build_doha.prop
-@@ -11,10 +11,10 @@ ro.boot.product.vendor.sku=doha
+@@ -11,10 +11,6 @@ ro.boot.product.vendor.sku=doha
  
  # Camera
  persist.vendor.camera.customer.config=camera_config_doha.xml
@@ -26688,12 +26688,9 @@ index f48afb7..97fb6e1 100644
  
  # Density
  ro.sf.lcd_density=380
- 
+-
 -# Wfd
 -persist.debug.wfd.enable=1
-+# Radio: start Motorola's MBN loader in QCRIL so carrier MBNs from /vendor/fsg
-+# are loaded into the modem (doha_android#61; sw_mbn_update=1 stays in common.patch).
-+persist.vendor.radio.start_ota_daemon=1
 diff --git a/recovery/root/system/etc/init/touch_doha.rc b/recovery/root/system/etc/init/touch_doha.rc
 new file mode 100644
 index 0000000..b8642da
@@ -26762,10 +26759,10 @@ index 0000000..8971ac0
 +')
 diff --git a/sepolicy/vendor/doha_fixes.te b/sepolicy/vendor/doha_fixes.te
 new file mode 100644
-index 0000000..3b02931
+index 0000000..fe3ccb5
 --- /dev/null
 +++ b/sepolicy/vendor/doha_fixes.te
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,39 @@
 +# Health HAL reading SoC name prop on trinket.
 +get_prop(hal_health_default, vendor_soc_name_prop)
 +
@@ -26801,6 +26798,10 @@ index 0000000..3b02931
 +# Silence harmless boot probes: e2fsck on modem partitions and early vendor_modprobe setprop.
 +dontaudit fsck vendor_modem_block_device:blk_file { read write };
 +dontaudit vendor_modprobe property_socket:sock_file write;
++
++# Allow rild (DispatcherModul) to read vendor.net.qmi.* props and search /mnt/vendor (fixes 222x denials).
++get_prop(rild, vendor_net_qmi_prop)
++allow rild mnt_vendor_file:dir search;
 diff --git a/sepolicy/vendor/dolby.te b/sepolicy/vendor/dolby.te
 new file mode 100644
 index 0000000..bb8ada8
