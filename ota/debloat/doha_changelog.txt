@@ -1,12 +1,13 @@
-crDroid 13.2 (Android 17) · 2026-12-29 · erofs
+crDroid 13.2 (Android 17) · 2026-12-30 · erofs
 Security patch: 2026-12-01
 
+PERFORMANCE & RESPONSIVENESS
+• Device & Performance: Compile speed-profile on boot-after-ota to preserve clean-flash snappiness
+
 BUG FIXES
-• SELinux, integrity: Resolve 2026-12-29 bugreport denials and enforce TrickyStore cert-gen mode
-• crDroidSettings: Keep hidden prefs in tree to prevent LockScreen NPE crash
+• Device & Performance, SELinux: Drop conflicting start_ota_daemon=1 and fix 222x rild denials for dual-SIM Jio VoLTE
 
 FEATURES & IMPROVEMENTS
+• TUI, Cloud Builder, build: Add Sync Repo (Manual) option to TUI and SYNC_ONLY=1 support
 • Device & Performance: Port mbn_fallback from lineage-24.0 with XT2019-2 super.mbn support
 • Extract bootanim stamper, pin kernel SHA, sync docs/defaults, add LICENSE
-• Gcam: full DSLR-calibrated AGC 9.6 config for Moto G8 Plus (doha)
-• Doha: remove baked BigKaka GCam and restore stock Lineage Aperture camera
