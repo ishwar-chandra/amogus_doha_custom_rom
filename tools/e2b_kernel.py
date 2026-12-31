@@ -114,6 +114,13 @@ def clamp_resources(
     )
 
 
+def resolve_template_name(preset: str, override: str | None = None) -> str:
+    """Return preset-specific fixed-size template name unless explicitly overridden."""
+    if override:
+        return override
+    return f"{DEFAULT_TEMPLATE}-{preset}"
+
+
 def resolve_api_key() -> str | None:
     """Return E2B API key from env or ~/.config/e2b-api-key (never echoed)."""
     env_key = os.environ.get("E2B_API_KEY", "").strip()
@@ -321,8 +328,8 @@ def cmd_setup_template(args: argparse.Namespace) -> int:
         memory_mb=args.memory_mb,
         min_free_disk_mb=args.min_free_disk_mb,
     )
-    print(f">>> Building E2B template '{args.template}' ({spec.description})")
-    print(f"    Resizable ceiling: up to {E2B_MAX_CPU} vCPU / {E2B_MAX_MEMORY_MB // 1024} GB RAM")
+    tmpl_name = resolve_template_name(spec.name, args.template)
+    print(f">>> Building E2B template '{tmpl_name}' ({spec.description})")
 
     os.environ["E2B_API_KEY"] = key
     Template = e2b.Template
@@ -340,8 +347,6 @@ def cmd_setup_template(args: argparse.Namespace) -> int:
         "cpu_count": spec.cpu_count,
         "memory_mb": spec.memory_mb,
         "min_free_disk_mb": spec.min_free_disk_mb,
-        "max_cpu_count": E2B_MAX_CPU,
-        "max_memory_mb": E2B_MAX_MEMORY_MB,
         "skip_cache": bool(args.skip_cache),
         "api_key": key,
     }
@@ -349,7 +354,7 @@ def cmd_setup_template(args: argparse.Namespace) -> int:
         build_kwargs["on_build_logs"] = default_build_logger()
 
     filtered = _filter_kwargs(Template.build, build_kwargs)
-    info = Template.build(tmpl, args.template, **filtered)
+    info = Template.build(tmpl, tmpl_name, **filtered)
     print(f"✔ Template ready: {info}")
     return 0
 
@@ -377,8 +382,9 @@ def cmd_build(args: argparse.Namespace) -> int:
         jobs=spec.cpu_count,
     )
 
+    tmpl_name = resolve_template_name(spec.name, args.template)
     if args.dry_run:
-        print(f"[DRY RUN] Template={args.template} | Preset={spec.name} ({spec.description})")
+        print(f"[DRY RUN] Template={tmpl_name} | Preset={spec.name} ({spec.description})")
         print(f"[DRY RUN] Output dir={out_dir}")
         print(script)
         return 0
@@ -392,15 +398,13 @@ def cmd_build(args: argparse.Namespace) -> int:
     os.environ["E2B_API_KEY"] = key
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f">>> Creating E2B sandbox from template '{args.template}' ({spec.description})")
+    print(f">>> Creating E2B sandbox from template '{tmpl_name}' ({spec.description})")
     Sandbox = e2b.Sandbox
     create_kwargs = _filter_kwargs(
         Sandbox.create,
         {
-            "template": args.template,
+            "template": tmpl_name,
             "timeout": int(args.timeout),
-            "cpu_count": spec.cpu_count,
-            "memory_mb": spec.memory_mb,
             "api_key": key,
         },
     )
@@ -552,6 +556,11 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
     assert "ANDROID=1" in s_and and "for step in config kernel panels;" in s_and
     passed += 1
 
+    # 6. Preset-specific fixed-size template naming
+    assert resolve_template_name("balanced") == f"{DEFAULT_TEMPLATE}-balanced"
+    assert resolve_template_name("light", "custom-tmpl") == "custom-tmpl"
+    passed += 1
+
     print(f"✔ e2b_kernel selftest: {passed}/{passed} passed.")
     return 0
 
@@ -573,7 +582,7 @@ def build_parser() -> argparse.ArgumentParser:
             default=None,
             help=f"Override min free disk in MiB (4096..{E2B_MAX_MIN_FREE_DISK_MB})",
         )
-        sp.add_argument("--template", default=DEFAULT_TEMPLATE, help=f"E2B template name (default: {DEFAULT_TEMPLATE})")
+        sp.add_argument("--template", default=None, help=f"Override E2B template name (default: {DEFAULT_TEMPLATE}-<preset>)")
 
     sp_tmpl = sub.add_parser("setup-template", help="Build reusable E2B template with Clang/LLVM/Rust/mkbootimg")
     add_resource_flags(sp_tmpl)
