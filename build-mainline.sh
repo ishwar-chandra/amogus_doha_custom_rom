@@ -64,15 +64,11 @@ SUPER_DYNAMIC_LIMIT_BYTES=3854565376
 # mainline (explicitly excludes 4.14 kernel, device/motorola/amogus*,
 # vendor/motorola/*, device/qcom/*, vendor/qcom/*, and hardware/motorola).
 MAINLINE_SAFE_CRDROID_PATCHES=(
-  frameworks/av
   frameworks/base
-  frameworks/native
   packages/apps/Launcher3
   packages/apps/Settings
   packages/apps/crDroidSettings
-  packages/modules/Connectivity
   system/security
-  system/zygote
   vendor/lineage
 )
 
@@ -387,7 +383,7 @@ do_selftest() {
   local bad=0 p
   for p in "${MAINLINE_SAFE_CRDROID_PATCHES[@]}"; do
     case "$p" in
-      kernel/*|device/motorola/*|vendor/motorola/*|device/qcom/*|vendor/qcom/*|hardware/motorola) bad=1 ;;
+      kernel/*|device/motorola/*|vendor/motorola/*|device/qcom/*|vendor/qcom/*|hardware/motorola|frameworks/av|frameworks/native|packages/modules/Connectivity|system/zygote) bad=1 ;;
     esac
   done
   assert_ok test "$bad" -eq 0
@@ -411,6 +407,9 @@ do_selftest() {
 
   # 5. Verify clean-room camera register extractor CLI & syntax
   assert_ok python3 "$HERE/tools/extract_camera_regs.py" --help >/dev/null
+
+  # 6. Verify default.xml does not sync 4.14 snippets/doha.xml on mainline
+  assert_fail grep -q '<include name="snippets/doha.xml"' "$HERE/default.xml"
 
   echo "build-mainline.sh selftest: $pass passed, $fail failed"
   [ "$fail" -eq 0 ]

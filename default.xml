@@ -1123,5 +1123,5 @@
 
   <include name="snippets/crdroid.xml" />
   <include name="snippets/lineage.xml" />
-  <include name="snippets/doha.xml" />
+  <!-- 4.14 snippets/doha.xml omitted on mainline: Linux 7.4 + open HALs are staged by build-mainline.sh -->
 </manifest>
