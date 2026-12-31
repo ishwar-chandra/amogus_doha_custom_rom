@@ -26767,7 +26767,7 @@ new file mode 100644
 index 0000000..fe3ccb5
 --- /dev/null
 +++ b/sepolicy/vendor/doha_fixes.te
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,44 @@
 +# Health HAL reading SoC name prop on trinket.
 +get_prop(hal_health_default, vendor_soc_name_prop)
 +
@@ -26807,6 +26807,11 @@ index 0000000..fe3ccb5
 +# Allow rild (DispatcherModul) to read vendor.net.qmi.* props and search /mnt/vendor (fixes 222x denials).
 +get_prop(rild, vendor_net_qmi_prop)
 +allow rild mnt_vendor_file:dir search;
++
++# Allow camera HAL laser AF (CAM_laser_sens) to scan input directories, and silence Treble-blocked bootanim prop probe.
++allow hal_camera_default input_device:dir r_dir_perms;
++allow hal_camera_default vendor_sysfs_input:dir r_dir_perms;
++dontaudit hal_camera_default bootanim_system_prop:file read;
 diff --git a/sepolicy/vendor/dolby.te b/sepolicy/vendor/dolby.te
 new file mode 100644
 index 0000000..bb8ada8
