@@ -146,7 +146,14 @@ CAT_META = {
     "BACKUP":   {"icon": ICONS["cloud"],    "color": C_AMBER},
     "DEVICE":   {"icon": ICONS["device"],   "color": C_TEAL},
     "GIT":      {"icon": ICONS["branch"],   "color": C_TEAL},
+    "E2B":      {"icon": ICONS["cpu"],      "color": C_CORAL},
 }
+
+E2B_PRESETS = [
+    {"id": "light",    "label": "Light (4 vCPU · 4 GB · 12 GB disk)"},
+    {"id": "balanced", "label": "Balanced (6 vCPU · 6 GB · 16 GB disk)"},
+    {"id": "max",      "label": "Max (8 vCPU · 8 GB · 22 GB disk)"},
+]
 
 SPRINT_TABS = [
     {"id": "prep",   "num": "1", "label": "Prep & VM",      "mid": "Prep",   "short": "Prep", "icon": ICONS["vm"],       "color": C_BLUE,   "steps": ("push", "gh", "create", "setup")},
@@ -154,6 +161,7 @@ SPRINT_TABS = [
     {"id": "ship",   "num": "3", "label": "Ship Pipeline",  "mid": "Ship",   "short": "Ship", "icon": ICONS["pipeline"], "color": C_PURPLE, "steps": ("pipeline",)},
     {"id": "build",  "num": "4", "label": "Build & Logs",   "mid": "Build",  "short": "Bld",  "icon": ICONS["build"],    "color": C_GREEN,  "steps": ()},
     {"id": "device", "num": "5", "label": "Device & Tools", "mid": "Device", "short": "Dev",  "icon": ICONS["device"],   "color": C_TEAL,   "steps": ()},
+    {"id": "e2b",    "num": "6", "label": "Mainline (E2B)", "mid": "E2B",    "short": "E2B",  "icon": ICONS["cpu"],      "color": C_CORAL,  "steps": ()},
 ]
 
 
@@ -1368,8 +1376,11 @@ class State:
         self.filtering = False
         self.theme_idx, self.layout_idx, self.done_steps = load_prefs()
         self.tab_idx = self._default_tab_idx()
+        self.e2b_preset_idx = 1          # 0=light, 1=balanced, 2=max
+        self.e2b_mode = "test-boot"      # test-boot | android
         self.rclone_state = "checking"   # ok | unconfigured | missing | checking
         self.gh_state = "checking"       # ok | missing | checking
+        self.e2b_state = "checking"      # ok | missing | checking
         self.ssh_state = "connecting"    # connected | connecting | offline
         self.ssh_host = ""
         self.refresh_health()
@@ -1396,12 +1407,14 @@ class State:
                 self.rclone_state = "unconfigured"
         gh_tok = Path(os.environ.get("TOKEN_FILE", str(Path.home() / ".config/crdroid-gh-token")))
         self.gh_state = "ok" if (os.environ.get("GH_TOKEN") or (gh_tok.is_file() and gh_tok.stat().st_size > 0)) else "missing"
+        e2b_key = Path(os.environ.get("E2B_KEY_FILE", str(Path.home() / ".config/e2b-api-key")))
+        self.e2b_state = "ok" if (os.environ.get("E2B_API_KEY") or (e2b_key.is_file() and e2b_key.stat().st_size > 0)) else "missing"
 
     def menu_sig(self) -> tuple:
         return (
             self.profile_idx, self.sync_jobs, self.skip_sync, self.branch,
             self.tag, self.no_release, self.no_ota, self.no_delete,
-            self.with_vanilla, self.nvme_fallback, self.auto_restore, self.backup_mode, self.query, self.tab_idx, frozenset(self.done_steps),
+            self.with_vanilla, self.nvme_fallback, self.auto_restore, self.backup_mode, self.e2b_preset_idx, self.e2b_mode, self.query, self.tab_idx, frozenset(self.done_steps),
         )
 
     def mark_done(self, step_id: str) -> None:
@@ -1994,6 +2007,51 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
 
         threading.Thread(target=_load_channels, daemon=True).start()
 
+    def _save_and_check_e2b_key(raw_val: str) -> None:
+        key = raw_val.strip()
+        if not key:
+            return
+        key_path = Path(os.environ.get("E2B_KEY_FILE", str(Path.home() / ".config" / "e2b-api-key")))
+        try:
+            key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            key_path.write_text(key, encoding="utf-8")
+            os.chmod(key_path, 0o600)
+        except OSError as exc:
+            streamer.show_error("Save E2B API Key", f"Failed to write {key_path}: {exc}")
+            return
+        st.refresh_health()
+        _run_e2b_status()
+
+    def _run_e2b_status() -> None:
+        def _ask_e2b_key() -> None:
+            st.refresh_health()
+            if st.e2b_state != "ok":
+                streamer.queue_input({
+                    "label": "E2B API Key (saved 0600)",
+                    "value": "",
+                    "secret": True,
+                    "on_submit": _save_and_check_e2b_key,
+                    "focus_right": True,
+                })
+
+        streamer.start(
+            "E2B Status & Key Check",
+            [sys.executable, "tools/e2b_kernel.py", "status"],
+            on_success=lambda: st.refresh_health(),
+            on_failure=_ask_e2b_key,
+        )
+
+    def _cycle_e2b_preset() -> None:
+        st.e2b_preset_idx = (st.e2b_preset_idx + 1) % len(E2B_PRESETS)
+        streamer.notify_ui()
+
+    def _toggle_e2b_mode() -> None:
+        st.e2b_mode = "android" if st.e2b_mode == "test-boot" else "test-boot"
+        streamer.notify_ui()
+
+    e2b_preset = E2B_PRESETS[st.e2b_preset_idx]
+    e2b_mode_lbl = "Test Boot (RAM fastboot)" if st.e2b_mode == "test-boot" else "Android 17 (Rust Binder)"
+
     full = [
         {"type": "HEADER", "tab": "prep", "cat": "VM", "label": "SPRINT 1 · PREP & VM"},
         {
@@ -2502,6 +2560,101 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "input": {"label": "Bugreport path [area]", "default": "", "on_submit": _run_bugreport},
             "fn": lambda: None,
         },
+        {"type": "SPACER"},
+        {"type": "HEADER", "tab": "e2b", "cat": "E2B", "label": "SPRINT 6 · MAINLINE KERNEL (E2B)"},
+        {
+            "type": "ACTION",
+            "cat": "E2B",
+            "label": f"E2B Status & Key ({'OK' if st.e2b_state == 'ok' else 'Set Key'})",
+            "desc": "Checks Python 'e2b' SDK, E2B API key (~/.config/e2b-api-key), presets, and latest downloaded mainline artifacts. Prompts for API key (0600) if missing.",
+            "tip": "Run once before building the E2B template. Install SDK with: pip install --upgrade e2b",
+            "cmd": "python3 tools/e2b_kernel.py status",
+            "danger": False,
+            "inline": True,
+            "fn": _run_e2b_status,
+        },
+        {
+            "type": "ACTION",
+            "cat": "E2B",
+            "label": f"Size: {e2b_preset['label']}",
+            "desc": "Cycles E2B sandbox resources within Hobby limits (max 8 vCPU, 8 GB RAM, 25 GB free / 30 GB total disk). Use Light/Balanced to save credits when max speed isn't needed.",
+            "tip": "Press Enter to cycle Light (4/4/12G) → Balanced (6/6/16G) → Max (8/8/22G).",
+            "cmd": f"python3 tools/e2b_kernel.py build --preset {e2b_preset['id']} --mode {st.e2b_mode}",
+            "danger": False,
+            "inline": True,
+            "fn": _cycle_e2b_preset,
+        },
+        {
+            "type": "ACTION",
+            "cat": "E2B",
+            "label": f"Mode: {e2b_mode_lbl}",
+            "desc": "Toggles between 'test-boot' (ANDROID=0, NO_FIRMWARE=1, builds boot-mainline-7.img + -fb.img for safe RAM-only fastboot boot) and 'android' (ANDROID=1, Rust Binder + SCS/kCFI).",
+            "tip": "Use Test Boot first to verify display/touch/USB/power safely in RAM before full crDroid 13.2 ROM builds.",
+            "cmd": f"python3 tools/e2b_kernel.py build --preset {e2b_preset['id']} --mode {st.e2b_mode}",
+            "danger": False,
+            "inline": True,
+            "fn": _toggle_e2b_mode,
+        },
+        {
+            "type": "ACTION",
+            "cat": "E2B",
+            "label": "Build E2B Template (1-Time)",
+            "desc": "Builds reusable E2B template 'doha-kernel-builder' with Clang/LLVM, lld, mkbootimg, Rust 1.91.1 + rust-src + bindgen-cli, and AOSP shim (resizable up to 8 vCPU / 8 GB RAM).",
+            "tip": f"Uses active preset disk ({e2b_preset['label']}). Only needs to be run once (or when updating toolchain).",
+            "cmd": f"python3 tools/e2b_kernel.py setup-template --preset {e2b_preset['id']}",
+            "danger": False,
+            "inline": True,
+            "confirm": f"Build E2B template 'doha-kernel-builder' ({e2b_preset['label']})?",
+            "fn": lambda: streamer.start(
+                f"Build E2B Template ({e2b_preset['id']})",
+                [sys.executable, "tools/e2b_kernel.py", "setup-template", "--preset", e2b_preset["id"]],
+            ),
+        },
+        {
+            "type": "ACTION",
+            "cat": "E2B",
+            "label": f"Build Mainline Kernel ({e2b_preset['id']})",
+            "desc": "Spins up an E2B sandbox, shallow-clones Linux v7.4 + doha-mainline (doha-bringup), applies patches, compiles kernel, downloads artifacts to ./out-mainline/, and auto-kills sandbox.",
+            "tip": "Kernel-only build (~10–20 min on E2B, zero local disk bloat). Sandbox is always killed on completion or error.",
+            "cmd": f"python3 tools/e2b_kernel.py build --preset {e2b_preset['id']} --mode {st.e2b_mode}",
+            "danger": False,
+            "inline": True,
+            "fn": lambda: streamer.start(
+                f"E2B Mainline Kernel ({e2b_preset['id']} · {st.e2b_mode})",
+                [sys.executable, "tools/e2b_kernel.py", "build", "--preset", e2b_preset["id"], "--mode", st.e2b_mode],
+            ),
+        },
+        {
+            "type": "ACTION",
+            "cat": "DEVICE",
+            "label": "Fastboot Boot Latest (RAM-Only)",
+            "desc": (
+                "[Desktop Only — unavailable in Termux] Boots ./out-mainline/latest-e2b/boot-mainline-7.img in RAM without flashing."
+                if IS_TERMUX else
+                "Non-destructive RAM-only 'fastboot boot' of ./out-mainline/latest-e2b/boot-mainline-7.img. Never touches flash; reboot returns straight to crDroid 4.14."
+            ),
+            "tip": "Put Moto G8 Plus into fastboot mode first (adb reboot bootloader). 100% non-destructive.",
+            "cmd": "python3 tools/e2b_kernel.py boot-latest",
+            "danger": False,
+            "inline": True,
+            "confirm": "RAM-only fastboot boot latest mainline image on connected Moto G8 Plus? (Does NOT flash.)",
+            "fn": (
+                (lambda: streamer.start("Fastboot Boot (Desktop Only)", [sys.executable, "-c", "print('✖ USB fastboot is not supported in Termux.'); raise SystemExit(2)"]))
+                if IS_TERMUX else
+                (lambda: streamer.start("Fastboot Boot Mainline (RAM)", [sys.executable, "tools/e2b_kernel.py", "boot-latest"]))
+            ),
+        },
+        {
+            "type": "ACTION",
+            "cat": "E2B",
+            "label": "E2B Backend Self-Test",
+            "desc": "Runs offline unit tests for tools/e2b_kernel.py (Hobby limit clamping <= 8 vCPU / 8 GB / 25 GB free disk, presets, and remote build script generation).",
+            "tip": "Zero network or API key required. Verifies E2B backend logic locally in <1s.",
+            "cmd": "python3 tools/e2b_kernel.py selftest",
+            "danger": False,
+            "inline": True,
+            "fn": lambda: streamer.start("E2B Backend Self-Test", [sys.executable, "tools/e2b_kernel.py", "selftest"]),
+        },
     ]
     # Attach sprint tab id to every item based on its preceding section HEADER
     cur_tab = "prep"
@@ -2734,7 +2887,7 @@ def draw_help_modal(win, h: int, w: int) -> None:
     entries = [
         ("Navigation", [
             ("↑↓ / j k", "Move selection / scroll"),
-            ("1-5 / Tab", "Switch sprint tabs"),
+            ("1-6 / Tab", "Switch sprint tabs"),
             ("← / →", "Focus left / right pane"),
             ("/", "Search all actions"),
             ("Enter", "Run selected action"),
@@ -4282,7 +4435,7 @@ def tui_main(stdscr) -> None:
                         guide_scroll += steps
                 elif selectable:
                     sel_pos = (sel_pos + steps) % len(selectable)
-            elif ord("1") <= key <= ord("5"):
+            elif ord("1") <= key <= ord(str(len(SPRINT_TABS))):
                 st.tab_idx = (key - ord("1")) % len(SPRINT_TABS)
                 target_tab = SPRINT_TABS[st.tab_idx]["id"]
                 st.query = ""
