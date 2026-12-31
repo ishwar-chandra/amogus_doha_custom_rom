@@ -244,6 +244,7 @@ def build_remote_kernel_script(
     no_cfi_flag = "1" if no_cfi else "0"
     no_fw_flag = "1" if no_firmware else "0"
     steps = "config kernel panels" if mode == "android" else "config kernel panels headers initramfs bootimg"
+    expected_core = f"{name}.img" if mode == "test-boot" else "Image.gz"
 
     return f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -277,6 +278,13 @@ echo ">>> [1/5] Environment & toolchain check"
 echo "CPU cores: $(nproc) (using -j{jobs}) | RAM: $(free -h | awk '/^Mem:/{{print $2}}')"
 clang --version | head -n 1
 df -h "$HOME"
+
+if [ -s "$ARTDIR/SHA256SUMS" ] && [ -s "$ARTDIR/{expected_core}" ]; then
+  echo ">>> Already-built artifacts found in $ARTDIR — skipping rebuild and proceeding to download"
+  ln -sfn "$ARTDIR" /tmp/doha-e2b-artifacts
+  ls -lh "$ARTDIR"
+  exit 0
+fi
 
 echo ">>> [2/5] Preparing doha-mainline ({doha_branch})"
 if [ -d "$DOHA_DIR/.git" ]; then
@@ -383,6 +391,32 @@ def _clear_paused_sandbox(outdir: Path) -> None:
             f.unlink()
     except OSError:
         pass
+
+
+
+
+def _download_file_with_retry(sbx, remote_path: str, dest: Path, retries: int = 4) -> bytes:
+    """Download a file from E2B with HTTP/1.1 stream preference and retry backoff."""
+    last_exc: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            try:
+                stream = sbx.files.read(remote_path, format="stream")
+                chunks: list[bytes] = []
+                for chunk in stream:
+                    chunks.append(bytes(chunk))
+                data = b"".join(chunks)
+            except TypeError:
+                data = bytes(sbx.files.read(remote_path, format="bytes"))
+            dest.write_bytes(data)
+            return data
+        except Exception as exc:
+            last_exc = exc
+            if attempt < retries:
+                wait_s = attempt * 2
+                print(f"  ▲ Download retry {attempt}/{retries - 1} for {dest.name} in {wait_s}s ({exc})", flush=True)
+                time.sleep(wait_s)
+    raise RuntimeError(f"Failed to download {remote_path} after {retries} attempts: {last_exc}") from last_exc
 
 
 def _pause_sandbox(sbx) -> bool:
@@ -749,9 +783,12 @@ def _run_build_foreground(
             return 1
 
         for fname in files:
-            data = sbx.files.read(f"/tmp/doha-e2b-artifacts/{fname}", format="bytes")
             dest = out_dir / fname
-            dest.write_bytes(data)
+            try:
+                data = _download_file_with_retry(sbx, f"/tmp/doha-e2b-artifacts/{fname}", dest, retries=4)
+            except RuntimeError as exc:
+                print(f"✖ {exc}", file=sys.stderr, flush=True)
+                return 1
             sha = hashlib.sha256(data).hexdigest()[:12]
             print(f"  ✔ {fname:32s} {len(data) / (1024 * 1024):6.2f} MiB  sha256:{sha}…", flush=True)
 
