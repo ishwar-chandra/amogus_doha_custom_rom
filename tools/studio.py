@@ -161,7 +161,6 @@ SPRINT_TABS = [
     {"id": "ship",   "num": "3", "label": "Ship Pipeline",  "mid": "Ship",   "short": "Ship", "icon": ICONS["pipeline"], "color": C_PURPLE, "steps": ("pipeline",)},
     {"id": "build",  "num": "4", "label": "Build & Logs",   "mid": "Build",  "short": "Bld",  "icon": ICONS["build"],    "color": C_GREEN,  "steps": ()},
     {"id": "device", "num": "5", "label": "Device & Tools", "mid": "Device", "short": "Dev",  "icon": ICONS["device"],   "color": C_TEAL,   "steps": ()},
-    {"id": "e2b",    "num": "6", "label": "Mainline (E2B)", "mid": "E2B",    "short": "E2B",  "icon": ICONS["cpu"],      "color": C_CORAL,  "steps": ()},
 ]
 
 
@@ -1378,6 +1377,8 @@ class State:
         self.tab_idx = self._default_tab_idx()
         self.e2b_preset_idx = 1          # 0=light, 1=balanced, 2=max
         self.e2b_mode = "test-boot"      # test-boot | android
+        self.e2b_fresh = False           # False = auto-resume paused sandbox
+        self.e2b_rebuild_tmpl = False    # False = auto-build template only if missing/stale
         self.rclone_state = "checking"   # ok | unconfigured | missing | checking
         self.gh_state = "checking"       # ok | missing | checking
         self.e2b_state = "checking"      # ok | missing | checking
@@ -1414,7 +1415,7 @@ class State:
         return (
             self.profile_idx, self.sync_jobs, self.skip_sync, self.branch,
             self.tag, self.no_release, self.no_ota, self.no_delete,
-            self.with_vanilla, self.nvme_fallback, self.auto_restore, self.backup_mode, self.e2b_preset_idx, self.e2b_mode, self.query, self.tab_idx, frozenset(self.done_steps),
+            self.with_vanilla, self.nvme_fallback, self.auto_restore, self.backup_mode, self.e2b_preset_idx, self.e2b_mode, self.e2b_fresh, self.e2b_rebuild_tmpl, self.query, self.tab_idx, frozenset(self.done_steps),
         )
 
     def mark_done(self, step_id: str) -> None:
@@ -2007,50 +2008,64 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
 
         threading.Thread(target=_load_channels, daemon=True).start()
 
-    def _save_and_check_e2b_key(raw_val: str) -> None:
-        key = raw_val.strip()
-        if not key:
-            return
-        key_path = Path(os.environ.get("E2B_KEY_FILE", str(Path.home() / ".config" / "e2b-api-key")))
-        try:
-            key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            key_path.write_text(key, encoding="utf-8")
-            os.chmod(key_path, 0o600)
-        except OSError as exc:
-            streamer.show_error("Save E2B API Key", f"Failed to write {key_path}: {exc}")
-            return
+    def _e2b_build_argv() -> list[str]:
+        preset_id = E2B_PRESETS[st.e2b_preset_idx]["id"]
+        argv = [
+            sys.executable, "tools/e2b_kernel.py", "build",
+            "--bg", "--preset", preset_id, "--mode", st.e2b_mode,
+        ]
+        if st.e2b_fresh:
+            argv.append("--fresh")
+        if st.e2b_rebuild_tmpl:
+            argv.append("--rebuild-template")
+        return argv
+
+    def _launch_e2b_build() -> None:
         st.refresh_health()
-        _run_e2b_status()
+        if st.e2b_state != "ok":
+            def _save_key_and_go(raw_val: str) -> None:
+                key = raw_val.strip()
+                if not key:
+                    return
+                key_path = Path(os.environ.get("E2B_KEY_FILE", str(Path.home() / ".config" / "e2b-api-key")))
+                try:
+                    key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    key_path.write_text(key, encoding="utf-8")
+                    os.chmod(key_path, 0o600)
+                except OSError as exc:
+                    streamer.show_error("Save E2B API Key", f"Failed to write {key_path}: {exc}")
+                    return
+                st.refresh_health()
+                _launch_e2b_build()
 
-    def _run_e2b_status() -> None:
-        def _ask_e2b_key() -> None:
-            st.refresh_health()
-            if st.e2b_state != "ok":
-                streamer.queue_input({
-                    "label": "E2B API Key (saved 0600)",
-                    "value": "",
-                    "secret": True,
-                    "on_submit": _save_and_check_e2b_key,
-                    "focus_right": True,
-                })
+            streamer.queue_input({
+                "label": "E2B API Key (saved 0600, then launches build)",
+                "value": "",
+                "secret": True,
+                "on_submit": _save_key_and_go,
+                "focus_right": True,
+            })
+            return
 
+        preset_id = E2B_PRESETS[st.e2b_preset_idx]["id"]
         streamer.start(
-            "E2B Status & Key Check",
-            [sys.executable, "tools/e2b_kernel.py", "status"],
-            on_success=lambda: st.refresh_health(),
-            on_failure=_ask_e2b_key,
+            f"Launch Mainline E2B ({preset_id} · {st.e2b_mode})",
+            _e2b_build_argv(),
+            on_success=lambda: streamer.start(
+                f"Mainline E2B Logs ({preset_id} · {st.e2b_mode})",
+                [sys.executable, "tools/e2b_kernel.py", "logs"],
+                raw_mode=True,
+                is_build_log=False,
+            ),
         )
 
-    def _cycle_e2b_preset() -> None:
-        st.e2b_preset_idx = (st.e2b_preset_idx + 1) % len(E2B_PRESETS)
-        streamer.notify_ui()
-
-    def _toggle_e2b_mode() -> None:
-        st.e2b_mode = "android" if st.e2b_mode == "test-boot" else "test-boot"
-        streamer.notify_ui()
-
-    e2b_preset = E2B_PRESETS[st.e2b_preset_idx]
-    e2b_mode_lbl = "Test Boot (RAM fastboot)" if st.e2b_mode == "test-boot" else "Android 17 (Rust Binder)"
+    def _stop_or_cleanup_e2b() -> None:
+        out_dir = ROOT / "out-mainline"
+        pid_file = out_dir / "e2b.pid"
+        if pid_file.is_file():
+            streamer.start("Stop Mainline E2B (Pause Sandbox)", [sys.executable, "tools/e2b_kernel.py", "stop"])
+        else:
+            streamer.start("Delete Paused E2B Sandbox", [sys.executable, "tools/e2b_kernel.py", "kill-paused"])
 
     full = [
         {"type": "HEADER", "tab": "prep", "cat": "VM", "label": "SPRINT 1 · PREP & VM"},
@@ -2369,6 +2384,46 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "confirm": "Stop tmux 'doha' and any running repo/git sync on the VM?",
             "fn": lambda: streamer.start("Stop Build", ["tools/cloud.sh", "stop"]),
         },
+        {
+            "type": "ACTION",
+            "cat": "E2B",
+            "label": "Mainline Kernel (E2B)",
+            "desc": "Fully automated Linux 7.4 mainline kernel build in E2B (Hobby max 8 vCPU / 8 GB / 30 GB disk). Auto-prompts API key if missing, auto-builds debian:trixie/Clang 19 template if stale, auto-resumes paused sandboxes, runs detached in background, pauses on error, and deletes sandbox only after verified local download.",
+            "tip": "Opens options modal (Size, Mode, Resume/Fresh, Template). Safe to switch tabs or close log — build keeps running in background.",
+            "cmd": fmt_cmd(_e2b_build_argv()),
+            "danger": False,
+            "inline": True,
+            "modal": "e2b_launch",
+            "fn": _launch_e2b_build,
+        },
+        {
+            "type": "ACTION",
+            "cat": "E2B",
+            "label": "Mainline E2B Logs",
+            "desc": "Re-attaches to the live persistent E2B kernel build log (./out-mainline/e2b-live.log) so you can monitor progress anytime, even after switching tabs, closing the log pane, or restarting the TUI.",
+            "tip": "Safe to close anytime (Esc/c) — only closes the log viewer, never stops the background E2B build.",
+            "cmd": "python3 tools/e2b_kernel.py logs",
+            "danger": False,
+            "inline": True,
+            "fn": lambda: streamer.start(
+                "Mainline E2B Logs",
+                [sys.executable, "tools/e2b_kernel.py", "logs"],
+                raw_mode=True,
+                is_build_log=False,
+            ),
+        },
+        {
+            "type": "ACTION",
+            "cat": "E2B",
+            "label": "Stop / Cleanup E2B",
+            "desc": "If a background E2B build is running, stops it cleanly (pausing the sandbox to keep its tree/logs). Otherwise deletes any saved paused sandbox.",
+            "tip": "Pauses active builds safely; deletes idle paused sandboxes when you no longer need them.",
+            "cmd": "python3 tools/e2b_kernel.py stop | kill-paused",
+            "danger": True,
+            "inline": True,
+            "confirm": "Stop running E2B build (pausing sandbox) or delete saved paused sandbox?",
+            "fn": _stop_or_cleanup_e2b,
+        },
         {"type": "SPACER"},
         {"type": "HEADER", "tab": "device", "cat": "DEVICE", "label": "RELEASE & DEVICE"},
         {
@@ -2486,6 +2541,26 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         {
             "type": "ACTION",
             "cat": "DEVICE",
+            "label": "Fastboot Boot Mainline (RAM)",
+            "desc": (
+                "[Desktop Only — unavailable in Termux] Boots ./out-mainline/latest-e2b/boot-mainline-7.img in RAM without flashing."
+                if IS_TERMUX else
+                "Non-destructive RAM-only 'fastboot boot' of ./out-mainline/latest-e2b/boot-mainline-7.img. Never touches flash; reboot returns straight to crDroid 4.14."
+            ),
+            "tip": "Put Moto G8 Plus into fastboot mode first (adb reboot bootloader). 100% non-destructive.",
+            "cmd": "python3 tools/e2b_kernel.py boot-latest",
+            "danger": False,
+            "inline": True,
+            "confirm": "RAM-only fastboot boot latest mainline image on connected Moto G8 Plus? (Does NOT flash.)",
+            "fn": (
+                (lambda: streamer.start("Fastboot Boot (Desktop Only)", [sys.executable, "-c", "print('✖ USB fastboot is not supported in Termux.'); raise SystemExit(2)"]))
+                if IS_TERMUX else
+                (lambda: streamer.start("Fastboot Boot Mainline (RAM)", [sys.executable, "tools/e2b_kernel.py", "boot-latest"]))
+            ),
+        },
+        {
+            "type": "ACTION",
+            "cat": "DEVICE",
             "label": "Stock Firmware (Fresh)",
             "desc": (
                 "[Download-only in Termux; USB flash requires Desktop] Opens an in-TUI Lolinet channel & build picker to download official Moto G8 Plus stock firmware."
@@ -2559,127 +2634,6 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "inline": True,
             "input": {"label": "Bugreport path [area]", "default": "", "on_submit": _run_bugreport},
             "fn": lambda: None,
-        },
-        {"type": "SPACER"},
-        {"type": "HEADER", "tab": "e2b", "cat": "E2B", "label": "SPRINT 6 · MAINLINE KERNEL (E2B)"},
-        {
-            "type": "ACTION",
-            "cat": "E2B",
-            "label": f"E2B Status & Key ({'OK' if st.e2b_state == 'ok' else 'Set Key'})",
-            "desc": "Checks Python 'e2b' SDK, E2B API key (~/.config/e2b-api-key), presets, and latest downloaded mainline artifacts. Prompts for API key (0600) if missing.",
-            "tip": "Run once before building the E2B template. Install SDK with: pip install --upgrade e2b",
-            "cmd": "python3 tools/e2b_kernel.py status",
-            "danger": False,
-            "inline": True,
-            "fn": _run_e2b_status,
-        },
-        {
-            "type": "ACTION",
-            "cat": "E2B",
-            "label": f"Size: {e2b_preset['label']}",
-            "desc": "Cycles E2B sandbox resources within Hobby limits (max 8 vCPU, 8 GB RAM, 25 GB free / 30 GB total disk). Use Light/Balanced to save credits when max speed isn't needed.",
-            "tip": "Press Enter to cycle Light (4/4/12G) → Balanced (6/6/16G) → Max (8/8/22G).",
-            "cmd": f"python3 tools/e2b_kernel.py build --preset {e2b_preset['id']} --mode {st.e2b_mode}",
-            "danger": False,
-            "inline": True,
-            "fn": _cycle_e2b_preset,
-        },
-        {
-            "type": "ACTION",
-            "cat": "E2B",
-            "label": f"Mode: {e2b_mode_lbl}",
-            "desc": "Toggles between 'test-boot' (ANDROID=0, NO_FIRMWARE=1, builds boot-mainline-7.img + -fb.img for safe RAM-only fastboot boot) and 'android' (ANDROID=1, Rust Binder + SCS/kCFI).",
-            "tip": "Use Test Boot first to verify display/touch/USB/power safely in RAM before full crDroid 13.2 ROM builds.",
-            "cmd": f"python3 tools/e2b_kernel.py build --preset {e2b_preset['id']} --mode {st.e2b_mode}",
-            "danger": False,
-            "inline": True,
-            "fn": _toggle_e2b_mode,
-        },
-        {
-            "type": "ACTION",
-            "cat": "E2B",
-            "label": "Build E2B Template (1-Time)",
-            "desc": f"Builds reusable fixed-size E2B template 'doha-kernel-builder-{e2b_preset['id']}' with Clang/LLVM, lld, mkbootimg, Rust 1.91.1 + rust-src + bindgen-cli, and AOSP shim.",
-            "tip": f"Uses active preset ({e2b_preset['label']}). Only needs to be run once per preset.",
-            "cmd": f"python3 tools/e2b_kernel.py setup-template --preset {e2b_preset['id']}",
-            "danger": False,
-            "inline": True,
-            "confirm": f"Build E2B template 'doha-kernel-builder-{e2b_preset['id']}' ({e2b_preset['label']})?",
-            "fn": lambda: streamer.start(
-                f"Build E2B Template ({e2b_preset['id']})",
-                [sys.executable, "tools/e2b_kernel.py", "setup-template", "--preset", e2b_preset["id"]],
-            ),
-        },
-        {
-            "type": "ACTION",
-            "cat": "E2B",
-            "label": f"Build Mainline Kernel ({e2b_preset['id']})",
-            "desc": "Spins up an E2B sandbox, shallow-clones Linux v7.4 + doha-mainline (doha-bringup), applies patches, compiles kernel, and downloads artifacts to ./out-mainline/. Deletes sandbox ONLY after verified local download; pauses on error/failure.",
-            "tip": "Kernel-only build (~10–20 min on E2B). On error, sandbox pauses automatically so you can inspect/resume without re-cloning.",
-            "cmd": f"python3 tools/e2b_kernel.py build --preset {e2b_preset['id']} --mode {st.e2b_mode}",
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start(
-                f"E2B Mainline Kernel ({e2b_preset['id']} · {st.e2b_mode})",
-                [sys.executable, "tools/e2b_kernel.py", "build", "--preset", e2b_preset["id"], "--mode", st.e2b_mode],
-            ),
-        },
-        {
-            "type": "ACTION",
-            "cat": "E2B",
-            "label": "Resume Paused E2B Build",
-            "desc": "Resumes the last paused E2B sandbox (reusing the already-cloned & patched Linux 7.4 tree + partial kernel-out), retries the build, and deletes the sandbox once artifacts download locally.",
-            "tip": "Use after a failed build that auto-paused instead of starting from scratch.",
-            "cmd": f"python3 tools/e2b_kernel.py build --resume --preset {e2b_preset['id']} --mode {st.e2b_mode}",
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start(
-                f"Resume E2B Kernel ({e2b_preset['id']} · {st.e2b_mode})",
-                [sys.executable, "tools/e2b_kernel.py", "build", "--resume", "--preset", e2b_preset["id"], "--mode", st.e2b_mode],
-            ),
-        },
-        {
-            "type": "ACTION",
-            "cat": "E2B",
-            "label": "Delete Paused E2B Sandbox",
-            "desc": "Manually deletes the saved paused E2B sandbox when you no longer need its state/logs.",
-            "tip": "Only needed if you abandoned a paused sandbox instead of resuming it to completion.",
-            "cmd": "python3 tools/e2b_kernel.py kill-paused",
-            "danger": True,
-            "inline": True,
-            "confirm": "Delete the saved paused E2B sandbox?",
-            "fn": lambda: streamer.start("Delete Paused E2B Sandbox", [sys.executable, "tools/e2b_kernel.py", "kill-paused"]),
-        },
-        {
-            "type": "ACTION",
-            "cat": "DEVICE",
-            "label": "Fastboot Boot Latest (RAM-Only)",
-            "desc": (
-                "[Desktop Only — unavailable in Termux] Boots ./out-mainline/latest-e2b/boot-mainline-7.img in RAM without flashing."
-                if IS_TERMUX else
-                "Non-destructive RAM-only 'fastboot boot' of ./out-mainline/latest-e2b/boot-mainline-7.img. Never touches flash; reboot returns straight to crDroid 4.14."
-            ),
-            "tip": "Put Moto G8 Plus into fastboot mode first (adb reboot bootloader). 100% non-destructive.",
-            "cmd": "python3 tools/e2b_kernel.py boot-latest",
-            "danger": False,
-            "inline": True,
-            "confirm": "RAM-only fastboot boot latest mainline image on connected Moto G8 Plus? (Does NOT flash.)",
-            "fn": (
-                (lambda: streamer.start("Fastboot Boot (Desktop Only)", [sys.executable, "-c", "print('✖ USB fastboot is not supported in Termux.'); raise SystemExit(2)"]))
-                if IS_TERMUX else
-                (lambda: streamer.start("Fastboot Boot Mainline (RAM)", [sys.executable, "tools/e2b_kernel.py", "boot-latest"]))
-            ),
-        },
-        {
-            "type": "ACTION",
-            "cat": "E2B",
-            "label": "E2B Backend Self-Test",
-            "desc": "Runs offline unit tests for tools/e2b_kernel.py (Hobby limit clamping <= 8 vCPU / 8 GB / 25 GB free disk, presets, and remote build script generation).",
-            "tip": "Zero network or API key required. Verifies E2B backend logic locally in <1s.",
-            "cmd": "python3 tools/e2b_kernel.py selftest",
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start("E2B Backend Self-Test", [sys.executable, "tools/e2b_kernel.py", "selftest"]),
         },
     ]
     # Attach sprint tab id to every item based on its preceding section HEADER
@@ -2909,11 +2863,53 @@ def draw_pipeline_modal(win, h: int, w: int, st: State, sel: int) -> None:
     safe_put(win, foot_y, mx + 2, "↑↓ move · ⏎/Space toggle · s/r/a/b/d/u quick-toggle · y launch · esc cancel", inner_w, curses.color_pair(C_MUTED))
 
 
+def _e2b_modal_items(st: State) -> list[tuple[str, str, str, str]]:
+    """Return (key_hint, label, value, tone) rows for the Mainline Kernel (E2B) launch modal."""
+    preset = E2B_PRESETS[st.e2b_preset_idx]
+    paused_f = ROOT / "out-mainline" / ".last-e2b-sandbox"
+    paused_id = paused_f.read_text(encoding="utf-8").strip() if paused_f.is_file() else ""
+    resume_val = (
+        f"OFF — Start fresh sandbox (--fresh)"
+        if st.e2b_fresh
+        else (f"ON — Auto-resume paused ({paused_id[:12]}…)" if paused_id else "ON — Auto-resume if paused (none saved)")
+    )
+    return [
+        ("p", "Sandbox Size", preset["label"], "green" if preset["id"] == "balanced" else ("teal" if preset["id"] == "light" else "amber")),
+        ("m", "Kernel Mode", "Android 17 (ANDROID=1, Rust Binder + kCFI)" if st.e2b_mode == "android" else "Test Boot (RAM fastboot, boot-mainline-7.img)", "teal" if st.e2b_mode == "android" else "green"),
+        ("r", "Paused Sandbox", resume_val, "amber" if st.e2b_fresh else "green"),
+        ("t", "E2B Template", "Force rebuild (--skip-cache, debian:trixie)" if st.e2b_rebuild_tmpl else "Auto (build only if missing/outdated)", "amber" if st.e2b_rebuild_tmpl else "green"),
+        ("⏎", "Launch Build", f"Start detached E2B build ({preset['id']} · {st.e2b_mode}) + live logs", "coral"),
+    ]
+
+
+def draw_e2b_modal(win, h: int, w: int, st: State, sel: int) -> None:
+    rows = _e2b_modal_items(st)
+    my, mx, mh, mw = _draw_modal_frame(win, h, w, 76, len(rows) + 7, "Mainline Kernel (E2B) Options", "⏎ toggle/launch · y go · esc cancel")
+    tone_map = {"text": C_TEXT, "amber": C_AMBER, "green": C_GREEN, "teal": C_TEAL, "coral": C_CORAL, "muted": C_MUTED}
+    inner_w = mw - 4
+    for idx, (k_hint, lbl, val, tone) in enumerate(rows):
+        ry = my + 3 + idx
+        if ry >= my + mh - 2:
+            break
+        is_s = (idx == sel)
+        is_launch = (idx == len(rows) - 1)
+        if is_s:
+            safe_put(win, ry, mx + 2, "▎", 1, curses.color_pair(C_CORAL if is_launch else C_SEL_BAR) | curses.A_BOLD)
+            safe_put(win, ry, mx + 3, pad_w(f"[{k_hint}] {lbl}", 24), 24, curses.color_pair(C_SEL_BG) | curses.A_BOLD)
+            safe_put(win, ry, mx + 27, pad_w(val, max(6, inner_w - 25)), max(6, inner_w - 25), curses.color_pair(C_SEL_BG) | curses.A_BOLD)
+        else:
+            safe_put(win, ry, mx + 2, f" [{k_hint}] ", 6, curses.color_pair(C_CORAL if is_launch else C_MUTED))
+            safe_put(win, ry, mx + 8, pad_w(lbl, 19), 19, curses.color_pair(C_CORAL if is_launch else C_TEXT) | (curses.A_BOLD if is_launch else 0))
+            safe_put(win, ry, mx + 27, pad_w(val, max(6, inner_w - 25)), max(6, inner_w - 25), curses.color_pair(tone_map.get(tone, C_TEXT)))
+    foot_y = my + mh - 2
+    safe_put(win, foot_y, mx + 2, "↑↓ move · ⏎/Space toggle · p/m/r/t quick-toggle · y launch · esc cancel", inner_w, curses.color_pair(C_MUTED))
+
+
 def draw_help_modal(win, h: int, w: int) -> None:
     entries = [
         ("Navigation", [
             ("↑↓ / j k", "Move selection / scroll"),
-            ("1-6 / Tab", "Switch sprint tabs"),
+            ("1-5 / Tab", "Switch sprint tabs"),
             ("← / →", "Focus left / right pane"),
             ("/", "Search all actions"),
             ("Enter", "Run selected action"),
@@ -3966,6 +3962,8 @@ def tui_main(stdscr) -> None:
                 draw_help_modal(stdscr, h, w)
             elif active_modal == "pipeline_launch":
                 draw_pipeline_modal(stdscr, h, w, st, pl_sel)
+            elif active_modal == "e2b_launch":
+                draw_e2b_modal(stdscr, h, w, st, pl_sel)
 
             stdscr.noutrefresh()
             curses.doupdate()
@@ -4109,6 +4107,48 @@ def tui_main(stdscr) -> None:
                         st.reset_steps()
                     elif cfg_sel == 11:
                         st.nvme_fallback = not st.nvme_fallback
+                continue
+
+            if active_modal == "e2b_launch":
+                n_e2b = len(_e2b_modal_items(st))
+                def _launch_e2b_modal() -> None:
+                    nonlocal active_modal, pending_modal_action, focus
+                    act = pending_modal_action
+                    active_modal = None
+                    pending_modal_action = None
+                    if act is not None:
+                        lbl = act.get("label", "Mainline Kernel (E2B)")
+                        streamer.active_action = lbl
+                        _safe_invoke(lbl, act["fn"])
+                        focus = "right"
+                if key in (27, ord("q"), ord("Q"), ord("n"), ord("N")):
+                    active_modal = None
+                    pending_modal_action = None
+                elif key in (curses.KEY_UP, ord("k")):
+                    pl_sel = (pl_sel - 1) % n_e2b
+                elif key in (curses.KEY_DOWN, ord("j")):
+                    pl_sel = (pl_sel + 1) % n_e2b
+                elif key in (ord("p"), ord("P")):
+                    st.e2b_preset_idx = (st.e2b_preset_idx + 1) % len(E2B_PRESETS)
+                elif key in (ord("m"), ord("M")):
+                    st.e2b_mode = "android" if st.e2b_mode == "test-boot" else "test-boot"
+                elif key in (ord("r"), ord("R")):
+                    st.e2b_fresh = not st.e2b_fresh
+                elif key in (ord("t"), ord("T")):
+                    st.e2b_rebuild_tmpl = not st.e2b_rebuild_tmpl
+                elif key in (ord("y"), ord("Y"), ord("g"), ord("G")):
+                    _launch_e2b_modal()
+                elif key in (curses.KEY_ENTER, 10, 13, ord(" ")):
+                    if pl_sel == 0:
+                        st.e2b_preset_idx = (st.e2b_preset_idx + 1) % len(E2B_PRESETS)
+                    elif pl_sel == 1:
+                        st.e2b_mode = "android" if st.e2b_mode == "test-boot" else "test-boot"
+                    elif pl_sel == 2:
+                        st.e2b_fresh = not st.e2b_fresh
+                    elif pl_sel == 3:
+                        st.e2b_rebuild_tmpl = not st.e2b_rebuild_tmpl
+                    elif pl_sel == 4:
+                        _launch_e2b_modal()
                 continue
 
             if active_modal == "pipeline_launch":
@@ -4461,7 +4501,7 @@ def tui_main(stdscr) -> None:
                         guide_scroll += steps
                 elif selectable:
                     sel_pos = (sel_pos + steps) % len(selectable)
-            elif ord("1") <= key <= ord(str(len(SPRINT_TABS))):
+            elif ord("1") <= key <= ord("5"):
                 st.tab_idx = (key - ord("1")) % len(SPRINT_TABS)
                 target_tab = SPRINT_TABS[st.tab_idx]["id"]
                 st.query = ""

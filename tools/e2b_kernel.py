@@ -5,10 +5,23 @@ Respects E2B Hobby sandbox limits (max 8 vCPU, 8 GiB RAM, 25 GiB min free disk
 / ~30 GB total filesystem) while allowing smaller resource presets when max
 capacity is not needed.
 
+Key guarantees:
+  - Auto-builds/updates the fixed-size template for the chosen preset when
+    missing or when the toolchain definition changes (no manual 1-time step).
+  - Auto-resumes the last paused sandbox unless --fresh is requested.
+  - Pauses the sandbox on any error/failure/timeout/interrupt; deletes it ONLY
+    after the build succeeds AND the core kernel image is verified locally.
+  - Supports detached background execution (--bg) with persistent live log
+    streaming (`logs`) so switching TUI tabs or closing the log pane never
+    interrupts a running build.
+
 Usage:
   python3 tools/e2b_kernel.py status
-  python3 tools/e2b_kernel.py setup-template [--preset light|balanced|max]
-  python3 tools/e2b_kernel.py build [--preset light|balanced|max] [--mode test-boot|android]
+  python3 tools/e2b_kernel.py setup-template [--preset light|balanced|max] [--skip-cache]
+  python3 tools/e2b_kernel.py build [--preset light|balanced|max] [--mode test-boot|android] [--bg]
+  python3 tools/e2b_kernel.py logs [--no-follow]
+  python3 tools/e2b_kernel.py stop
+  python3 tools/e2b_kernel.py kill-paused
   python3 tools/e2b_kernel.py boot-latest [--fb] [--serial <id>] [--dry-run]
   python3 tools/e2b_kernel.py selftest
 """
@@ -17,9 +30,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import inspect
+import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -31,6 +46,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
 KEY_FILE = Path(os.environ.get("E2B_KEY_FILE", str(Path.home() / ".config" / "e2b-api-key")))
 DEFAULT_TEMPLATE = os.environ.get("E2B_KERNEL_TEMPLATE", "doha-kernel-builder")
+DEFAULT_TEMPLATE_IMAGE = "debian:trixie"
 DEFAULT_DOHA_REPO = os.environ.get(
     "DOHA_MAINLINE_REPO", "https://github.com/ishwar-chandra/doha-mainline.git"
 )
@@ -40,7 +56,6 @@ DEFAULT_LINUX_REPO = os.environ.get(
 )
 DEFAULT_LINUX_TAG = os.environ.get("LINUX_TAG", "v7.4")
 DEFAULT_OUTDIR = ROOT / "out-mainline"
-LAST_SANDBOX_FILE = DEFAULT_OUTDIR / ".last-e2b-sandbox"
 
 # Hard E2B Hobby sandbox ceilings (8 vCPU, 8 GiB RAM, 25 GiB free disk ≈ 30 GB total).
 E2B_MAX_CPU = 8
@@ -101,7 +116,6 @@ def clamp_resources(
     disk = base.min_free_disk_mb if min_free_disk_mb is None else int(min_free_disk_mb)
 
     cpu = max(E2B_MIN_CPU, min(E2B_MAX_CPU, cpu))
-    # E2B requires memory in 128 MiB increments above base memory.
     mem = max(E2B_MIN_MEMORY_MB, min(E2B_MAX_MEMORY_MB, mem))
     mem = (mem // 128) * 128
     disk = max(E2B_MIN_FREE_DISK_MB, min(E2B_MAX_MIN_FREE_DISK_MB, disk))
@@ -144,7 +158,8 @@ def import_e2b():
         return e2b
     except ImportError as exc:
         raise RuntimeError(
-            "Python package 'e2b' is not installed. Run: pip install --upgrade e2b"
+            "Python package 'e2b' is not installed. On Debian 13 run:\n"
+            "  python3 -m pip install --user --break-system-packages --upgrade e2b"
         ) from exc
 
 
@@ -161,14 +176,12 @@ def build_template_setup_script() -> str:
                 "libclang-dev pkg-config gcc libc6-dev kmod file tar"
             ),
             "rm -rf /var/lib/apt/lists/*",
-            # AOSP shim so doha-mainline/mainline/build.sh runs unmodified without an AOSP checkout.
             "mkdir -p /opt/aosp-shim/prebuilts/build-tools/common "
             "/opt/aosp-shim/prebuilts/build-tools/linux-x86/bin "
             "/opt/aosp-shim/system/tools/mkbootimg",
             "ln -sfn /usr/share/bison /opt/aosp-shim/prebuilts/build-tools/common/bison",
             "ln -sfn /usr/bin/m4 /opt/aosp-shim/prebuilts/build-tools/linux-x86/bin/m4",
             "ln -sfn /usr/bin/mkbootimg /opt/aosp-shim/system/tools/mkbootimg/mkbootimg.py",
-            # Rust + rust-src + bindgen-cli for ANDROID=1 (Linux 7.4 Rust Binder).
             "export RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo",
             "mkdir -p /opt/rust",
             "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs "
@@ -179,6 +192,35 @@ def build_template_setup_script() -> str:
             "clang --version && ld.lld --version && /opt/rust/cargo/bin/rustc --version && /opt/rust/cargo/bin/bindgen --version",
         ]
     )
+
+
+def template_fingerprint(spec: ResourceSpec) -> str:
+    """Stable hash of the base image, toolchain script, and resource sizing."""
+    payload = f"{DEFAULT_TEMPLATE_IMAGE}|{spec.cpu_count}|{spec.memory_mb}|{spec.min_free_disk_mb}|{build_template_setup_script()}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _load_template_stamps(outdir: Path) -> dict[str, str]:
+    f = outdir / ".e2b-templates.json"
+    if not f.is_file():
+        return {}
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_template_stamp(outdir: Path, tmpl_name: str, fp: str) -> None:
+    stamps = _load_template_stamps(outdir)
+    stamps[tmpl_name] = fp
+    try:
+        outdir.mkdir(parents=True, exist_ok=True)
+        (outdir / ".e2b-templates.json").write_text(
+            json.dumps(stamps, indent=2) + "\n", encoding="utf-8"
+        )
+    except OSError:
+        pass
 
 
 def build_remote_kernel_script(
@@ -194,7 +236,7 @@ def build_remote_kernel_script(
     cmdline_extra: str,
     jobs: int,
 ) -> str:
-    """Generate the self-contained bash script executed inside the E2B sandbox."""
+    """Generate the self-contained, resume-safe bash script executed inside E2B."""
     if mode not in ("test-boot", "android"):
         raise ValueError(f"Invalid mode '{mode}' (expected 'test-boot' or 'android')")
 
@@ -219,8 +261,9 @@ LOGDIR="$OUTDIR/logs"
 ARTDIR="$WORK/artifacts"
 mkdir -p "$WORK" "$KOUT" "$OUTDIR" "$LOGDIR" "$ARTDIR"
 
-echo ">>> [1/5] Environment & disk check"
+echo ">>> [1/5] Environment & toolchain check"
 echo "CPU cores: $(nproc) (using -j{jobs}) | RAM: $(free -h | awk '/^Mem:/{{print $2}}')"
+clang --version | head -n 1
 df -h "$WORK"
 
 echo ">>> [2/5] Preparing doha-mainline ({doha_branch})"
@@ -301,8 +344,6 @@ def _filter_kwargs(fn, kwargs: dict) -> dict:
     return {k: v for k, v in kwargs.items() if k in sig.parameters}
 
 
-
-
 def _save_paused_sandbox(sandbox_id: str, outdir: Path) -> None:
     try:
         outdir.mkdir(parents=True, exist_ok=True)
@@ -341,6 +382,73 @@ def _pause_sandbox(sbx) -> bool:
     return False
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _running_bg_pid(outdir: Path) -> int | None:
+    pf = outdir / "e2b.pid"
+    if not pf.is_file():
+        return None
+    try:
+        pid = int(pf.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    return pid if _pid_alive(pid) else None
+
+
+def _ensure_template_built(
+    *,
+    e2b,
+    key: str,
+    spec: ResourceSpec,
+    tmpl_name: str,
+    outdir: Path,
+    force_rebuild: bool = False,
+    skip_cache: bool = False,
+) -> None:
+    """Build or update the E2B template automatically when missing or stale."""
+    want_fp = template_fingerprint(spec)
+    stamps = _load_template_stamps(outdir)
+    if not force_rebuild and stamps.get(tmpl_name) == want_fp:
+        return
+
+    reason = "forced rebuild" if force_rebuild else (
+        "toolchain updated (debian:trixie / Clang 19)" if tmpl_name in stamps else "first-time setup"
+    )
+    print(f">>> [0/5] Building E2B template '{tmpl_name}' ({spec.description}; {reason})", flush=True)
+
+    Template = e2b.Template
+    default_build_logger = getattr(e2b, "default_build_logger", None)
+    tmpl = (
+        Template()
+        .from_image(DEFAULT_TEMPLATE_IMAGE)
+        .set_user("root")
+        .run_cmd(build_template_setup_script())
+        .set_user("user")
+    )
+    build_kwargs = {
+        "cpu_count": spec.cpu_count,
+        "memory_mb": spec.memory_mb,
+        "min_free_disk_mb": spec.min_free_disk_mb,
+        "skip_cache": bool(skip_cache),
+        "api_key": key,
+    }
+    if default_build_logger is not None:
+        build_kwargs["on_build_logs"] = default_build_logger()
+
+    filtered = _filter_kwargs(Template.build, build_kwargs)
+    info = Template.build(tmpl, tmpl_name, **filtered)
+    _save_template_stamp(outdir, tmpl_name, want_fp)
+    print(f"✔ Template ready: {info}", flush=True)
+
+
 def cmd_status(_args: argparse.Namespace) -> int:
     key = resolve_api_key()
     sdk_ok = False
@@ -353,21 +461,18 @@ def cmd_status(_args: argparse.Namespace) -> int:
         pass
 
     print("E2B Mainline Kernel Backend Status")
-    print(f"  e2b Python SDK : {'OK (' + sdk_ver + ')' if sdk_ok else 'MISSING (pip install --upgrade e2b)'}")
+    print(f"  e2b Python SDK : {'OK (' + sdk_ver + ')' if sdk_ok else 'MISSING (python3 -m pip install --user --break-system-packages --upgrade e2b)'}")
     print(f"  E2B API Key    : {'OK' if key else f'MISSING (set E2B_API_KEY or save to {KEY_FILE})'}")
-    print(f"  Template Name  : {DEFAULT_TEMPLATE}")
+    print(f"  Template Base  : {DEFAULT_TEMPLATE}-<preset> ({DEFAULT_TEMPLATE_IMAGE}, Clang 19)")
     print(f"  Limits (Hobby) : max {E2B_MAX_CPU} vCPU · {E2B_MAX_MEMORY_MB // 1024} GB RAM · {E2B_MAX_MIN_FREE_DISK_MB // 1024} GB free disk (~30 GB total)")
-    print("  Presets:")
-    for spec in PRESETS.values():
-        print(f"    - {spec.name:8s} : {spec.description}")
 
-    latest = DEFAULT_OUTDIR / "latest-e2b"
-    if latest.exists():
-        print(f"  Latest Output  : {latest.resolve()}")
-    else:
-        print("  Latest Output  : none yet")
+    bg_pid = _running_bg_pid(DEFAULT_OUTDIR)
+    print(f"  Active Build   : {'RUNNING (PID ' + str(bg_pid) + ')' if bg_pid else 'idle'}")
     paused_id = _load_paused_sandbox(DEFAULT_OUTDIR)
     print(f"  Paused Sandbox : {paused_id or 'none'}")
+
+    latest = DEFAULT_OUTDIR / "latest-e2b"
+    print(f"  Latest Output  : {latest.resolve() if latest.exists() else 'none yet'}")
     return 0 if (sdk_ok and key) else 1
 
 
@@ -376,8 +481,8 @@ def cmd_setup_template(args: argparse.Namespace) -> int:
     if not key:
         print(f"ERROR: E2B_API_KEY not set and {KEY_FILE} not found.", file=sys.stderr)
         return 1
-
     e2b = import_e2b()
+    os.environ["E2B_API_KEY"] = key
     spec = clamp_resources(
         preset=args.preset,
         cpu_count=args.cpu,
@@ -385,33 +490,85 @@ def cmd_setup_template(args: argparse.Namespace) -> int:
         min_free_disk_mb=args.min_free_disk_mb,
     )
     tmpl_name = resolve_template_name(spec.name, args.template)
-    print(f">>> Building E2B template '{tmpl_name}' ({spec.description})")
-
-    os.environ["E2B_API_KEY"] = key
-    Template = e2b.Template
-    default_build_logger = getattr(e2b, "default_build_logger", None)
-
-    tmpl = (
-        Template()
-        .from_image("debian:trixie")
-        .set_user("root")
-        .run_cmd(build_template_setup_script())
-        .set_user("user")
+    _ensure_template_built(
+        e2b=e2b,
+        key=key,
+        spec=spec,
+        tmpl_name=tmpl_name,
+        outdir=DEFAULT_OUTDIR,
+        force_rebuild=True,
+        skip_cache=bool(args.skip_cache),
     )
+    return 0
 
-    build_kwargs = {
-        "cpu_count": spec.cpu_count,
-        "memory_mb": spec.memory_mb,
-        "min_free_disk_mb": spec.min_free_disk_mb,
-        "skip_cache": bool(args.skip_cache),
-        "api_key": key,
-    }
-    if default_build_logger is not None:
-        build_kwargs["on_build_logs"] = default_build_logger()
 
-    filtered = _filter_kwargs(Template.build, build_kwargs)
-    info = Template.build(tmpl, tmpl_name, **filtered)
-    print(f"✔ Template ready: {info}")
+def _spawn_background_build(args: argparse.Namespace) -> int:
+    outdir_root = Path(args.outdir)
+    outdir_root.mkdir(parents=True, exist_ok=True)
+    active_pid = _running_bg_pid(outdir_root)
+    if active_pid:
+        print(f"E2B build is already running in background (PID {active_pid}).")
+        print("Re-attach with: python3 tools/e2b_kernel.py logs")
+        return 0
+
+    log_file = outdir_root / "e2b-live.log"
+    exit_file = outdir_root / "e2b.exit"
+    pid_file = outdir_root / "e2b.pid"
+    try:
+        if exit_file.exists():
+            exit_file.unlink()
+    except OSError:
+        pass
+
+    child_argv = [
+        sys.executable,
+        "-u",
+        str(Path(__file__).resolve()),
+        "build",
+        "--preset", args.preset,
+        "--mode", args.mode,
+        "--doha-repo", args.doha_repo,
+        "--doha-branch", args.doha_branch,
+        "--linux-repo", args.linux_repo,
+        "--linux-tag", args.linux_tag,
+        "--name", args.name,
+        "--cmdline-extra", args.cmdline_extra,
+        "--outdir", str(outdir_root),
+        "--timeout", str(args.timeout),
+        "--_bg-worker",
+    ]
+    if args.cpu is not None:
+        child_argv.extend(["--cpu", str(args.cpu)])
+    if args.memory_mb is not None:
+        child_argv.extend(["--memory-mb", str(args.memory_mb)])
+    if args.min_free_disk_mb is not None:
+        child_argv.extend(["--min-free-disk-mb", str(args.min_free_disk_mb)])
+    if args.template:
+        child_argv.extend(["--template", args.template])
+    if args.no_cfi:
+        child_argv.append("--no-cfi")
+    if args.with_firmware:
+        child_argv.append("--with-firmware")
+    if args.fresh:
+        child_argv.append("--fresh")
+    if args.sandbox_id:
+        child_argv.extend(["--sandbox-id", args.sandbox_id])
+    if args.rebuild_template:
+        child_argv.append("--rebuild-template")
+
+    with open(log_file, "w", encoding="utf-8", buffering=1) as lf:
+        lf.write(f">>> Starting detached E2B Mainline Kernel build ({args.preset} · {args.mode})\n")
+        lf.flush()
+        proc = subprocess.Popen(
+            child_argv,
+            cwd=str(ROOT),
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
+    print(f"✔ Started background E2B build (PID {proc.pid}) -> {log_file}")
     return 0
 
 
@@ -422,8 +579,10 @@ def cmd_build(args: argparse.Namespace) -> int:
         memory_mb=args.memory_mb,
         min_free_disk_mb=args.min_free_disk_mb,
     )
+    outdir_root = Path(args.outdir)
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    out_dir = Path(args.outdir) / f"e2b-{args.mode}-{stamp}"
+    out_dir = outdir_root / f"e2b-{args.mode}-{stamp}"
+    tmpl_name = resolve_template_name(spec.name, args.template)
 
     script = build_remote_kernel_script(
         mode=args.mode,
@@ -438,38 +597,85 @@ def cmd_build(args: argparse.Namespace) -> int:
         jobs=spec.cpu_count,
     )
 
-    tmpl_name = resolve_template_name(spec.name, args.template)
     if args.dry_run:
         print(f"[DRY RUN] Template={tmpl_name} | Preset={spec.name} ({spec.description})")
         print(f"[DRY RUN] Output dir={out_dir}")
         print(script)
         return 0
 
+    if args.bg and not args._bg_worker:
+        return _spawn_background_build(args)
+
+    rc_final = 1
+    try:
+        rc_final = _run_build_foreground(args, spec, tmpl_name, outdir_root, out_dir, script)
+        return rc_final
+    finally:
+        if args._bg_worker:
+            try:
+                (outdir_root / "e2b.exit").write_text(f"{rc_final}\n", encoding="utf-8")
+                pf = outdir_root / "e2b.pid"
+                if pf.exists():
+                    pf.unlink()
+            except OSError:
+                pass
+
+
+def _run_build_foreground(
+    args: argparse.Namespace,
+    spec: ResourceSpec,
+    tmpl_name: str,
+    outdir_root: Path,
+    out_dir: Path,
+    script: str,
+) -> int:
     key = resolve_api_key()
     if not key:
         print(f"ERROR: E2B_API_KEY not set and {KEY_FILE} not found.", file=sys.stderr)
         return 1
 
-    e2b = import_e2b()
-    os.environ["E2B_API_KEY"] = key
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    Sandbox = e2b.Sandbox
-    outdir_root = Path(args.outdir)
-    resume_id = args.sandbox_id or (_load_paused_sandbox(outdir_root) if args.resume else None)
-    if args.resume and not resume_id:
-        print("✖ No paused sandbox ID found to resume. Start a fresh build instead.", file=sys.stderr)
+    try:
+        e2b = import_e2b()
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
+    os.environ["E2B_API_KEY"] = key
+    outdir_root.mkdir(parents=True, exist_ok=True)
+    Sandbox = e2b.Sandbox
+
+    # 1. Auto-resume saved paused sandbox unless --fresh or --rebuild-template was requested.
+    sbx = None
+    resume_id = ""
+    if not args.fresh and not args.rebuild_template:
+        resume_id = args.sandbox_id or (_load_paused_sandbox(outdir_root) or "")
+
     if resume_id:
-        print(f">>> Resuming paused E2B sandbox '{resume_id}' (timeout={args.timeout}s)")
-        connect_kwargs = _filter_kwargs(
-            Sandbox.connect,
-            {"timeout": int(args.timeout), "api_key": key},
+        print(f">>> Resuming paused E2B sandbox '{resume_id}' (timeout={args.timeout}s)", flush=True)
+        try:
+            connect_kwargs = _filter_kwargs(
+                Sandbox.connect,
+                {"timeout": int(args.timeout), "api_key": key},
+            )
+            sbx = Sandbox.connect(resume_id, **connect_kwargs)
+        except Exception as exc:
+            print(f"Warning: could not resume paused sandbox '{resume_id}' ({exc}); starting fresh.", flush=True)
+            _clear_paused_sandbox(outdir_root)
+            sbx = None
+            resume_id = ""
+
+    # 2. Ensure template exists & matches current debian:trixie/Clang 19 definition, then create sandbox.
+    if sbx is None:
+        _ensure_template_built(
+            e2b=e2b,
+            key=key,
+            spec=spec,
+            tmpl_name=tmpl_name,
+            outdir=outdir_root,
+            force_rebuild=bool(args.rebuild_template),
+            skip_cache=bool(args.rebuild_template),
         )
-        sbx = Sandbox.connect(resume_id, **connect_kwargs)
-    else:
-        print(f">>> Creating E2B sandbox from template '{tmpl_name}' ({spec.description})")
+        print(f">>> Creating E2B sandbox from template '{tmpl_name}' ({spec.description})", flush=True)
         create_kwargs = _filter_kwargs(
             Sandbox.create,
             {
@@ -479,12 +685,31 @@ def cmd_build(args: argparse.Namespace) -> int:
                 "api_key": key,
             },
         )
-        sbx = Sandbox.create(**create_kwargs)
+        try:
+            sbx = Sandbox.create(**create_kwargs)
+        except Exception as exc:
+            # If template was deleted remotely on E2B, rebuild once automatically and retry.
+            if "not found" in str(exc).lower() or "404" in str(exc):
+                print(f"Template '{tmpl_name}' not found remotely; rebuilding automatically…", flush=True)
+                _ensure_template_built(
+                    e2b=e2b,
+                    key=key,
+                    spec=spec,
+                    tmpl_name=tmpl_name,
+                    outdir=outdir_root,
+                    force_rebuild=True,
+                    skip_cache=True,
+                )
+                sbx = Sandbox.create(**create_kwargs)
+            else:
+                print(f"ERROR: Failed to create E2B sandbox: {exc}", file=sys.stderr, flush=True)
+                return 1
 
     sbx_id = getattr(sbx, "sandbox_id", resume_id or "unknown")
     downloaded_ok = False
+    out_dir.mkdir(parents=True, exist_ok=True)
     try:
-        print(f">>> Sandbox {sbx_id} active (timeout={args.timeout}s; auto-pause on error/timeout)")
+        print(f">>> Sandbox {sbx_id} active (timeout={args.timeout}s; auto-pause on error/timeout)", flush=True)
         sbx.files.write("/tmp/run-doha-kernel.sh", script)
         try:
             res = sbx.commands.run(
@@ -497,16 +722,17 @@ def cmd_build(args: argparse.Namespace) -> int:
         except Exception as exc:
             rc = int(getattr(exc, "exit_code", 1) or 1)
             if not hasattr(exc, "exit_code"):
-                raise
+                print(f"ERROR: E2B command stream interrupted: {exc}", file=sys.stderr, flush=True)
+                return 1
         if rc != 0:
-            print(f"✖ Kernel build failed with exit code {rc}", file=sys.stderr)
+            print(f"✖ Kernel build failed with exit code {rc}", file=sys.stderr, flush=True)
             return rc
 
-        print(f">>> Downloading artifacts to {out_dir}")
+        print(f">>> Downloading artifacts to {out_dir}", flush=True)
         ls_res = sbx.commands.run("ls -1 /tmp/doha-e2b/artifacts")
         files = [ln.strip() for ln in (ls_res.stdout or "").splitlines() if ln.strip()]
         if not files:
-            print("✖ No artifacts found in /tmp/doha-e2b/artifacts", file=sys.stderr)
+            print("✖ No artifacts found in /tmp/doha-e2b/artifacts", file=sys.stderr, flush=True)
             return 1
 
         for fname in files:
@@ -514,13 +740,12 @@ def cmd_build(args: argparse.Namespace) -> int:
             dest = out_dir / fname
             dest.write_bytes(data)
             sha = hashlib.sha256(data).hexdigest()[:12]
-            print(f"  ✔ {fname:32s} {len(data) / (1024 * 1024):6.2f} MiB  sha256:{sha}…")
+            print(f"  ✔ {fname:32s} {len(data) / (1024 * 1024):6.2f} MiB  sha256:{sha}…", flush=True)
 
-        # Verify core kernel artifact is present and non-empty locally before deleting sandbox.
         expected_core = f"{args.name}.img" if args.mode == "test-boot" else "Image.gz"
         core_path = out_dir / expected_core
         if not core_path.is_file() or core_path.stat().st_size == 0:
-            print(f"✖ Expected artifact '{expected_core}' missing or empty locally; keeping sandbox paused.", file=sys.stderr)
+            print(f"✖ Expected artifact '{expected_core}' missing or empty locally; keeping sandbox paused.", file=sys.stderr, flush=True)
             return 1
 
         latest_link = outdir_root / "latest-e2b"
@@ -532,33 +757,89 @@ def cmd_build(args: argparse.Namespace) -> int:
             pass
 
         downloaded_ok = True
-        print(f"\n✔ Mainline kernel artifacts verified & saved locally to: {out_dir}")
+        print(f"\n✔ Mainline kernel artifacts verified & saved locally to: {out_dir}", flush=True)
         boot_img = out_dir / f"{args.name}.img"
         if boot_img.is_file():
-            print("Safe RAM-only test boot (never touches flash; reboot returns to crDroid 4.14):")
-            print(f"  fastboot boot {boot_img}")
+            print("Safe RAM-only test boot (never touches flash; reboot returns to crDroid 4.14):", flush=True)
+            print(f"  fastboot boot {boot_img}", flush=True)
         return 0
+    except KeyboardInterrupt:
+        print("\n■ Interrupted — pausing E2B sandbox instead of deleting…", flush=True)
+        return 130
     finally:
         if downloaded_ok:
-            print(f">>> Build & download verified — deleting E2B sandbox {sbx_id}…")
+            print(f">>> Build & download verified — deleting E2B sandbox {sbx_id}…", flush=True)
             try:
                 sbx.kill()
                 _clear_paused_sandbox(outdir_root)
             except Exception as exc:
-                print(f"Warning: failed to kill sandbox cleanly: {exc}", file=sys.stderr)
+                print(f"Warning: failed to kill sandbox cleanly: {exc}", file=sys.stderr, flush=True)
         else:
-            print(f">>> Pausing E2B sandbox {sbx_id} to preserve build state & logs (not deleting)…")
+            print(f">>> Pausing E2B sandbox {sbx_id} to preserve build state & logs (not deleting)…", flush=True)
             try:
                 if _pause_sandbox(sbx):
                     _save_paused_sandbox(sbx_id, outdir_root)
-                    print(f"⏸ Sandbox {sbx_id} paused. Resume with: python3 tools/e2b_kernel.py build --resume")
-                    print(f"  Or delete when done: python3 tools/e2b_kernel.py kill-paused")
+                    print(f"⏸ Sandbox {sbx_id} paused. Re-run Mainline Kernel (E2B) to resume automatically.", flush=True)
                 else:
-                    print("Warning: installed e2b SDK does not expose pause(); sandbox left running until timeout.", file=sys.stderr)
+                    print("Warning: installed e2b SDK does not expose pause(); sandbox left running until timeout.", file=sys.stderr, flush=True)
             except Exception as exc:
-                print(f"Warning: failed to pause sandbox {sbx_id}: {exc}", file=sys.stderr)
+                print(f"Warning: failed to pause sandbox {sbx_id}: {exc}", file=sys.stderr, flush=True)
 
 
+def cmd_logs(args: argparse.Namespace) -> int:
+    outdir_root = Path(args.outdir)
+    log_file = outdir_root / "e2b-live.log"
+    exit_file = outdir_root / "e2b.exit"
+    if not log_file.is_file():
+        print(f"No E2B build log found yet at {log_file}.")
+        print("Start 'Mainline Kernel (E2B)' first.")
+        return 1
+
+    with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+        while True:
+            chunk = f.read()
+            if chunk:
+                sys.stdout.write(chunk)
+                sys.stdout.flush()
+            if args.no_follow:
+                break
+            pid = _running_bg_pid(outdir_root)
+            if pid is None:
+                # Drain any final bytes written just before worker exited.
+                tail = f.read()
+                if tail:
+                    sys.stdout.write(tail)
+                    sys.stdout.flush()
+                break
+            time.sleep(0.25)
+
+    if exit_file.is_file():
+        try:
+            return int(exit_file.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            pass
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    outdir_root = Path(args.outdir)
+    pid = _running_bg_pid(outdir_root)
+    if not pid:
+        print("No background E2B build is currently running.")
+        return 0
+    print(f">>> Sending SIGINT to background E2B build (PID {pid}) so it pauses its sandbox cleanly…")
+    try:
+        os.kill(pid, signal.SIGINT)
+    except OSError as exc:
+        print(f"✖ Failed to signal PID {pid}: {exc}", file=sys.stderr)
+        return 1
+    for _ in range(40):
+        if not _pid_alive(pid):
+            print("✔ Background E2B build stopped cleanly.")
+            return 0
+        time.sleep(0.25)
+    print(f"Warning: PID {pid} is still shutting down/pausing sandbox; check logs.")
+    return 0
 
 
 def cmd_kill_paused(args: argparse.Namespace) -> int:
@@ -594,13 +875,12 @@ def cmd_kill_paused(args: argparse.Namespace) -> int:
 def cmd_boot_latest(args: argparse.Namespace) -> int:
     latest = Path(args.outdir) / "latest-e2b"
     if not latest.exists():
-        print(f"✖ No E2B build found at {latest}. Run 'Build Mainline Kernel (E2B)' first.", file=sys.stderr)
+        print(f"✖ No E2B build found at {latest}. Run 'Mainline Kernel (E2B)' first.", file=sys.stderr)
         return 1
 
     img_name = f"{args.name}-fb.img" if args.fb else f"{args.name}.img"
     img = latest / img_name
     if not img.is_file():
-        # Fall back to any boot-*.img in latest-e2b
         matches = sorted(latest.glob("boot-*.img"))
         if matches:
             img = matches[0]
@@ -627,7 +907,6 @@ def cmd_boot_latest(args: argparse.Namespace) -> int:
 def cmd_selftest(_args: argparse.Namespace) -> int:
     passed = 0
 
-    # 1. Preset resolution & hard E2B Hobby ceilings
     for pname, expected in (
         ("light", (4, 4096, 12288)),
         ("balanced", (6, 6144, 16384)),
@@ -637,27 +916,21 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         assert (s.cpu_count, s.memory_mb, s.min_free_disk_mb) == expected, f"{pname}: {s}"
         passed += 1
 
-    # 2. Over-limit clamping (must never exceed 8 vCPU / 8192 MiB / 25600 MiB free disk)
     clamped = clamp_resources("max", cpu_count=32, memory_mb=65536, min_free_disk_mb=99999)
-    assert clamped.cpu_count == E2B_MAX_CPU, clamped
-    assert clamped.memory_mb == E2B_MAX_MEMORY_MB, clamped
-    assert clamped.min_free_disk_mb == E2B_MAX_MIN_FREE_DISK_MB, clamped
+    assert (clamped.cpu_count, clamped.memory_mb, clamped.min_free_disk_mb) == (
+        E2B_MAX_CPU, E2B_MAX_MEMORY_MB, E2B_MAX_MIN_FREE_DISK_MB
+    )
     passed += 1
 
-    # 3. Under-limit & 128 MiB alignment clamping
     low = clamp_resources("light", cpu_count=0, memory_mb=2000, min_free_disk_mb=512)
-    assert low.cpu_count == E2B_MIN_CPU, low
-    assert low.memory_mb == 1920, low  # 128 MiB aligned
-    assert low.min_free_disk_mb == E2B_MIN_FREE_DISK_MB, low
+    assert (low.cpu_count, low.memory_mb, low.min_free_disk_mb) == (E2B_MIN_CPU, 1920, E2B_MIN_FREE_DISK_MB)
     passed += 1
 
-    # 4. Template setup script includes Clang, Rust 1.91.1 + rust-src, bindgen, and AOSP shim
     tscript = build_template_setup_script()
     for token in ("clang", "lld", "mkbootimg", "rust-src", "bindgen-cli", "/opt/aosp-shim"):
-        assert token in tscript, f"missing {token} in template script"
+        assert token in tscript, f"missing {token}"
     passed += 1
 
-    # 5. Remote kernel script generation for both test-boot and android modes
     s_test = build_remote_kernel_script(
         mode="test-boot",
         doha_repo=DEFAULT_DOHA_REPO,
@@ -670,7 +943,7 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         cmdline_extra="msm.separate_gpu_kms=1",
         jobs=6,
     )
-    assert "ANDROID=0" in s_test and "NO_FIRMWARE=1" in s_test and "initramfs bootimg" in s_test
+    assert "ANDROID=0" in s_test and "NO_FIRMWARE=1" in s_test and ".doha-patches-applied" in s_test
     passed += 1
 
     s_and = build_remote_kernel_script(
@@ -688,13 +961,15 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
     assert "ANDROID=1" in s_and and "for step in config kernel panels;" in s_and
     passed += 1
 
-    # 6. Preset-specific fixed-size template naming
     assert resolve_template_name("balanced") == f"{DEFAULT_TEMPLATE}-balanced"
-    assert resolve_template_name("light", "custom-tmpl") == "custom-tmpl"
+    assert resolve_template_name("light", "custom") == "custom"
     passed += 1
 
-    # 7. Idempotent resume guard & pause helper
-    assert ".doha-patches-applied" in s_test
+    fp1 = template_fingerprint(clamp_resources("light"))
+    fp2 = template_fingerprint(clamp_resources("balanced"))
+    assert len(fp1) == 16 and fp1 != fp2
+    passed += 1
+
     class _FakeSbx:
         def __init__(self): self.paused = False
         def pause(self): self.paused = True
@@ -710,50 +985,55 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="E2B sandbox backend for doha Linux 7.4 mainline kernel builds")
     sub = p.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("status", help="Check E2B SDK, API key, presets, and latest artifacts")
+    sub.add_parser("status", help="Check E2B SDK, API key, active/paused sandbox, and latest artifacts")
     sub.add_parser("selftest", help="Run offline unit tests (no API key or network needed)")
 
     def add_resource_flags(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--preset", choices=tuple(PRESETS), default="balanced", help="Resource preset (default: balanced)")
         sp.add_argument("--cpu", type=int, default=None, help=f"Override vCPUs (1..{E2B_MAX_CPU})")
         sp.add_argument("--memory-mb", type=int, default=None, help=f"Override RAM in MiB (1024..{E2B_MAX_MEMORY_MB})")
-        sp.add_argument(
-            "--min-free-disk-mb",
-            type=int,
-            default=None,
-            help=f"Override min free disk in MiB (4096..{E2B_MAX_MIN_FREE_DISK_MB})",
-        )
+        sp.add_argument("--min-free-disk-mb", type=int, default=None, help=f"Override min free disk in MiB (4096..{E2B_MAX_MIN_FREE_DISK_MB})")
         sp.add_argument("--template", default=None, help=f"Override E2B template name (default: {DEFAULT_TEMPLATE}-<preset>)")
 
-    sp_tmpl = sub.add_parser("setup-template", help="Build reusable E2B template with Clang/LLVM/Rust/mkbootimg")
+    sp_tmpl = sub.add_parser("setup-template", help="Build reusable E2B template with Clang 19/LLVM/Rust/mkbootimg")
     add_resource_flags(sp_tmpl)
     sp_tmpl.add_argument("--skip-cache", action="store_true", help="Rebuild template layers without cache")
 
-    sp_build = sub.add_parser("build", help="Compile Linux 7.4 mainline kernel in an E2B sandbox and download artifacts")
+    sp_build = sub.add_parser("build", help="Compile Linux 7.4 mainline kernel in E2B (auto-template + auto-resume)")
     add_resource_flags(sp_build)
-    sp_build.add_argument("--mode", choices=("test-boot", "android"), default="test-boot", help="test-boot (RAM fastboot boot) or android (ANDROID=1 Rust Binder)")
+    sp_build.add_argument("--mode", choices=("test-boot", "android"), default="test-boot")
     sp_build.add_argument("--doha-repo", default=DEFAULT_DOHA_REPO)
     sp_build.add_argument("--doha-branch", default=DEFAULT_DOHA_BRANCH)
     sp_build.add_argument("--linux-repo", default=DEFAULT_LINUX_REPO)
     sp_build.add_argument("--linux-tag", default=DEFAULT_LINUX_TAG)
-    sp_build.add_argument("--name", default="boot-mainline-7", help="Boot image base name")
-    sp_build.add_argument("--no-cfi", action="store_true", help="Disable SCS/kCFI on android builds")
-    sp_build.add_argument("--with-firmware", action="store_true", help="Attempt firmware staging (requires blobs in sandbox)")
+    sp_build.add_argument("--name", default="boot-mainline-7")
+    sp_build.add_argument("--no-cfi", action="store_true")
+    sp_build.add_argument("--with-firmware", action="store_true")
     sp_build.add_argument("--cmdline-extra", default="msm.separate_gpu_kms=1")
     sp_build.add_argument("--outdir", default=str(DEFAULT_OUTDIR))
-    sp_build.add_argument("--timeout", type=int, default=3000, help="Sandbox timeout in seconds (default: 3000)")
-    sp_build.add_argument("--resume", action="store_true", help="Resume the last paused E2B sandbox instead of creating a new one")
+    sp_build.add_argument("--timeout", type=int, default=3000)
+    sp_build.add_argument("--fresh", action="store_true", help="Ignore any paused sandbox and create a new one")
+    sp_build.add_argument("--rebuild-template", action="store_true", help="Force-rebuild template with --skip-cache before building")
     sp_build.add_argument("--sandbox-id", default="", help="Explicit E2B sandbox ID to resume")
-    sp_build.add_argument("--dry-run", action="store_true", help="Print remote build script without starting a sandbox")
+    sp_build.add_argument("--bg", action="store_true", help="Run detached in background and log to out-mainline/e2b-live.log")
+    sp_build.add_argument("--_bg-worker", action="store_true", help=argparse.SUPPRESS)
+    sp_build.add_argument("--dry-run", action="store_true")
+
+    sp_logs = sub.add_parser("logs", help="Follow or display the live E2B build log (out-mainline/e2b-live.log)")
+    sp_logs.add_argument("--outdir", default=str(DEFAULT_OUTDIR))
+    sp_logs.add_argument("--no-follow", action="store_true")
+
+    sp_stop = sub.add_parser("stop", help="Stop background E2B build cleanly (pauses sandbox instead of deleting)")
+    sp_stop.add_argument("--outdir", default=str(DEFAULT_OUTDIR))
 
     sp_kill = sub.add_parser("kill-paused", help="Delete the last paused E2B sandbox")
     sp_kill.add_argument("--outdir", default=str(DEFAULT_OUTDIR))
-    sp_kill.add_argument("--sandbox-id", default="", help="Explicit sandbox ID to delete")
+    sp_kill.add_argument("--sandbox-id", default="")
 
     sp_boot = sub.add_parser("boot-latest", help="RAM-only fastboot boot of the latest downloaded E2B image")
     sp_boot.add_argument("--outdir", default=str(DEFAULT_OUTDIR))
     sp_boot.add_argument("--name", default="boot-mainline-7")
-    sp_boot.add_argument("--fb", action="store_true", help="Boot the -fb.img (msm.modeset=0) fallback image")
+    sp_boot.add_argument("--fb", action="store_true")
     sp_boot.add_argument("--serial", default=os.environ.get("DOHA_TEST_SERIAL", ""))
     sp_boot.add_argument("--dry-run", action="store_true")
 
@@ -767,8 +1047,10 @@ def main(argv: list[str] | None = None) -> int:
         "status": cmd_status,
         "setup-template": cmd_setup_template,
         "build": cmd_build,
-        "boot-latest": cmd_boot_latest,
+        "logs": cmd_logs,
+        "stop": cmd_stop,
         "kill-paused": cmd_kill_paused,
+        "boot-latest": cmd_boot_latest,
         "selftest": cmd_selftest,
     }
     return dispatch[args.command](args)
