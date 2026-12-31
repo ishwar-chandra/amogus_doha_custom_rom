@@ -2648,6 +2648,24 @@ build)
     echo "ADB_KEY: copied $(basename "$ADB_KEY") to $NAME, build gets -adbkey suffix"
   fi
   if [ "$BRANCH" = "mainline" ] || [ "${MAINLINE:-0}" = 1 ]; then
+    if [ -z "${MODEM_IMG:-}" ]; then
+      for _cand in "$ROOT/img/modem_b.img" "$ROOT/img/modem_a.img" "$ROOT/img/modem.img" "$ROOT/img/NON-HLOS.bin" "$ROOT/img/NON-HLOS.bin.zst"; do
+        [ -f "$_cand" ] && { MODEM_IMG="$_cand"; break; }
+      done
+    fi
+    if [ -z "${BT_IMG:-}" ]; then
+      for _cand in "$ROOT/img/bluetooth_b.img" "$ROOT/img/bluetooth_a.img" "$ROOT/img/bluetooth.img" "$ROOT/img/BTFM.bin" "$ROOT/img/BTFM.bin.zst"; do
+        [ -f "$_cand" ] && { BT_IMG="$_cand"; break; }
+      done
+    fi
+    if [ -z "${PRIVATE_CAMERA_REGS_DIR:-}" ]; then
+      for _cdir in "$ROOT/img" "$ROOT/private-camera-regs" "$HOME/Documents/Moto_doha/private-camera-regs"; do
+        if [ -d "$_cdir" ] && { [ -f "$_cdir/s5k2x5-regs.h" ] || [ -f "$_cdir/s5kgm1-regs.h" ]; }; then
+          PRIVATE_CAMERA_REGS_DIR="$_cdir"
+          break
+        fi
+      done
+    fi
     if [ -n "${MODEM_IMG:-}" ]; then
       [ -f "$MODEM_IMG" ] || { echo "MODEM_IMG: no such file: $MODEM_IMG" >&2; exit 1; }
       gcloud_ compute scp "$MODEM_IMG" "$VM:modem.img" >/dev/null

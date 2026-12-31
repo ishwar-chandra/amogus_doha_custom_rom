@@ -1481,10 +1481,24 @@ class State:
                 v = os.environ.get(k, "").strip()
                 if v:
                     env[k] = v
+            img_dir = ROOT / "img"
+            if "MODEM_IMG" not in env:
+                for cand in ("modem_b.img", "modem_a.img", "modem.img", "NON-HLOS.bin", "NON-HLOS.bin.zst"):
+                    p = img_dir / cand
+                    if p.is_file():
+                        env["MODEM_IMG"] = str(p)
+                        break
+            if "BT_IMG" not in env:
+                for cand in ("bluetooth_b.img", "bluetooth_a.img", "bluetooth.img", "BTFM.bin", "BTFM.bin.zst"):
+                    p = img_dir / cand
+                    if p.is_file():
+                        env["BT_IMG"] = str(p)
+                        break
             if "PRIVATE_CAMERA_REGS_DIR" not in env:
-                default_cam = Path.home() / "Documents" / "Moto_doha" / "private-camera-regs"
-                if default_cam.is_dir() and any((default_cam / h).is_file() for h in ("s5k2x5-regs.h", "s5kgm1-regs.h")):
-                    env["PRIVATE_CAMERA_REGS_DIR"] = str(default_cam)
+                for cdir in (img_dir, ROOT / "private-camera-regs", Path.home() / "Documents" / "Moto_doha" / "private-camera-regs"):
+                    if cdir.is_dir() and any((cdir / h).is_file() for h in ("s5k2x5-regs.h", "s5kgm1-regs.h")):
+                        env["PRIVATE_CAMERA_REGS_DIR"] = str(cdir)
+                        break
         return env
 
     def pipeline_env(self) -> dict:

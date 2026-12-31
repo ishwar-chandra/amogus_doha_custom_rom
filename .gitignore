@@ -11,3 +11,4 @@ doha-vendor-local/
 doha-full-dump/
 doha-recovery-blobs/
 *-regs.h
+/img/
