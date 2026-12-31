@@ -431,6 +431,35 @@ def _clear_paused_sandbox(outdir: Path) -> None:
 
 
 
+
+def _discover_remote_paused_sandbox(e2b, key: str) -> str | None:
+    """Fallback: ask E2B API for an existing paused/running doha-kernel sandbox if local state was lost."""
+    Sandbox = e2b.Sandbox
+    list_fn = getattr(Sandbox, "list", None)
+    if not callable(list_fn):
+        return None
+    try:
+        kwargs = _filter_kwargs(list_fn, {"api_key": key})
+        SandboxQuery = getattr(e2b, "SandboxQuery", None)
+        SandboxState = getattr(e2b, "SandboxState", None)
+        if SandboxQuery is not None and SandboxState is not None:
+            states = [s for s in (getattr(SandboxState, "PAUSED", None), getattr(SandboxState, "RUNNING", None)) if s is not None]
+            if states and "query" in inspect.signature(list_fn).parameters:
+                kwargs["query"] = SandboxQuery(state=states)
+        paginator = list_fn(**kwargs)
+        items = paginator.next_items() if hasattr(paginator, "next_items") else list(paginator)
+        for item in items or []:
+            meta = getattr(item, "metadata", None) or {}
+            name = str(getattr(item, "name", "") or "")
+            sbx_id = str(getattr(item, "sandbox_id", "") or "")
+            if not sbx_id:
+                continue
+            if meta.get("app") == "doha-kernel" or name.startswith(DEFAULT_TEMPLATE):
+                return sbx_id
+    except Exception:
+        return None
+    return None
+
 def _parse_sha256sums(text: str) -> dict[str, str]:
     """Parse standard sha256sum output into {filename: hex_digest}."""
     out: dict[str, str] = {}
@@ -805,6 +834,12 @@ def _run_build_foreground(
     resume_id = ""
     if not args.fresh and not args.rebuild_template:
         resume_id = args.sandbox_id or (_load_paused_sandbox(outdir_root) or "")
+        if not resume_id:
+            found_id = _discover_remote_paused_sandbox(e2b, key)
+            if found_id:
+                resume_id = found_id
+                _save_paused_sandbox(resume_id, outdir_root)
+                print(f">>> Found existing E2B sandbox '{resume_id}' via E2B API — resuming instead of creating a new one", flush=True)
 
     if resume_id:
         print(f">>> Resuming paused E2B sandbox '{resume_id}' (timeout={args.timeout}s)", flush=True)
@@ -813,7 +848,7 @@ def _run_build_foreground(
             {"timeout": int(args.timeout), "api_key": key},
         )
         last_conn_exc: Exception | None = None
-        for attempt in range(1, 4):
+        for attempt in range(1, 6):
             try:
                 sbx = Sandbox.connect(resume_id, **connect_kwargs)
                 break
@@ -827,9 +862,9 @@ def _run_build_foreground(
                     resume_id = ""
                     last_conn_exc = None
                     break
-                if attempt < 3:
-                    wait_s = attempt * 2
-                    print(f"  ▲ Resume retry {attempt}/2 for sandbox '{resume_id}' in {wait_s}s ({exc})", flush=True)
+                if attempt < 5:
+                    wait_s = attempt * 3
+                    print(f"  ▲ Resume retry {attempt}/4 for sandbox '{resume_id}' in {wait_s}s ({exc})", flush=True)
                     time.sleep(wait_s)
         if sbx is None and last_conn_exc is not None:
             print(
@@ -858,6 +893,7 @@ def _run_build_foreground(
                 "template": tmpl_name,
                 "timeout": int(args.timeout),
                 "lifecycle": {"on_timeout": "pause"},
+                "metadata": {"app": "doha-kernel", "mode": args.mode},
                 "api_key": key,
             },
         )
