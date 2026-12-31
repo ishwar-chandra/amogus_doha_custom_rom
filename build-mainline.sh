@@ -26,6 +26,8 @@
 #   ADB_KEY              path to adbkey.pub (test builds only; enables adb root on fresh /data)
 #   CMDLINE_EXTRA        default: msm.separate_gpu_kms=1
 #   DOHA_IMS_PLMN        default: 405871 (Jio India)
+#   PRIVATE_CAMERA_REGS_DIR  optional local dir containing s5k2x5-regs.h and/or s5kgm1-regs.h
+#   CAMERA_BLOBS_DIR     optional local dir containing vendor libmmcamera_mot_s5k*.so (auto-extracts headers)
 #   JOBS                 compile parallelism (default: nproc)
 #   OUTDIR               output directory for boot.img + super_*.img (default: ./out-mainline)
 #   NAME                 output subfolder name (default: crdroid-mainline-YYYYMMDD-HHMM)
@@ -53,6 +55,8 @@ DOHA_IMS_PLMN=${DOHA_IMS_PLMN:-405871}
 JOBS=${JOBS:-$(nproc)}
 WITH_GAPPS=${WITH_GAPPS:-1}
 DEBLOAT=${DEBLOAT:-0}
+PRIVATE_CAMERA_REGS_DIR=${PRIVATE_CAMERA_REGS_DIR:-}
+CAMERA_BLOBS_DIR=${CAMERA_BLOBS_DIR:-}
 DEVICE=amogus_doha_mainline
 SUPER_DYNAMIC_LIMIT_BYTES=3854565376
 
@@ -183,12 +187,50 @@ do_kernel() {
     git -C "$KSRC" config user.email "doha-mainline@localhost"
     git -C "$KSRC" am "$DOHA_MAINLINE_DIR"/mainline/patches/*.patch
   fi
-  ANDROID=1 AOSP="$SRC" KSRC="$KSRC" KOUT="$KOUT" LOGDIR="$LOGDIR" \
-    "$DOHA_MAINLINE_DIR/mainline/build.sh" config
-  ANDROID=1 AOSP="$SRC" KSRC="$KSRC" KOUT="$KOUT" LOGDIR="$LOGDIR" \
-    "$DOHA_MAINLINE_DIR/mainline/build.sh" kernel
-  if [ -d "$KOUT/doha-camera-modules" ]; then
-    echo "ok: mainline kernel + camera modules built in $KOUT"
+  local cam_regs_dir="$PRIVATE_CAMERA_REGS_DIR"
+  if [ -z "$cam_regs_dir" ] && [ -n "$CAMERA_BLOBS_DIR" ]; then
+    cam_regs_dir="$WORK/private-camera-regs"
+    python3 "$HERE/tools/extract_camera_regs.py" --blobs-dir "$CAMERA_BLOBS_DIR" --out-dir "$cam_regs_dir"
+  fi
+
+  local cam_extra_frag="" cam_mods=()
+  if [ -n "$cam_regs_dir" ] && [ -d "$cam_regs_dir" ]; then
+    local frag="$WORK/config-private-camera.fragment"
+    : > "$frag"
+    if [ -f "$cam_regs_dir/s5k2x5-regs.h" ]; then
+      cp "$cam_regs_dir/s5k2x5-regs.h" "$KSRC/drivers/media/i2c/s5k2x5-regs.h"
+      echo "CONFIG_VIDEO_S5K2X5=m" >> "$frag"
+      cam_mods+=("drivers/media/i2c/s5k2x5.ko")
+    fi
+    if [ -f "$cam_regs_dir/s5kgm1-regs.h" ]; then
+      cp "$cam_regs_dir/s5kgm1-regs.h" "$KSRC/drivers/media/i2c/s5kgm1-regs.h"
+      echo "CONFIG_VIDEO_S5KGM1=m" >> "$frag"
+      cam_mods+=("drivers/media/i2c/s5kgm1.ko")
+    fi
+    if [ "${#cam_mods[@]}" -gt 0 ]; then
+      cam_extra_frag="${EXTRA_FRAGMENTS:-scs cfi} $frag"
+      echo "ok: enabled local-only camera sensor headers (${cam_mods[*]})"
+    fi
+  fi
+
+  if [ -n "$cam_extra_frag" ]; then
+    ANDROID=1 AOSP="$SRC" KSRC="$KSRC" KOUT="$KOUT" LOGDIR="$LOGDIR"       EXTRA_FRAGMENTS="$cam_extra_frag"       "$DOHA_MAINLINE_DIR/mainline/build.sh" config
+    ANDROID=1 AOSP="$SRC" KSRC="$KSRC" KOUT="$KOUT" LOGDIR="$LOGDIR"       EXTRA_FRAGMENTS="$cam_extra_frag"       "$DOHA_MAINLINE_DIR/mainline/build.sh" kernel
+  else
+    ANDROID=1 AOSP="$SRC" KSRC="$KSRC" KOUT="$KOUT" LOGDIR="$LOGDIR"       "$DOHA_MAINLINE_DIR/mainline/build.sh" config
+    ANDROID=1 AOSP="$SRC" KSRC="$KSRC" KOUT="$KOUT" LOGDIR="$LOGDIR"       "$DOHA_MAINLINE_DIR/mainline/build.sh" kernel
+  fi
+
+  if [ "${#cam_mods[@]}" -gt 0 ] && [ -d "$KOUT/doha-camera-modules" ]; then
+    local clang_dir
+    clang_dir=$(ls -d "$SRC"/prebuilts/clang/host/linux-x86/clang-r* | tail -1)
+    make -C "$KSRC" O="$KOUT" ARCH=arm64 LLVM=1 LLVM_IAS=1       PATH="$clang_dir/bin:$PATH" -j"$JOBS" "${cam_mods[@]}"
+    for m in "${cam_mods[@]}"; do
+      "$clang_dir/bin/llvm-strip" --strip-debug -o "$KOUT/doha-camera-modules/${m##*/}" "$KOUT/$m"
+    done
+    echo "ok: built local-only sensor modules into $KOUT/doha-camera-modules (${cam_mods[*]})"
+  elif [ -d "$KOUT/doha-camera-modules" ]; then
+    echo "ok: mainline kernel + base camera modules built in $KOUT (sensor modules skipped; set PRIVATE_CAMERA_REGS_DIR or CAMERA_BLOBS_DIR)"
   else
     echo "note: camera modules skipped (private sensor register patches not present in public repo)"
   fi
@@ -221,6 +263,18 @@ do_stage() {
     MODEM_IMG="${MODEM_IMG:-}" BT_IMG="${BT_IMG:-}" FW_STAGE="${FW_STAGE:-}" \
     ADB_KEY="${ADB_KEY:-}" \
     "$DOHA_MAINLINE_DIR/mainline/android/build.sh" sync
+
+  # Stage optional local-only sensor modules (s5k2x5.ko / s5kgm1.ko) if built in $KOUT
+  local staged_cm="$SRC/device/motorola/${DEVICE}-kernel/camera-modules"
+  if [ -d "$staged_cm" ] && [ -d "$KOUT/doha-camera-modules" ]; then
+    local sm
+    for sm in s5k2x5.ko s5kgm1.ko; do
+      if [ -f "$KOUT/doha-camera-modules/$sm" ]; then
+        cp "$KOUT/doha-camera-modules/$sm" "$staged_cm/$sm"
+        echo "ok: staged local-only camera sensor module $sm"
+      fi
+    done
+  fi
 
   local dev_mk="$SRC/device/motorola/$DEVICE/device.mk"
   # Ensure Jio IMS PLMN default is active
@@ -354,6 +408,9 @@ do_selftest() {
   td=$(mktemp -d)
   assert_ok env FW_STAGE="$td" bash -c 'source /dev/stdin; check_firmware_inputs' < <(declare -f check_firmware_inputs die)
   rm -rf "$td"
+
+  # 5. Verify clean-room camera register extractor CLI & syntax
+  assert_ok python3 "$HERE/tools/extract_camera_regs.py" --help >/dev/null
 
   echo "build-mainline.sh selftest: $pass passed, $fail failed"
   [ "$fail" -eq 0 ]

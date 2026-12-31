@@ -5,3 +5,9 @@
 /tools/.gms-trim.state*
 __pycache__/
 out-mainline/
+mainline-work/
+private-camera-regs/
+doha-vendor-local/
+doha-full-dump/
+doha-recovery-blobs/
+*-regs.h
