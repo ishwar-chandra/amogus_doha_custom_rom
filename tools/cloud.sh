@@ -2176,13 +2176,39 @@ if [ "${DOHA_LOCK_HELD:-0}" != 1 ]; then
 fi
 cd "$BUILD/manifest" || exit 90
 rm -f "$HOME/build.exit"
-./build.sh "$BUILD/src"; code=$?
-if [ "$code" = 0 ] && [ "${SYNC_ONLY:-0}" != 1 ] && [ "${VARIANT:-user}" = "user" ]; then
-  _ch=${OTA_CHANNEL:-$([ "${DEBLOAT:-1}" = 0 ] && echo vanilla || echo debloat)}
-  for _bp in "$BUILD/src/out/target/product/amogus_doha/system/build.prop" \
-             "$BUILD/src/out/target/product/amogus_doha/obj/ETC/system_build_prop_intermediates/build.prop"; do
-    [ -s "$_bp" ] && cp -f "$_bp" "$HOME/build.prop.$_ch" && break
-  done
+if [ "${MAINLINE_BUILD:-0}" = 1 ]; then
+  _ml_cmd="all"
+  [ "${SYNC_ONLY:-0}" = 1 ] && _ml_cmd="sync-rom"
+  _ml_cam=""
+  [ -d "$HOME/private-camera-regs" ] && _ml_cam="$HOME/private-camera-regs"
+  _ml_modem=""
+  [ -f "$HOME/modem.img" ] && _ml_modem="$HOME/modem.img"
+  _ml_bt=""
+  [ -f "$HOME/bt.img" ] && _ml_bt="$HOME/bt.img"
+  _ml_no_ret="${SELINUX_NO_RETURN:-$([ -n "${ADB_KEY:-}" ] && echo 0 || echo 1)}"
+  _ml_cmdline="${CMDLINE_EXTRA:-$([ -n "${ADB_KEY:-}" ] && echo 'msm.separate_gpu_kms=1 androidboot.doha.timeout=300' || echo 'msm.separate_gpu_kms=1')}"
+  SRC="$BUILD/src" WORK="$BUILD/mainline-work" OUTDIR="$BUILD/mainline-out" \
+    MODEM_IMG="$_ml_modem" BT_IMG="$_ml_bt" PRIVATE_CAMERA_REGS_DIR="$_ml_cam" \
+    SELINUX="${SELINUX:-enforcing}" SELINUX_NO_RETURN="$_ml_no_ret" \
+    CMDLINE_EXTRA="$_ml_cmdline" DEBLOAT="${DEBLOAT:-1}" WITH_GAPPS="${WITH_GAPPS:-1}" \
+    ./build-mainline.sh "$_ml_cmd"; code=$?
+  if [ "$code" = 0 ] && [ "${SYNC_ONLY:-0}" != 1 ]; then
+    _latest=$(ls -1dt "$BUILD/mainline-out"/crdroid-mainline-* 2>/dev/null | head -1 || true)
+    if [ -n "$_latest" ] && [ -d "$_latest" ]; then
+      mkdir -p "$BUILD/zips"
+      cp -f "$_latest"/*.img "$_latest"/SHA256SUMS "$BUILD/zips/" 2>/dev/null || true
+      [ -s "$_latest/system-build.prop" ] && cp -f "$_latest/system-build.prop" "$HOME/build.prop.mainline" || true
+    fi
+  fi
+else
+  ./build.sh "$BUILD/src"; code=$?
+  if [ "$code" = 0 ] && [ "${SYNC_ONLY:-0}" != 1 ] && [ "${VARIANT:-user}" = "user" ]; then
+    _ch=${OTA_CHANNEL:-$([ "${DEBLOAT:-1}" = 0 ] && echo vanilla || echo debloat)}
+    for _bp in "$BUILD/src/out/target/product/amogus_doha/system/build.prop" \
+               "$BUILD/src/out/target/product/amogus_doha/obj/ETC/system_build_prop_intermediates/build.prop"; do
+      [ -s "$_bp" ] && cp -f "$_bp" "$HOME/build.prop.$_ch" && break
+    done
+  fi
 fi
 echo "$code" > "$HOME/build.exit"
 echo "--- build.sh exited $code ---"
@@ -2198,8 +2224,10 @@ EOS
         # (vendor/extra/product.mk, adb_keys in recovery+product).
         adb_env=
         [ "$ADB_KEY_BUILD" = 1 ] && adb_env="ADB_KEY='$HOME/adbkey.pub' "
+        ml_build=0
+        [ "$BRANCH" = "mainline" ] && ml_build=1
         tmux new-session -d -s "$SESSION" \
-          "$adb_env DOHA_LOCK_HELD='${DOHA_LOCK_HELD:-0}' SKIP_SYNC='$SKIP_SYNC_BUILD' SYNC_ONLY='$SYNC_ONLY_BUILD' BUILD_TARGET='$BUILD_TARGET_BUILD' VARIANT='$VARIANT' DEBLOAT='$DEBLOAT_BUILD' WITH_GAPPS='$WITH_GAPPS_BUILD' OTA_CHANNEL='$CHANNEL' SYNC_JOBS='$SYNC_JOBS' JOBS='$JOBS_BUILD' REPO_DEPTH='$REPO_DEPTH' '$HOME/run-build.sh' 2>&1 | tee '$LOG'"
+          "$adb_env MAINLINE_BUILD='$ml_build' DOHA_LOCK_HELD='${DOHA_LOCK_HELD:-0}' SKIP_SYNC='$SKIP_SYNC_BUILD' SYNC_ONLY='$SYNC_ONLY_BUILD' BUILD_TARGET='$BUILD_TARGET_BUILD' VARIANT='$VARIANT' DEBLOAT='$DEBLOAT_BUILD' WITH_GAPPS='$WITH_GAPPS_BUILD' OTA_CHANNEL='$CHANNEL' SYNC_JOBS='$SYNC_JOBS' JOBS='$JOBS_BUILD' REPO_DEPTH='$REPO_DEPTH' '$HOME/run-build.sh' 2>&1 | tee '$LOG'"
         sleep 3; tmux ls
         echo "started in tmux '$SESSION'; log: $LOG" ;;
 
@@ -2618,6 +2646,27 @@ build)
     gcloud_ compute scp "$ADB_KEY" "$VM:adbkey.pub" >/dev/null
     adb_arg=1
     echo "ADB_KEY: copied $(basename "$ADB_KEY") to $NAME, build gets -adbkey suffix"
+  fi
+  if [ "$BRANCH" = "mainline" ] || [ "${MAINLINE:-0}" = 1 ]; then
+    if [ -n "${MODEM_IMG:-}" ]; then
+      [ -f "$MODEM_IMG" ] || { echo "MODEM_IMG: no such file: $MODEM_IMG" >&2; exit 1; }
+      gcloud_ compute scp "$MODEM_IMG" "$VM:modem.img" >/dev/null
+      echo "MODEM_IMG: uploaded $(basename "$MODEM_IMG") -> $NAME:~/modem.img"
+    fi
+    if [ -n "${BT_IMG:-}" ]; then
+      [ -f "$BT_IMG" ] || { echo "BT_IMG: no such file: $BT_IMG" >&2; exit 1; }
+      gcloud_ compute scp "$BT_IMG" "$VM:bt.img" >/dev/null
+      echo "BT_IMG: uploaded $(basename "$BT_IMG") -> $NAME:~/bt.img"
+    fi
+    if [ -n "${PRIVATE_CAMERA_REGS_DIR:-}" ] && [ -d "$PRIVATE_CAMERA_REGS_DIR" ]; then
+      gcloud_ compute ssh "$VM" --command "mkdir -p ~/private-camera-regs" >/dev/null
+      for _h in s5k2x5-regs.h s5kgm1-regs.h; do
+        if [ -f "$PRIVATE_CAMERA_REGS_DIR/$_h" ]; then
+          gcloud_ compute scp "$PRIVATE_CAMERA_REGS_DIR/$_h" "$VM:private-camera-regs/$_h" >/dev/null
+          echo "PRIVATE_CAMERA_REGS_DIR: uploaded $_h -> $NAME:~/private-camera-regs/$_h"
+        fi
+      done
+    fi
   fi
   install_idle_guard || true
   remote_exec build "$adb_arg" "$(ota_channel)" "${SKIP_SYNC:-0}" "${BUILD_TARGET:-bacon}"

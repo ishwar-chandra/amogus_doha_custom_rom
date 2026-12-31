@@ -1475,6 +1475,16 @@ class State:
             env["OTA_BRANCH"] = "ota"
         if self.skip_sync:
             env["SKIP_SYNC"] = "1"
+        if self.branch == "mainline":
+            env["MAINLINE"] = "1"
+            for k in ("MODEM_IMG", "BT_IMG", "PRIVATE_CAMERA_REGS_DIR", "SELINUX", "SELINUX_NO_RETURN", "CMDLINE_EXTRA"):
+                v = os.environ.get(k, "").strip()
+                if v:
+                    env[k] = v
+            if "PRIVATE_CAMERA_REGS_DIR" not in env:
+                default_cam = Path.home() / "Documents" / "Moto_doha" / "private-camera-regs"
+                if default_cam.is_dir() and any((default_cam / h).is_file() for h in ("s5k2x5-regs.h", "s5kgm1-regs.h")):
+                    env["PRIVATE_CAMERA_REGS_DIR"] = str(default_cam)
         return env
 
     def pipeline_env(self) -> dict:
@@ -2314,8 +2324,12 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         {
             "type": "ACTION",
             "cat": "BUILD",
-            "label": "Start Build",
-            "desc": "Pulls latest pushed commits on the VM, syncs sources, applies all 34 patches, and launches crDroid build in tmux 'doha'.",
+            "label": "Start Mainline Build (Linux 7.4)" if st.branch == "mainline" else "Start Build",
+            "desc": (
+                "Runs build-mainline.sh on the GCP VM (Linux 7.4 + crDroid 13.2 + open HALs), uploads MODEM_IMG/BT_IMG and optional private camera headers, and copies boot.img + super_*.img to zips/."
+                if st.branch == "mainline"
+                else "Pulls latest pushed commits on the VM, syncs sources, applies all 34 patches, and launches crDroid build in tmux 'doha'."
+            ),
             "warn": "REUSE TIP: Builds VARIANT=user and saves ~/build.prop.<variant>. When done, run 'Resume Pipeline' (NOT fresh Full Pipeline) so Stage 1 is reused in seconds.",
             "warn_level": "caution",
             "tip": "Streams launch output directly in the right pane without switching screens.",
