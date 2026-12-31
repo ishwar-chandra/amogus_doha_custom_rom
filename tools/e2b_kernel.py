@@ -40,6 +40,7 @@ DEFAULT_LINUX_REPO = os.environ.get(
 )
 DEFAULT_LINUX_TAG = os.environ.get("LINUX_TAG", "v7.4")
 DEFAULT_OUTDIR = ROOT / "out-mainline"
+LAST_SANDBOX_FILE = DEFAULT_OUTDIR / ".last-e2b-sandbox"
 
 # Hard E2B Hobby sandbox ceilings (8 vCPU, 8 GiB RAM, 25 GiB free disk ≈ 30 GB total).
 E2B_MAX_CPU = 8
@@ -222,21 +223,32 @@ echo ">>> [1/5] Environment & disk check"
 echo "CPU cores: $(nproc) (using -j{jobs}) | RAM: $(free -h | awk '/^Mem:/{{print $2}}')"
 df -h "$WORK"
 
-echo ">>> [2/5] Cloning doha-mainline ({doha_branch})"
-git clone --depth=1 --branch {shlex.quote(doha_branch)} --single-branch {shlex.quote(doha_repo)} "$DOHA_DIR"
+echo ">>> [2/5] Preparing doha-mainline ({doha_branch})"
+if [ -d "$DOHA_DIR/.git" ]; then
+  git -C "$DOHA_DIR" fetch --depth=1 origin {shlex.quote(doha_branch)}
+  git -C "$DOHA_DIR" checkout -B {shlex.quote(doha_branch)} "origin/{doha_branch}"
+else
+  git clone --depth=1 --branch {shlex.quote(doha_branch)} --single-branch {shlex.quote(doha_repo)} "$DOHA_DIR"
+fi
 echo "doha-mainline HEAD: $(git -C "$DOHA_DIR" rev-parse --short HEAD)"
 
-echo ">>> [3/5] Shallow-cloning Linux {linux_tag} and applying doha patches"
-git clone --depth=1 --branch {shlex.quote(linux_tag)} --single-branch {shlex.quote(linux_repo)} "$KSRC"
-git -C "$KSRC" config user.name "doha-e2b"
-git -C "$KSRC" config user.email "doha-e2b@localhost"
-shopt -s nullglob
-PATCHES=("$DOHA_DIR"/mainline/patches/*.patch)
-if [ "${{#PATCHES[@]}}" -gt 0 ]; then
-  git -C "$KSRC" am --3way "${{PATCHES[@]}}"
-  echo "Applied ${{#PATCHES[@]}} patch(es) cleanly."
+echo ">>> [3/5] Preparing Linux {linux_tag} and applying doha patches"
+if [ -f "$KSRC/.doha-patches-applied" ]; then
+  echo "Reusing already-patched Linux tree in $KSRC"
 else
-  echo "Warning: no patches found in $DOHA_DIR/mainline/patches/"
+  rm -rf "$KSRC"
+  git clone --depth=1 --branch {shlex.quote(linux_tag)} --single-branch {shlex.quote(linux_repo)} "$KSRC"
+  git -C "$KSRC" config user.name "doha-e2b"
+  git -C "$KSRC" config user.email "doha-e2b@localhost"
+  shopt -s nullglob
+  PATCHES=("$DOHA_DIR"/mainline/patches/*.patch)
+  if [ "${{#PATCHES[@]}}" -gt 0 ]; then
+    git -C "$KSRC" am --3way "${{PATCHES[@]}}"
+    echo "Applied ${{#PATCHES[@]}} patch(es) cleanly."
+  else
+    echo "Warning: no patches found in $DOHA_DIR/mainline/patches/"
+  fi
+  touch "$KSRC/.doha-patches-applied"
 fi
 
 echo ">>> [4/5] Building Linux {linux_tag} mainline kernel (mode={mode})"
@@ -289,6 +301,46 @@ def _filter_kwargs(fn, kwargs: dict) -> dict:
     return {k: v for k, v in kwargs.items() if k in sig.parameters}
 
 
+
+
+def _save_paused_sandbox(sandbox_id: str, outdir: Path) -> None:
+    try:
+        outdir.mkdir(parents=True, exist_ok=True)
+        (outdir / ".last-e2b-sandbox").write_text(sandbox_id.strip() + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _load_paused_sandbox(outdir: Path) -> str | None:
+    f = outdir / ".last-e2b-sandbox"
+    if not f.is_file():
+        return None
+    try:
+        val = f.read_text(encoding="utf-8").strip()
+        return val or None
+    except OSError:
+        return None
+
+
+def _clear_paused_sandbox(outdir: Path) -> None:
+    f = outdir / ".last-e2b-sandbox"
+    try:
+        if f.exists():
+            f.unlink()
+    except OSError:
+        pass
+
+
+def _pause_sandbox(sbx) -> bool:
+    """Pause sandbox (preserving disk + state) instead of killing it."""
+    for method in ("pause", "beta_pause"):
+        fn = getattr(sbx, method, None)
+        if callable(fn):
+            fn()
+            return True
+    return False
+
+
 def cmd_status(_args: argparse.Namespace) -> int:
     key = resolve_api_key()
     sdk_ok = False
@@ -314,6 +366,8 @@ def cmd_status(_args: argparse.Namespace) -> int:
         print(f"  Latest Output  : {latest.resolve()}")
     else:
         print("  Latest Output  : none yet")
+    paused_id = _load_paused_sandbox(DEFAULT_OUTDIR)
+    print(f"  Paused Sandbox : {paused_id or 'none'}")
     return 0 if (sdk_ok and key) else 1
 
 
@@ -400,20 +454,37 @@ def cmd_build(args: argparse.Namespace) -> int:
     os.environ["E2B_API_KEY"] = key
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f">>> Creating E2B sandbox from template '{tmpl_name}' ({spec.description})")
     Sandbox = e2b.Sandbox
-    create_kwargs = _filter_kwargs(
-        Sandbox.create,
-        {
-            "template": tmpl_name,
-            "timeout": int(args.timeout),
-            "api_key": key,
-        },
-    )
-    sbx = Sandbox.create(**create_kwargs)
+    outdir_root = Path(args.outdir)
+    resume_id = args.sandbox_id or (_load_paused_sandbox(outdir_root) if args.resume else None)
+    if args.resume and not resume_id:
+        print("✖ No paused sandbox ID found to resume. Start a fresh build instead.", file=sys.stderr)
+        return 1
+
+    if resume_id:
+        print(f">>> Resuming paused E2B sandbox '{resume_id}' (timeout={args.timeout}s)")
+        connect_kwargs = _filter_kwargs(
+            Sandbox.connect,
+            {"timeout": int(args.timeout), "api_key": key},
+        )
+        sbx = Sandbox.connect(resume_id, **connect_kwargs)
+    else:
+        print(f">>> Creating E2B sandbox from template '{tmpl_name}' ({spec.description})")
+        create_kwargs = _filter_kwargs(
+            Sandbox.create,
+            {
+                "template": tmpl_name,
+                "timeout": int(args.timeout),
+                "lifecycle": {"on_timeout": "pause"},
+                "api_key": key,
+            },
+        )
+        sbx = Sandbox.create(**create_kwargs)
+
+    sbx_id = getattr(sbx, "sandbox_id", resume_id or "unknown")
+    downloaded_ok = False
     try:
-        sbx_id = getattr(sbx, "sandbox_id", "unknown")
-        print(f">>> Sandbox {sbx_id} started (timeout={args.timeout}s)")
+        print(f">>> Sandbox {sbx_id} active (timeout={args.timeout}s; auto-pause on error/timeout)")
         sbx.files.write("/tmp/run-doha-kernel.sh", script)
         try:
             res = sbx.commands.run(
@@ -445,7 +516,14 @@ def cmd_build(args: argparse.Namespace) -> int:
             sha = hashlib.sha256(data).hexdigest()[:12]
             print(f"  ✔ {fname:32s} {len(data) / (1024 * 1024):6.2f} MiB  sha256:{sha}…")
 
-        latest_link = Path(args.outdir) / "latest-e2b"
+        # Verify core kernel artifact is present and non-empty locally before deleting sandbox.
+        expected_core = f"{args.name}.img" if args.mode == "test-boot" else "Image.gz"
+        core_path = out_dir / expected_core
+        if not core_path.is_file() or core_path.stat().st_size == 0:
+            print(f"✖ Expected artifact '{expected_core}' missing or empty locally; keeping sandbox paused.", file=sys.stderr)
+            return 1
+
+        latest_link = outdir_root / "latest-e2b"
         try:
             if latest_link.is_symlink() or latest_link.exists():
                 latest_link.unlink()
@@ -453,18 +531,64 @@ def cmd_build(args: argparse.Namespace) -> int:
         except OSError:
             pass
 
-        print(f"\n✔ Mainline kernel artifacts saved to: {out_dir}")
+        downloaded_ok = True
+        print(f"\n✔ Mainline kernel artifacts verified & saved locally to: {out_dir}")
         boot_img = out_dir / f"{args.name}.img"
         if boot_img.is_file():
             print("Safe RAM-only test boot (never touches flash; reboot returns to crDroid 4.14):")
             print(f"  fastboot boot {boot_img}")
         return 0
     finally:
-        print(">>> Killing E2B sandbox to stop billing…")
-        try:
+        if downloaded_ok:
+            print(f">>> Build & download verified — deleting E2B sandbox {sbx_id}…")
+            try:
+                sbx.kill()
+                _clear_paused_sandbox(outdir_root)
+            except Exception as exc:
+                print(f"Warning: failed to kill sandbox cleanly: {exc}", file=sys.stderr)
+        else:
+            print(f">>> Pausing E2B sandbox {sbx_id} to preserve build state & logs (not deleting)…")
+            try:
+                if _pause_sandbox(sbx):
+                    _save_paused_sandbox(sbx_id, outdir_root)
+                    print(f"⏸ Sandbox {sbx_id} paused. Resume with: python3 tools/e2b_kernel.py build --resume")
+                    print(f"  Or delete when done: python3 tools/e2b_kernel.py kill-paused")
+                else:
+                    print("Warning: installed e2b SDK does not expose pause(); sandbox left running until timeout.", file=sys.stderr)
+            except Exception as exc:
+                print(f"Warning: failed to pause sandbox {sbx_id}: {exc}", file=sys.stderr)
+
+
+
+
+def cmd_kill_paused(args: argparse.Namespace) -> int:
+    outdir_root = Path(args.outdir)
+    sbx_id = args.sandbox_id or _load_paused_sandbox(outdir_root)
+    if not sbx_id:
+        print("No saved paused E2B sandbox ID found.")
+        return 0
+    key = resolve_api_key()
+    if not key:
+        print(f"ERROR: E2B_API_KEY not set and {KEY_FILE} not found.", file=sys.stderr)
+        return 1
+    e2b = import_e2b()
+    os.environ["E2B_API_KEY"] = key
+    Sandbox = e2b.Sandbox
+    print(f">>> Deleting paused E2B sandbox {sbx_id}…")
+    kill_fn = getattr(Sandbox, "kill", None)
+    try:
+        if callable(kill_fn):
+            kill_kwargs = _filter_kwargs(kill_fn, {"api_key": key})
+            kill_fn(sbx_id, **kill_kwargs)
+        else:
+            sbx = Sandbox.connect(sbx_id, **_filter_kwargs(Sandbox.connect, {"api_key": key}))
             sbx.kill()
-        except Exception as exc:
-            print(f"Warning: failed to kill sandbox cleanly: {exc}", file=sys.stderr)
+        _clear_paused_sandbox(outdir_root)
+        print(f"✔ Deleted sandbox {sbx_id}.")
+        return 0
+    except Exception as exc:
+        print(f"✖ Failed to delete sandbox {sbx_id}: {exc}", file=sys.stderr)
+        return 1
 
 
 def cmd_boot_latest(args: argparse.Namespace) -> int:
@@ -569,6 +693,15 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
     assert resolve_template_name("light", "custom-tmpl") == "custom-tmpl"
     passed += 1
 
+    # 7. Idempotent resume guard & pause helper
+    assert ".doha-patches-applied" in s_test
+    class _FakeSbx:
+        def __init__(self): self.paused = False
+        def pause(self): self.paused = True
+    fs = _FakeSbx()
+    assert _pause_sandbox(fs) and fs.paused
+    passed += 1
+
     print(f"✔ e2b_kernel selftest: {passed}/{passed} passed.")
     return 0
 
@@ -609,7 +742,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_build.add_argument("--cmdline-extra", default="msm.separate_gpu_kms=1")
     sp_build.add_argument("--outdir", default=str(DEFAULT_OUTDIR))
     sp_build.add_argument("--timeout", type=int, default=3000, help="Sandbox timeout in seconds (default: 3000)")
+    sp_build.add_argument("--resume", action="store_true", help="Resume the last paused E2B sandbox instead of creating a new one")
+    sp_build.add_argument("--sandbox-id", default="", help="Explicit E2B sandbox ID to resume")
     sp_build.add_argument("--dry-run", action="store_true", help="Print remote build script without starting a sandbox")
+
+    sp_kill = sub.add_parser("kill-paused", help="Delete the last paused E2B sandbox")
+    sp_kill.add_argument("--outdir", default=str(DEFAULT_OUTDIR))
+    sp_kill.add_argument("--sandbox-id", default="", help="Explicit sandbox ID to delete")
 
     sp_boot = sub.add_parser("boot-latest", help="RAM-only fastboot boot of the latest downloaded E2B image")
     sp_boot.add_argument("--outdir", default=str(DEFAULT_OUTDIR))
@@ -629,6 +768,7 @@ def main(argv: list[str] | None = None) -> int:
         "setup-template": cmd_setup_template,
         "build": cmd_build,
         "boot-latest": cmd_boot_latest,
+        "kill-paused": cmd_kill_paused,
         "selftest": cmd_selftest,
     }
     return dispatch[args.command](args)
