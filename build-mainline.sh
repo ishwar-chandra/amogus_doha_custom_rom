@@ -51,24 +51,23 @@ SELINUX=${SELINUX:-enforcing}
 CMDLINE_EXTRA=${CMDLINE_EXTRA-msm.separate_gpu_kms=1}
 DOHA_IMS_PLMN=${DOHA_IMS_PLMN:-405871}
 JOBS=${JOBS:-$(nproc)}
+WITH_GAPPS=${WITH_GAPPS:-1}
+DEBLOAT=${DEBLOAT:-0}
 DEVICE=amogus_doha_mainline
+SUPER_DYNAMIC_LIMIT_BYTES=3854565376
 
 # crDroid userspace patches from amogus_doha_custom_rom that are safe on
 # mainline (explicitly excludes 4.14 kernel, device/motorola/amogus*,
 # vendor/motorola/*, device/qcom/*, vendor/qcom/*, and hardware/motorola).
 MAINLINE_SAFE_CRDROID_PATCHES=(
-  art
   frameworks/av
   frameworks/base
   frameworks/native
-  hardware/nxp/nfc
   packages/apps/Launcher3
   packages/apps/Settings
-  packages/apps/Updater
   packages/apps/crDroidSettings
   packages/modules/Connectivity
   system/security
-  system/sepolicy
   system/zygote
   vendor/lineage
 )
@@ -188,9 +187,11 @@ do_kernel() {
     "$DOHA_MAINLINE_DIR/mainline/build.sh" config
   ANDROID=1 AOSP="$SRC" KSRC="$KSRC" KOUT="$KOUT" LOGDIR="$LOGDIR" \
     "$DOHA_MAINLINE_DIR/mainline/build.sh" kernel
-  ANDROID=1 AOSP="$SRC" KSRC="$KSRC" KOUT="$KOUT" LOGDIR="$LOGDIR" \
-    "$DOHA_MAINLINE_DIR/mainline/build.sh" camera
-  echo "ok: mainline kernel + camera modules built in $KOUT"
+  if [ -d "$KOUT/doha-camera-modules" ]; then
+    echo "ok: mainline kernel + camera modules built in $KOUT"
+  else
+    echo "note: camera modules skipped (private sensor register patches not present in public repo)"
+  fi
 }
 
 do_mesa() {
@@ -212,7 +213,7 @@ do_stage() {
   [ -d "$SRC/.repo" ] || die "no crDroid source tree at $SRC (run: $0 sync-rom)"
 
   # Delegate staging to doha-mainline's own build.sh sync, pointed at our crDroid $SRC
-  TREE="$SRC" BASE="$SRC" KOUT="$KOUT" MESA_OUT="$MESA_OUT" \
+  DOHA_NO_DOCKER=1 TREE="$SRC" BASE="$SRC" KOUT="$KOUT" MESA_OUT="$MESA_OUT" \
     USERSPACE_SRC="$USERSPACE_SRC" REGDB_CACHE="$REGDB_CACHE" \
     OUTDIR="$OUTDIR" LOGDIR="$LOGDIR" NAME="$NAME" \
     SELINUX="$SELINUX" SELINUX_NO_RETURN="${SELINUX_NO_RETURN:-0}" \
@@ -221,9 +222,25 @@ do_stage() {
     ADB_KEY="${ADB_KEY:-}" \
     "$DOHA_MAINLINE_DIR/mainline/android/build.sh" sync
 
+  local dev_mk="$SRC/device/motorola/$DEVICE/device.mk"
   # Ensure Jio IMS PLMN default is active
-  if ! grep -q "DOHA_IMS_PLMN" "$SRC/device/motorola/$DEVICE/device.mk"; then
-    printf '\nDOHA_IMS_PLMN ?= %s\n' "$DOHA_IMS_PLMN" >> "$SRC/device/motorola/$DEVICE/device.mk"
+  if ! grep -q "DOHA_IMS_PLMN" "$dev_mk"; then
+    printf '\nDOHA_IMS_PLMN ?= %s\n' "$DOHA_IMS_PLMN" >> "$dev_mk"
+  fi
+
+  # Optional NikGapps Core baking (same extractor as 4.14 build.sh)
+  if [ "$WITH_GAPPS" = 1 ]; then
+    if [ ! -f "$SRC/vendor/nikgapps/nikgapps.mk" ]; then
+      python3 "$HERE/tools/studio.py" --extract-nikgapps "$SRC/vendor/nikgapps"
+    fi
+    if [ -f "$SRC/vendor/nikgapps/nikgapps.mk" ] && ! grep -q "vendor/nikgapps/nikgapps.mk" "$dev_mk"; then
+      printf '\nPRODUCT_SOONG_NAMESPACES += vendor/nikgapps\n$(call inherit-product, vendor/nikgapps/nikgapps.mk)\n' >> "$dev_mk"
+      echo "ok: wired NikGapps Core into $DEVICE/device.mk"
+    fi
+  fi
+
+  if [ "$DEBLOAT" = 1 ] && ! grep -q "DEBLOAT_BUILD" "$dev_mk"; then
+    printf '\nDEBLOAT_BUILD := true\n' >> "$dev_mk"
   fi
   echo "ok: staged crDroid 13.2 + mainline tree at $SRC"
 }
@@ -244,6 +261,9 @@ do_build() {
     cd "$SRC"
     export ALLOW_MISSING_DEPENDENCIES=true
     export DOHA_IMS_PLMN="$DOHA_IMS_PLMN"
+    if [ -n "${ADB_KEY:-}" ]; then
+      export BUILD_NUMBER="adbkey.$(date +%Y%m%d%H%M%S)"
+    fi
     if command -v ccache >/dev/null 2>&1; then
       export USE_CCACHE=1 CCACHE_EXEC
       CCACHE_EXEC=$(command -v ccache)
@@ -267,6 +287,18 @@ do_build() {
     tf=$(ls -t "$product"/obj/PACKAGING/target_files_intermediates/*"$DEVICE"-target_files*.zip | head -1)
     [ -f "$tf" ] || die "target-files zip not found in $product"
     echo "target files: $tf"
+
+    # Verify summed logical EROFS images fit inside the 3.854 GiB retrofit super partition
+    total_dyn=0
+    for part in system system_ext product vendor; do
+      if [ -f "$product/$part.img" ]; then
+        psz=$(stat -c %s "$product/$part.img")
+        total_dyn=$((total_dyn + psz))
+      fi
+    done
+    echo "dynamic partitions total: $((total_dyn / 1048576)) MiB / $((SUPER_DYNAMIC_LIMIT_BYTES / 1048576)) MiB"
+    [ "$total_dyn" -le "$SUPER_DYNAMIC_LIMIT_BYTES" ] || \
+      die "dynamic partitions ($total_dyn bytes) exceed super limit ($SUPER_DYNAMIC_LIMIT_BYTES bytes); try DEBLOAT=1 or WITH_GAPPS=0"
 
     rm -rf /tmp/doha-mainline-super && mkdir -p /tmp/doha-mainline-super
     PATH="$PWD/out/host/linux-x86/bin:$PATH" \
