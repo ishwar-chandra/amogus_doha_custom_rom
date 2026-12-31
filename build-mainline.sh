@@ -169,7 +169,33 @@ PYEOF
   fi
 }
 
+cleanup_legacy_414_tree() {
+  [ -d "$SRC" ] || return 0
+  # When resuming from a restored 4.14 backup, remove obsolete snippets/doha.xml
+  # working trees (never touching device/motorola/amogus_doha_mainline*) and
+  # reset the 4 legacy 4.14 kernel-workaround repos so repo sync succeeds cleanly.
+  local rel
+  for rel in     kernel/motorola/msm-4.14     hardware/motorola     device/motorola/amogus     device/motorola/amogus-kernel     device/motorola/amogus_doha     device/motorola/common     device/motorola/targets     device/qcom/common     device/qcom/qssi     device/sony/sepolicy     vendor/motorola     vendor/motorola-dolby     vendor/qcom/common     vendor/qcom/opensource/audio/sm8150     vendor/qcom/opensource/audio/st-hal     vendor/qcom/opensource/data-ipa-cfg-mgr     vendor/qcom/opensource/data-ipa-cfg-mgr-legacy     vendor/qcom/opensource/display-commonsys-intf     vendor/qcom/opensource/display/sm8150     vendor/qcom/opensource/gps/legacy     vendor/qcom/opensource/media/sm8150     vendor/qcom/opensource/recovery-ext     vendor/qcom/opensource/thermal     hardware/qcom/bootctrl     prebuilts/clang/host/linux-x86/clang-r383902; do
+    if [ -e "$SRC/$rel" ]; then
+      rm -rf "$SRC/$rel"
+      echo "cleanup: removed obsolete 4.14 tree $rel"
+    fi
+  done
+  # Fix AOSPA -> AOSP external/fastrpc hooks mismatch from 4.14 backups
+  if [ -d "$SRC/.repo/project-objects/android_external_fastrpc.git" ] ||      [ -d "$SRC/.repo/projects/external/fastrpc.git" ] && [ -d "$SRC/.repo/project-objects/platform/external/fastrpc.git" ]; then
+    rm -rf "$SRC/external/fastrpc"            "$SRC/.repo/projects/external/fastrpc.git"            "$SRC/.repo/project-objects/platform/external/fastrpc.git"            "$SRC/.repo/project-objects/android_external_fastrpc.git"
+    echo "cleanup: cleared stale external/fastrpc repo metadata"
+  fi
+  for rel in frameworks/av frameworks/native packages/modules/Connectivity system/zygote; do
+    if [ -d "$SRC/$rel/.git" ] || [ -f "$SRC/$rel/.git" ]; then
+      git -C "$SRC/$rel" reset --hard -q 2>/dev/null || true
+      git -C "$SRC/$rel" clean -fd -q 2>/dev/null || true
+    fi
+  done
+}
+
 do_sync_rom() {
+  cleanup_legacy_414_tree
   SYNC_ONLY=1 "$HERE/build.sh" "$SRC"
   apply_crdroid_userspace_patches
 }
@@ -410,6 +436,13 @@ do_selftest() {
 
   # 6. Verify default.xml does not sync 4.14 snippets/doha.xml on mainline
   assert_fail grep -q '<include name="snippets/doha.xml"' "$HERE/default.xml"
+
+  # 7. Verify cleanup_legacy_414_tree removes obsolete 4.14 dirs without touching amogus_doha_mainline
+  local ctd
+  ctd=$(mktemp -d)
+  mkdir -p "$ctd/kernel/motorola/msm-4.14" "$ctd/device/motorola/amogus_doha" "$ctd/device/motorola/amogus_doha_mainline"
+  assert_ok env SRC="$ctd" bash -c 'source /dev/stdin; cleanup_legacy_414_tree >/dev/null; [ ! -e "$SRC/kernel/motorola/msm-4.14" ] && [ ! -e "$SRC/device/motorola/amogus_doha" ] && [ -d "$SRC/device/motorola/amogus_doha_mainline" ]' < <(declare -f cleanup_legacy_414_tree)
+  rm -rf "$ctd"
 
   echo "build-mainline.sh selftest: $pass passed, $fail failed"
   [ "$fail" -eq 0 ]
