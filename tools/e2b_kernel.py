@@ -236,7 +236,7 @@ def build_remote_kernel_script(
     cmdline_extra: str,
     jobs: int,
 ) -> str:
-    """Generate the self-contained, resume-safe bash script executed inside E2B."""
+    """Generate the self-contained, step-resumable bash script executed inside E2B."""
     if mode not in ("test-boot", "android"):
         raise ValueError(f"Invalid mode '{mode}' (expected 'test-boot' or 'android')")
 
@@ -270,7 +270,8 @@ KOUT="$WORK/kernel-out"
 OUTDIR="$WORK/out"
 LOGDIR="$OUTDIR/logs"
 ARTDIR="$WORK/artifacts"
-mkdir -p "$WORK" "$KOUT" "$OUTDIR" "$LOGDIR" "$ARTDIR"
+STEPDIR="$WORK/.steps-{mode}"
+mkdir -p "$WORK" "$KOUT" "$OUTDIR" "$LOGDIR" "$ARTDIR" "$STEPDIR"
 export TMPDIR="$WORK/tmp"
 mkdir -p "$TMPDIR"
 
@@ -287,13 +288,16 @@ if [ -s "$ARTDIR/SHA256SUMS" ] && [ -s "$ARTDIR/{expected_core}" ]; then
 fi
 
 echo ">>> [2/5] Preparing doha-mainline ({doha_branch})"
-if [ -d "$DOHA_DIR/.git" ]; then
+if [ -d "$DOHA_DIR/.git" ] && [ -f "$KSRC/.doha-patches-applied" ]; then
+  echo "Reusing existing doha-mainline checkout ($(git -C "$DOHA_DIR" rev-parse --short HEAD)) to preserve incremental build"
+elif [ -d "$DOHA_DIR/.git" ]; then
   git -C "$DOHA_DIR" fetch --depth=1 origin {shlex.quote(doha_branch)}
   git -C "$DOHA_DIR" checkout -B {shlex.quote(doha_branch)} "origin/{doha_branch}"
+  echo "doha-mainline HEAD: $(git -C "$DOHA_DIR" rev-parse --short HEAD)"
 else
   git clone --depth=1 --branch {shlex.quote(doha_branch)} --single-branch {shlex.quote(doha_repo)} "$DOHA_DIR"
+  echo "doha-mainline HEAD: $(git -C "$DOHA_DIR" rev-parse --short HEAD)"
 fi
-echo "doha-mainline HEAD: $(git -C "$DOHA_DIR" rev-parse --short HEAD)"
 
 echo ">>> [3/5] Preparing Linux {linux_tag} and applying doha patches"
 if [ -f "$KSRC/.doha-patches-applied" ]; then
@@ -326,9 +330,42 @@ export NO_CFI={no_cfi_flag}
 export NO_FIRMWARE={no_fw_flag}
 export CMDLINE_EXTRA={shlex.quote(cmdline_extra)}
 
+step_is_done() {{
+  local s="$1"
+  case "$s" in
+    config)
+      # Never overwrite a valid .config on resume (make defconfig would force a full recompile).
+      [ -f "$KOUT/.config" ] && [ -f "$KOUT/.doha-config-stamp" ] && grep -qx "android=$ANDROID" "$KOUT/.doha-config-stamp"
+      ;;
+    kernel)
+      [ -f "$STEPDIR/kernel.done" ] && [ -s "$KOUT/arch/arm64/boot/Image.gz" ] && [ -s "$KOUT/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dtb" ]
+      ;;
+    panels)
+      [ -f "$STEPDIR/panels.done" ]
+      ;;
+    headers)
+      [ -f "$STEPDIR/headers.done" ] && [ -d "$KOUT/usr/include" ]
+      ;;
+    initramfs)
+      [ -f "$STEPDIR/initramfs.done" ] && [ -s "$OUTDIR/$NAME/initramfs-doha.cpio.xz" ]
+      ;;
+    bootimg)
+      [ -f "$STEPDIR/bootimg.done" ] && [ -s "$OUTDIR/$NAME.img" ] && [ -s "$OUTDIR/$NAME-fb.img" ]
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}}
+
 for step in {steps}; do
+  if step_is_done "$step"; then
+    echo ">>> Skipping mainline/build.sh $step (already completed in resumed sandbox)"
+    continue
+  fi
   echo ">>> Running mainline/build.sh $step"
   "$DOHA_DIR/mainline/build.sh" "$step"
+  touch "$STEPDIR/$step.done"
 done
 
 echo ">>> [5/5] Collecting artifacts"
@@ -352,7 +389,6 @@ ln -sfn "$ARTDIR" /tmp/doha-e2b-artifacts
 ls -lh "$ARTDIR"
 echo ">>> E2B kernel build complete"
 """
-
 
 def _filter_kwargs(fn, kwargs: dict) -> dict:
     """Keep only keyword arguments supported by the installed e2b SDK version."""
@@ -395,29 +431,101 @@ def _clear_paused_sandbox(outdir: Path) -> None:
 
 
 
-def _download_file_with_retry(sbx, remote_path: str, dest: Path, retries: int = 4) -> bytes:
-    """Download a file from E2B with HTTP/1.1 stream preference and retry backoff."""
+def _parse_sha256sums(text: str) -> dict[str, str]:
+    """Parse standard sha256sum output into {filename: hex_digest}."""
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) == 2 and len(parts[0]) == 64:
+            digest = parts[0].lower()
+            fname = parts[1].lstrip("*").strip()
+            if fname and "/" not in fname:
+                out[fname] = digest
+    return out
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _detect_remote_artifacts_dir(sbx, expected_core: str) -> str | None:
+    """Return remote artifacts directory if SHA256SUMS + expected core artifact already exist."""
+    cmd = (
+        f'for d in /tmp/doha-e2b-artifacts "$HOME/doha-e2b/artifacts" /tmp/doha-e2b/artifacts; do '
+        f'if [ -s "$d/SHA256SUMS" ] && [ -s "$d/{shlex.quote(expected_core)}" ]; then '
+        f'echo "$d"; break; fi; done'
+    )
+    try:
+        res = sbx.commands.run(cmd, timeout=30)
+        found = (getattr(res, "stdout", "") or "").strip()
+        return found or None
+    except Exception:
+        return None
+
+
+def _download_file_with_retry(
+    sbx,
+    remote_path: str,
+    dest: Path,
+    *,
+    expected_sha256: str | None = None,
+    retries: int = 4,
+) -> tuple[int, str, bool]:
+    """Download a file from E2B with SHA-256 skip-if-present, HTTP/1.1 stream, and retry backoff.
+
+    Returns (size_bytes, sha256_hex, skipped_cached).
+    """
+    if expected_sha256 and dest.is_file() and dest.stat().st_size > 0:
+        local_sha = _file_sha256(dest)
+        if local_sha == expected_sha256:
+            return dest.stat().st_size, local_sha, True
+
     last_exc: Exception | None = None
+    tmp_dest = dest.with_name(dest.name + ".part")
     for attempt in range(1, retries + 1):
         try:
             try:
                 stream = sbx.files.read(remote_path, format="stream")
-                chunks: list[bytes] = []
-                for chunk in stream:
-                    chunks.append(bytes(chunk))
-                data = b"".join(chunks)
+                h = hashlib.sha256()
+                total = 0
+                with tmp_dest.open("wb") as fh:
+                    for chunk in stream:
+                        b = bytes(chunk)
+                        fh.write(b)
+                        h.update(b)
+                        total += len(b)
+                got_sha = h.hexdigest().lower()
             except TypeError:
                 data = bytes(sbx.files.read(remote_path, format="bytes"))
-            dest.write_bytes(data)
-            return data
+                tmp_dest.write_bytes(data)
+                total = len(data)
+                got_sha = hashlib.sha256(data).hexdigest().lower()
+
+            if expected_sha256 and got_sha != expected_sha256:
+                raise RuntimeError(
+                    f"SHA-256 mismatch for {dest.name}: got {got_sha[:12]}, expected {expected_sha256[:12]}"
+                )
+            tmp_dest.replace(dest)
+            return total, got_sha, False
         except Exception as exc:
             last_exc = exc
+            try:
+                if tmp_dest.exists():
+                    tmp_dest.unlink()
+            except OSError:
+                pass
             if attempt < retries:
                 wait_s = attempt * 2
                 print(f"  ▲ Download retry {attempt}/{retries - 1} for {dest.name} in {wait_s}s ({exc})", flush=True)
                 time.sleep(wait_s)
     raise RuntimeError(f"Failed to download {remote_path} after {retries} attempts: {last_exc}") from last_exc
-
 
 def _pause_sandbox(sbx) -> bool:
     """Pause sandbox (preserving disk + state) instead of killing it."""
@@ -690,6 +798,7 @@ def _run_build_foreground(
     os.environ["E2B_API_KEY"] = key
     outdir_root.mkdir(parents=True, exist_ok=True)
     Sandbox = e2b.Sandbox
+    expected_core = f"{args.name}.img" if args.mode == "test-boot" else "Image.gz"
 
     # 1. Auto-resume saved paused sandbox unless --fresh or --rebuild-template was requested.
     sbx = None
@@ -699,17 +808,37 @@ def _run_build_foreground(
 
     if resume_id:
         print(f">>> Resuming paused E2B sandbox '{resume_id}' (timeout={args.timeout}s)", flush=True)
-        try:
-            connect_kwargs = _filter_kwargs(
-                Sandbox.connect,
-                {"timeout": int(args.timeout), "api_key": key},
+        connect_kwargs = _filter_kwargs(
+            Sandbox.connect,
+            {"timeout": int(args.timeout), "api_key": key},
+        )
+        last_conn_exc: Exception | None = None
+        for attempt in range(1, 4):
+            try:
+                sbx = Sandbox.connect(resume_id, **connect_kwargs)
+                break
+            except Exception as exc:
+                last_conn_exc = exc
+                msg = str(exc).lower()
+                if "not found" in msg or "404" in msg or "doesn't exist" in msg:
+                    print(f"Paused sandbox '{resume_id}' no longer exists on E2B; starting fresh.", flush=True)
+                    _clear_paused_sandbox(outdir_root)
+                    sbx = None
+                    resume_id = ""
+                    last_conn_exc = None
+                    break
+                if attempt < 3:
+                    wait_s = attempt * 2
+                    print(f"  ▲ Resume retry {attempt}/2 for sandbox '{resume_id}' in {wait_s}s ({exc})", flush=True)
+                    time.sleep(wait_s)
+        if sbx is None and last_conn_exc is not None:
+            print(
+                f"ERROR: Could not reconnect to paused sandbox '{resume_id}' due to a transient error: {last_conn_exc}\n"
+                f"Keeping '{resume_id}' saved so your build is not lost. Re-run to retry, or toggle Fresh to start over.",
+                file=sys.stderr,
+                flush=True,
             )
-            sbx = Sandbox.connect(resume_id, **connect_kwargs)
-        except Exception as exc:
-            print(f"Warning: could not resume paused sandbox '{resume_id}' ({exc}); starting fresh.", flush=True)
-            _clear_paused_sandbox(outdir_root)
-            sbx = None
-            resume_id = ""
+            return 1
 
     # 2. Ensure template exists & matches current debian:trixie/Clang 19 definition, then create sandbox.
     if sbx is None:
@@ -753,50 +882,84 @@ def _run_build_foreground(
                 return 1
 
     sbx_id = getattr(sbx, "sandbox_id", resume_id or "unknown")
+    # Save sandbox ID immediately so even an abrupt crash preserves auto-resume.
+    if sbx_id and sbx_id != "unknown":
+        _save_paused_sandbox(sbx_id, outdir_root)
+
     downloaded_ok = False
-    out_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir = outdir_root / f"in-progress-{args.mode}"
+    staging_dir.mkdir(parents=True, exist_ok=True)
     try:
         print(f">>> Sandbox {sbx_id} active (timeout={args.timeout}s; auto-pause on error/timeout)", flush=True)
-        sbx.files.write("/tmp/run-doha-kernel.sh", script)
-        try:
-            res = sbx.commands.run(
-                "bash /tmp/run-doha-kernel.sh",
-                timeout=int(args.timeout),
-                on_stdout=lambda chunk: sys.stdout.write(chunk) or sys.stdout.flush(),
-                on_stderr=lambda chunk: sys.stderr.write(chunk) or sys.stderr.flush(),
-            )
-            rc = int(getattr(res, "exit_code", 0))
-        except Exception as exc:
-            rc = int(getattr(exc, "exit_code", 1) or 1)
-            if not hasattr(exc, "exit_code"):
-                print(f"ERROR: E2B command stream interrupted: {exc}", file=sys.stderr, flush=True)
-                return 1
-        if rc != 0:
-            print(f"✖ Kernel build failed with exit code {rc}", file=sys.stderr, flush=True)
-            return rc
 
-        print(f">>> Downloading artifacts to {out_dir}", flush=True)
-        ls_res = sbx.commands.run("ls -1 /tmp/doha-e2b-artifacts/")
+        # Fast-path: if resuming a sandbox that already finished building, skip the build script entirely.
+        remote_art_dir = _detect_remote_artifacts_dir(sbx, expected_core) if resume_id else None
+        if remote_art_dir:
+            print(
+                f">>> Finished artifacts already present in {remote_art_dir} — skipping build and resuming download!",
+                flush=True,
+            )
+        else:
+            sbx.files.write("/tmp/run-doha-kernel.sh", script)
+            try:
+                res = sbx.commands.run(
+                    "bash /tmp/run-doha-kernel.sh",
+                    timeout=int(args.timeout),
+                    on_stdout=lambda chunk: sys.stdout.write(chunk) or sys.stdout.flush(),
+                    on_stderr=lambda chunk: sys.stderr.write(chunk) or sys.stderr.flush(),
+                )
+                rc = int(getattr(res, "exit_code", 0))
+            except Exception as exc:
+                rc = int(getattr(exc, "exit_code", 1) or 1)
+                if not hasattr(exc, "exit_code"):
+                    print(f"ERROR: E2B command stream interrupted: {exc}", file=sys.stderr, flush=True)
+                    return 1
+            if rc != 0:
+                print(f"✖ Kernel build failed with exit code {rc}", file=sys.stderr, flush=True)
+                return rc
+            remote_art_dir = _detect_remote_artifacts_dir(sbx, expected_core) or "/tmp/doha-e2b-artifacts"
+
+        print(f">>> Downloading artifacts (resumable) to {staging_dir}", flush=True)
+        ls_res = sbx.commands.run(f"ls -1 {shlex.quote(remote_art_dir)}/")
         files = [ln.strip() for ln in (ls_res.stdout or "").splitlines() if ln.strip()]
         if not files:
-            print("✖ No artifacts found in /tmp/doha-e2b-artifacts", file=sys.stderr, flush=True)
+            print(f"✖ No artifacts found in {remote_art_dir}", file=sys.stderr, flush=True)
             return 1
 
+        # Download SHA256SUMS first so we can verify & skip already-downloaded local files.
+        expected_hashes: dict[str, str] = {}
+        if "SHA256SUMS" in files:
+            sums_dest = staging_dir / "SHA256SUMS"
+            sz, sha, _ = _download_file_with_retry(sbx, f"{remote_art_dir}/SHA256SUMS", sums_dest, retries=4)
+            expected_hashes = _parse_sha256sums(sums_dest.read_text(encoding="utf-8", errors="replace"))
+            print(f"  ✔ {'SHA256SUMS':32s} {sz / (1024 * 1024):6.2f} MiB  sha256:{sha[:12]}…", flush=True)
+            files = [f for f in files if f != "SHA256SUMS"]
+
         for fname in files:
-            dest = out_dir / fname
+            dest = staging_dir / fname
             try:
-                data = _download_file_with_retry(sbx, f"/tmp/doha-e2b-artifacts/{fname}", dest, retries=4)
+                sz, sha, cached = _download_file_with_retry(
+                    sbx,
+                    f"{remote_art_dir}/{fname}",
+                    dest,
+                    expected_sha256=expected_hashes.get(fname),
+                    retries=4,
+                )
             except RuntimeError as exc:
                 print(f"✖ {exc}", file=sys.stderr, flush=True)
                 return 1
-            sha = hashlib.sha256(data).hexdigest()[:12]
-            print(f"  ✔ {fname:32s} {len(data) / (1024 * 1024):6.2f} MiB  sha256:{sha}…", flush=True)
+            tag = " (resumed/cached)" if cached else ""
+            print(f"  ✔ {fname:32s} {sz / (1024 * 1024):6.2f} MiB  sha256:{sha[:12]}…{tag}", flush=True)
 
-        expected_core = f"{args.name}.img" if args.mode == "test-boot" else "Image.gz"
-        core_path = out_dir / expected_core
+        core_path = staging_dir / expected_core
         if not core_path.is_file() or core_path.stat().st_size == 0:
             print(f"✖ Expected artifact '{expected_core}' missing or empty locally; keeping sandbox paused.", file=sys.stderr, flush=True)
             return 1
+
+        # Finalize staging_dir -> timestamped out_dir once all artifacts are verified.
+        if out_dir.exists():
+            shutil.rmtree(out_dir)
+        staging_dir.rename(out_dir)
 
         latest_link = outdir_root / "latest-e2b"
         try:
@@ -834,7 +997,6 @@ def _run_build_foreground(
                     print("Warning: installed e2b SDK does not expose pause(); sandbox left running until timeout.", file=sys.stderr, flush=True)
             except Exception as exc:
                 print(f"Warning: failed to pause sandbox {sbx_id}: {exc}", file=sys.stderr, flush=True)
-
 
 def cmd_logs(args: argparse.Namespace) -> int:
     outdir_root = Path(args.outdir)
@@ -1025,6 +1187,32 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         def pause(self): self.paused = True
     fs = _FakeSbx()
     assert _pause_sandbox(fs) and fs.paused
+    passed += 1
+
+    assert "step_is_done" in s_test and 'grep -qx "android=$ANDROID"' in s_test
+    passed += 1
+
+    parsed = _parse_sha256sums(
+        "5a093cc9d74dda292e8d2483acf2da6275242b1eb7aea9f97a3f62176236b6c2  boot-mainline-7.img\n"
+        "ba20bb9c672f4fe67a0be04c13bb809335b582311bd2e3c10babd0c0b4c295ed  boot-mainline-7-fb.img\n"
+    )
+    assert parsed["boot-mainline-7.img"].startswith("5a093cc9")
+    assert parsed["boot-mainline-7-fb.img"].startswith("ba20bb9c")
+    passed += 1
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        cached_f = Path(td) / "Image.gz"
+        payload = b"kernel-test-bytes"
+        cached_f.write_bytes(payload)
+        want_sha = hashlib.sha256(payload).hexdigest()
+        class _FailIfReadSbx:
+            class files:
+                @staticmethod
+                def read(*_a, **_kw):
+                    raise AssertionError("should not re-download verified cached file")
+        sz, sha, skipped = _download_file_with_retry(_FailIfReadSbx(), "/remote/Image.gz", cached_f, expected_sha256=want_sha)
+        assert skipped and sz == len(payload) and sha == want_sha
     passed += 1
 
     print(f"✔ e2b_kernel selftest: {passed}/{passed} passed.")
