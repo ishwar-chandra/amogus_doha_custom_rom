@@ -252,7 +252,17 @@ export PATH="/opt/rust/cargo/bin:/usr/bin:/bin:$PATH"
 export RUSTUP_HOME=/opt/rust/rustup
 export CARGO_HOME=/opt/rust/cargo
 
-WORK=/tmp/doha-e2b
+WORK="$HOME/doha-e2b"
+# On debian:trixie /tmp is a small RAM tmpfs (~3.9G); migrate any paused /tmp/doha-e2b onto root disk.
+if [ -d /tmp/doha-e2b ] && [ ! -L /tmp/doha-e2b ]; then
+  echo ">>> Migrating /tmp/doha-e2b (tmpfs) -> $WORK (root disk) to keep compiled objects..."
+  rm -rf "$WORK"
+  mv /tmp/doha-e2b "$WORK"
+  ln -s "$WORK" /tmp/doha-e2b
+  WORK=/tmp/doha-e2b
+elif [ -L /tmp/doha-e2b ]; then
+  WORK=/tmp/doha-e2b
+fi
 DOHA_DIR="$WORK/doha-mainline"
 KSRC="$WORK/linux-src"
 KOUT="$WORK/kernel-out"
@@ -260,11 +270,13 @@ OUTDIR="$WORK/out"
 LOGDIR="$OUTDIR/logs"
 ARTDIR="$WORK/artifacts"
 mkdir -p "$WORK" "$KOUT" "$OUTDIR" "$LOGDIR" "$ARTDIR"
+export TMPDIR="$WORK/tmp"
+mkdir -p "$TMPDIR"
 
 echo ">>> [1/5] Environment & toolchain check"
 echo "CPU cores: $(nproc) (using -j{jobs}) | RAM: $(free -h | awk '/^Mem:/{{print $2}}')"
 clang --version | head -n 1
-df -h "$WORK"
+df -h "$HOME"
 
 echo ">>> [2/5] Preparing doha-mainline ({doha_branch})"
 if [ -d "$DOHA_DIR/.git" ]; then
@@ -328,6 +340,7 @@ if [ -d "$KOUT/doha-camera-modules" ]; then
 fi
 
 (cd "$ARTDIR" && sha256sum * > SHA256SUMS)
+ln -sfn "$ARTDIR" /tmp/doha-e2b-artifacts
 ls -lh "$ARTDIR"
 echo ">>> E2B kernel build complete"
 """
@@ -729,14 +742,14 @@ def _run_build_foreground(
             return rc
 
         print(f">>> Downloading artifacts to {out_dir}", flush=True)
-        ls_res = sbx.commands.run("ls -1 /tmp/doha-e2b/artifacts")
+        ls_res = sbx.commands.run("ls -1 /tmp/doha-e2b-artifacts/")
         files = [ln.strip() for ln in (ls_res.stdout or "").splitlines() if ln.strip()]
         if not files:
-            print("✖ No artifacts found in /tmp/doha-e2b/artifacts", file=sys.stderr, flush=True)
+            print("✖ No artifacts found in /tmp/doha-e2b-artifacts", file=sys.stderr, flush=True)
             return 1
 
         for fname in files:
-            data = sbx.files.read(f"/tmp/doha-e2b/artifacts/{fname}", format="bytes")
+            data = sbx.files.read(f"/tmp/doha-e2b-artifacts/{fname}", format="bytes")
             dest = out_dir / fname
             dest.write_bytes(data)
             sha = hashlib.sha256(data).hexdigest()[:12]
