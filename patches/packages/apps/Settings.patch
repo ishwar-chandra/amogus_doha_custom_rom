@@ -30,3 +30,42 @@ diff --git a/src/com/android/settings/network/tether/TetherScreen.kt b/src/com/a
 +        context.getText(R.string.tether_settings_title_all)
 
      override val availabilityDescription = "The device must support tethering."
+diff --git a/src/com/android/settings/development/AnimatorDurationScalePreferenceController.java b/src/com/android/settings/development/AnimatorDurationScalePreferenceController.java
+--- a/src/com/android/settings/development/AnimatorDurationScalePreferenceController.java
++++ b/src/com/android/settings/development/AnimatorDurationScalePreferenceController.java
+@@ -36,7 +36,8 @@ public class AnimatorDurationScalePreferenceController extends DeveloperOptionsP
+     @VisibleForTesting
+     static final int ANIMATOR_DURATION_SCALE_SELECTOR = 2;
+     @VisibleForTesting
+-    static final float DEFAULT_VALUE = 1;
++    // doha: keep 0.5x default (instead of 1x) when Developer options is turned off.
++    static final float DEFAULT_VALUE = 0.5f;
+ 
+     private final IWindowManager mWindowManager;
+     private final String[] mListValues;
+diff --git a/src/com/android/settings/development/TransitionAnimationScalePreferenceController.java b/src/com/android/settings/development/TransitionAnimationScalePreferenceController.java
+--- a/src/com/android/settings/development/TransitionAnimationScalePreferenceController.java
++++ b/src/com/android/settings/development/TransitionAnimationScalePreferenceController.java
+@@ -37,7 +37,8 @@ public class TransitionAnimationScalePreferenceController extends
+     @VisibleForTesting
+     static final int TRANSITION_ANIMATION_SCALE_SELECTOR = 1;
+     @VisibleForTesting
+-    static final float DEFAULT_VALUE = 1;
++    // doha: keep 0.5x default (instead of 1x) when Developer options is turned off.
++    static final float DEFAULT_VALUE = 0.5f;
+ 
+     private final IWindowManager mWindowManager;
+     private final String[] mListValues;
+diff --git a/src/com/android/settings/development/WindowAnimationScalePreferenceController.java b/src/com/android/settings/development/WindowAnimationScalePreferenceController.java
+--- a/src/com/android/settings/development/WindowAnimationScalePreferenceController.java
++++ b/src/com/android/settings/development/WindowAnimationScalePreferenceController.java
+@@ -37,7 +37,8 @@ public class WindowAnimationScalePreferenceController extends
+     @VisibleForTesting
+     static final int WINDOW_ANIMATION_SCALE_SELECTOR = 0;
+     @VisibleForTesting
+-    static final float DEFAULT_VALUE = 1;
++    // doha: keep 0.5x default (instead of 1x) when Developer options is turned off.
++    static final float DEFAULT_VALUE = 0.5f;
+ 
+     private final IWindowManager mWindowManager;
+     private final String[] mListValues;
