@@ -1,0 +1,339 @@
+#!/usr/bin/env bash
+# Build crDroid 13.2 (Android 17) for Motorola Moto G8 Plus (doha, XT2019-1)
+# on the Linux 7.4 mainline kernel using ishwar-chandra/doha-mainline
+# (doha-bringup) + ishwar-chandra/qcom-open-daemons (doha-bringup).
+#
+# Runs natively on a Linux build VM (no Docker required for the Android build;
+# Mesa uses mainline/android/mesa/build-mesa.sh if MESA_OUT is not prebuilt).
+#
+# Usage:
+#   ./build-mainline.sh [sync-rom|kernel|mesa|stage|build|all|selftest]
+#
+# Required for stage/all (cannot live in git — extract from your own phone):
+#   MODEM_IMG   path to modem_a.img / modem_b.img / NON-HLOS.bin (or .zst)
+#   BT_IMG      path to bluetooth_a.img / bluetooth_b.img / BTFM.bin (or .zst)
+#   (OR set FW_STAGE=/path/to/fw-stage created by doha-mainline/mainline/firmware/extract.sh)
+#
+# Optional environment variables:
+#   SRC                  crDroid 13.2 source dir (default: ./crdroid)
+#   WORK                 mainline workspace dir (default: ./mainline-work)
+#   DOHA_MAINLINE_REPO   default: https://github.com/ishwar-chandra/doha-mainline.git
+#   DOHA_MAINLINE_BRANCH default: doha-bringup
+#   LINUX_REPO           default: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
+#   LINUX_TAG            default: v7.4
+#   SELINUX              enforcing (default) | permissive
+#   SELINUX_NO_RETURN    1 to allow enforcing without bring-up timeout timer
+#   ADB_KEY              path to adbkey.pub (test builds only; enables adb root on fresh /data)
+#   CMDLINE_EXTRA        default: msm.separate_gpu_kms=1
+#   DOHA_IMS_PLMN        default: 405871 (Jio India)
+#   JOBS                 compile parallelism (default: nproc)
+#   OUTDIR               output directory for boot.img + super_*.img (default: ./out-mainline)
+#   NAME                 output subfolder name (default: crdroid-mainline-YYYYMMDD-HHMM)
+set -euo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SRC=${SRC:-$PWD/crdroid}
+WORK=${WORK:-$PWD/mainline-work}
+DOHA_MAINLINE_REPO=${DOHA_MAINLINE_REPO:-https://github.com/ishwar-chandra/doha-mainline.git}
+DOHA_MAINLINE_BRANCH=${DOHA_MAINLINE_BRANCH:-doha-bringup}
+DOHA_MAINLINE_DIR=${DOHA_MAINLINE_DIR:-$WORK/doha-mainline}
+LINUX_REPO=${LINUX_REPO:-https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git}
+LINUX_TAG=${LINUX_TAG:-v7.4}
+KSRC=${KSRC:-$WORK/linux-7.4-doha}
+KOUT=${KOUT:-$WORK/kernel-out-android}
+MESA_OUT=${MESA_OUT:-$WORK/mesa-out}
+USERSPACE_SRC=${USERSPACE_SRC:-$WORK/userspace-src}
+REGDB_CACHE=${REGDB_CACHE:-$WORK/wireless-regdb}
+OUTDIR=${OUTDIR:-$PWD/out-mainline}
+LOGDIR=${LOGDIR:-$OUTDIR/logs}
+NAME=${NAME:-crdroid-mainline-$(date +%Y%m%d-%H%M)}
+SELINUX=${SELINUX:-enforcing}
+CMDLINE_EXTRA=${CMDLINE_EXTRA-msm.separate_gpu_kms=1}
+DOHA_IMS_PLMN=${DOHA_IMS_PLMN:-405871}
+JOBS=${JOBS:-$(nproc)}
+DEVICE=amogus_doha_mainline
+
+# crDroid userspace patches from amogus_doha_custom_rom that are safe on
+# mainline (explicitly excludes 4.14 kernel, device/motorola/amogus*,
+# vendor/motorola/*, device/qcom/*, vendor/qcom/*, and hardware/motorola).
+MAINLINE_SAFE_CRDROID_PATCHES=(
+  art
+  frameworks/av
+  frameworks/base
+  frameworks/native
+  hardware/nxp/nfc
+  packages/apps/Launcher3
+  packages/apps/Settings
+  packages/apps/Updater
+  packages/apps/crDroidSettings
+  packages/modules/Connectivity
+  system/security
+  system/sepolicy
+  system/zygote
+  vendor/lineage
+)
+
+die() { printf 'build-mainline: %s\n' "$*" >&2; exit 1; }
+
+normalize_name() {
+  case "$SELINUX" in
+    permissive)
+      case "$NAME" in *-permissive) ;; *) NAME="$NAME-permissive" ;; esac ;;
+    enforcing)
+      NAME="${NAME%-adbkey}"
+      case "$NAME" in *-enforcing) ;; *) NAME="$NAME-enforcing" ;; esac ;;
+    *) die "SELINUX must be permissive or enforcing (got: $SELINUX)" ;;
+  esac
+  [ -z "${ADB_KEY:-}" ] || case "$NAME" in *-adbkey) ;; *) NAME="$NAME-adbkey" ;; esac
+}
+
+check_selinux_return_guard() {
+  [ "$SELINUX" = enforcing ] && [ "${SELINUX_NO_RETURN:-0}" != 1 ] || return 0
+  [ -n "${ADB_KEY:-}" ] ||
+    die "SELINUX=enforcing without ADB_KEY: set SELINUX_NO_RETURN=1 (for interactive recovery/power-key) or pass ADB_KEY + androidboot.doha.timeout=<s> + androidboot.slot_suffix=_a|_b in CMDLINE_EXTRA"
+  [[ " $CMDLINE_EXTRA " =~ " androidboot.doha.timeout="[1-9][0-9]*" " ]] ||
+    die "SELINUX=enforcing with return guard needs androidboot.doha.timeout=<seconds> in CMDLINE_EXTRA (or SELINUX_NO_RETURN=1)"
+}
+
+check_firmware_inputs() {
+  if [ -n "${FW_STAGE:-}" ]; then
+    [ -d "$FW_STAGE" ] || die "FW_STAGE=$FW_STAGE does not exist"
+    return 0
+  fi
+  [ -n "${MODEM_IMG:-}" ] && [ -f "$MODEM_IMG" ] ||
+    die "MODEM_IMG not set or missing (extract modem_a.img/modem_b.img or stock NON-HLOS.bin, or set FW_STAGE)"
+  [ -n "${BT_IMG:-}" ] && [ -f "$BT_IMG" ] ||
+    die "BT_IMG not set or missing (extract bluetooth_a.img/bluetooth_b.img or stock BTFM.bin, or set FW_STAGE)"
+}
+
+ensure_doha_mainline() {
+  mkdir -p "$WORK"
+  if [ ! -d "$DOHA_MAINLINE_DIR/.git" ]; then
+    git clone --branch "$DOHA_MAINLINE_BRANCH" --single-branch "$DOHA_MAINLINE_REPO" "$DOHA_MAINLINE_DIR"
+  else
+    git -C "$DOHA_MAINLINE_DIR" fetch origin "$DOHA_MAINLINE_BRANCH"
+    git -C "$DOHA_MAINLINE_DIR" checkout -B "$DOHA_MAINLINE_BRANCH" "origin/$DOHA_MAINLINE_BRANCH"
+  fi
+  echo "ok: doha-mainline ($DOHA_MAINLINE_BRANCH @ $(git -C "$DOHA_MAINLINE_DIR" rev-parse --short HEAD))"
+}
+
+apply_crdroid_userspace_patches() {
+  local proj patchfile
+  for proj in "${MAINLINE_SAFE_CRDROID_PATCHES[@]}"; do
+    patchfile="$HERE/patches/$proj.patch"
+    [ -f "$patchfile" ] || continue
+    [ -d "$SRC/$proj" ] || { echo "warn: $SRC/$proj missing, skipping $proj.patch"; continue; }
+    if git -C "$SRC/$proj" apply --check "$patchfile" 2>/dev/null; then
+      git -C "$SRC/$proj" apply "$patchfile"
+      echo "applied crDroid patch: $proj"
+    elif git -C "$SRC/$proj" apply --reverse --check "$patchfile" 2>/dev/null; then
+      echo "already applied crDroid patch: $proj"
+    else
+      echo "warn: crDroid patch $proj did not apply cleanly (check manually if needed)"
+    fi
+  done
+
+  # BSNL India default APN fix (strip default from legacy proxy bsnllive when bsnlnet exists)
+  local apns="$SRC/vendor/lineage/prebuilt/common/etc/apns-conf.xml"
+  if [ -f "$apns" ]; then
+    python3 - "$apns" <<'PYEOF'
+import re, sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8", errors="surrogateescape")
+apn_tag_re = re.compile(r'<apn\b[^>]*/>', re.S)
+attr_re = re.compile(r'(\w+)="([^"]*)"')
+bsnlnet_pairs = set()
+for m in apn_tag_re.finditer(txt):
+    a = dict(attr_re.findall(m.group(0)))
+    if a.get("mcc") == "404" and a.get("apn", "").lower() == "bsnlnet" and not a.get("proxy", "").strip():
+        if "default" in [t.strip().lower() for t in a.get("type", "").split(",")]:
+            bsnlnet_pairs.add((a.get("mcc", ""), a.get("mnc", "")))
+changed = [0]
+def fix(m):
+    tag = m.group(0)
+    a = dict(attr_re.findall(tag))
+    if (a.get("mcc", ""), a.get("mnc", "")) in bsnlnet_pairs and a.get("apn", "").lower() == "bsnllive" and a.get("proxy", "").strip():
+        types = [t.strip() for t in a.get("type", "").split(",") if t.strip()]
+        nt = [t for t in types if t.lower() != "default"]
+        if len(nt) != len(types):
+            changed[0] += 1
+            rep = ",".join(nt) if nt else "wap"
+            return re.sub(r'type="[^"]*"', f'type="{rep}"', tag, count=1)
+    return tag
+new_txt = apn_tag_re.sub(fix, txt)
+if changed[0]:
+    p.write_text(new_txt, encoding="utf-8", errors="surrogateescape")
+    print(f"ok: stripped 'default' from {changed[0]} legacy proxy bsnllive APN(s)")
+PYEOF
+  fi
+}
+
+do_sync_rom() {
+  SYNC_ONLY=1 "$HERE/build.sh" "$SRC"
+  apply_crdroid_userspace_patches
+}
+
+do_kernel() {
+  [ -d "$SRC/prebuilts/clang" ] || die "crDroid tree not synced at $SRC (run: $0 sync-rom)"
+  ensure_doha_mainline
+  if [ ! -d "$KSRC/.git" ]; then
+    git clone --depth 1 --branch "$LINUX_TAG" "$LINUX_REPO" "$KSRC"
+    git -C "$KSRC" config user.name "doha-mainline"
+    git -C "$KSRC" config user.email "doha-mainline@localhost"
+    git -C "$KSRC" am "$DOHA_MAINLINE_DIR"/mainline/patches/*.patch
+  fi
+  ANDROID=1 AOSP="$SRC" KSRC="$KSRC" KOUT="$KOUT" LOGDIR="$LOGDIR" \
+    "$DOHA_MAINLINE_DIR/mainline/build.sh" config
+  ANDROID=1 AOSP="$SRC" KSRC="$KSRC" KOUT="$KOUT" LOGDIR="$LOGDIR" \
+    "$DOHA_MAINLINE_DIR/mainline/build.sh" kernel
+  ANDROID=1 AOSP="$SRC" KSRC="$KSRC" KOUT="$KOUT" LOGDIR="$LOGDIR" \
+    "$DOHA_MAINLINE_DIR/mainline/build.sh" camera
+  echo "ok: mainline kernel + camera modules built in $KOUT"
+}
+
+do_mesa() {
+  ensure_doha_mainline
+  if [ -f "$MESA_OUT/lib64/.complete" ]; then
+    echo "ok: reusing completed Mesa build in $MESA_OUT"
+    return 0
+  fi
+  DOHA_MESA_ALLOW_UNPINNED=1 DOHA_MESA_OUT_ROOTS="$WORK:$HOME/android:$HOME/doha/mainline" \
+    TREE="$SRC" MESA_OUT="$MESA_OUT" LOGDIR="$LOGDIR" \
+    "$DOHA_MAINLINE_DIR/mainline/android/mesa/build-mesa.sh"
+}
+
+do_stage() {
+  normalize_name
+  check_selinux_return_guard
+  check_firmware_inputs
+  ensure_doha_mainline
+  [ -d "$SRC/.repo" ] || die "no crDroid source tree at $SRC (run: $0 sync-rom)"
+
+  # Delegate staging to doha-mainline's own build.sh sync, pointed at our crDroid $SRC
+  TREE="$SRC" BASE="$SRC" KOUT="$KOUT" MESA_OUT="$MESA_OUT" \
+    USERSPACE_SRC="$USERSPACE_SRC" REGDB_CACHE="$REGDB_CACHE" \
+    OUTDIR="$OUTDIR" LOGDIR="$LOGDIR" NAME="$NAME" \
+    SELINUX="$SELINUX" SELINUX_NO_RETURN="${SELINUX_NO_RETURN:-0}" \
+    CMDLINE_EXTRA="$CMDLINE_EXTRA" \
+    MODEM_IMG="${MODEM_IMG:-}" BT_IMG="${BT_IMG:-}" FW_STAGE="${FW_STAGE:-}" \
+    ADB_KEY="${ADB_KEY:-}" \
+    "$DOHA_MAINLINE_DIR/mainline/android/build.sh" sync
+
+  # Ensure Jio IMS PLMN default is active
+  if ! grep -q "DOHA_IMS_PLMN" "$SRC/device/motorola/$DEVICE/device.mk"; then
+    printf '\nDOHA_IMS_PLMN ?= %s\n' "$DOHA_IMS_PLMN" >> "$SRC/device/motorola/$DEVICE/device.mk"
+  fi
+  echo "ok: staged crDroid 13.2 + mainline tree at $SRC"
+}
+
+do_build() {
+  normalize_name
+  check_selinux_return_guard
+  ensure_doha_mainline
+  [ -d "$SRC/device/motorola/$DEVICE" ] || die "mainline device tree not staged in $SRC (run: $0 stage)"
+
+  mkdir -p "$OUTDIR" "$LOGDIR"
+  local partial="$OUTDIR/.$NAME.partial"
+  [ ! -e "$OUTDIR/$NAME" ] || die "$OUTDIR/$NAME already exists; set another NAME"
+  rm -rf "$partial" && mkdir -p "$partial"
+  trap '[ -z "${partial:-}" ] || rm -rf "$partial"' EXIT
+
+  (
+    cd "$SRC"
+    export ALLOW_MISSING_DEPENDENCIES=true
+    export DOHA_IMS_PLMN="$DOHA_IMS_PLMN"
+    if command -v ccache >/dev/null 2>&1; then
+      export USE_CCACHE=1 CCACHE_EXEC
+      CCACHE_EXEC=$(command -v ccache)
+    fi
+    set +eu
+    # shellcheck disable=SC1091
+    source build/envsetup.sh
+    breakfast "$DEVICE" userdebug || exit 1
+    mka -j"$JOBS" bootimage target-files-package || exit 1
+    set -eu
+
+    # Run doha-mainline's built-in product verification checks
+    product="out/target/product/$DEVICE"
+    export DOHA_SELINUX="$SELINUX" DOHA_NO_RETURN="${SELINUX_NO_RETURN:-0}"
+    # shellcheck disable=SC1091
+    source "$DOHA_MAINLINE_DIR/mainline/android/container-build.sh" --source-only
+    missing=0
+    doha_check_product
+    [ "$missing" = 0 ] || exit 1
+
+    tf=$(ls -t "$product"/obj/PACKAGING/target_files_intermediates/*"$DEVICE"-target_files*.zip | head -1)
+    [ -f "$tf" ] || die "target-files zip not found in $product"
+    echo "target files: $tf"
+
+    rm -rf /tmp/doha-mainline-super && mkdir -p /tmp/doha-mainline-super
+    PATH="$PWD/out/host/linux-x86/bin:$PATH" \
+      build/make/tools/releasetools/build_super_image.py "$tf" /tmp/doha-mainline-super
+
+    cp "$product/boot.img" "$partial/"
+    cp /tmp/doha-mainline-super/*.img "$partial/"
+    cp "$product/system/build.prop" "$partial/system-build.prop"
+    rm -rf /tmp/doha-mainline-super
+  )
+
+  # Optional: type-check Android binder layer of radio-hal-open against the built out/
+  local tc="$SRC/vendor/open/qcom-daemons/daemons/radio-hal/gen/typecheck-android.sh"
+  if [ -x "$tc" ]; then
+    echo "running radio-hal-open Android binder typecheck..."
+    AOSP="$SRC" "$tc" /tmp/radio-hal-typecheck || echo "warn: radio-hal typecheck exited non-zero"
+  fi
+
+  (cd "$partial" && sha256sum ./*.img > SHA256SUMS)
+  mv "$partial" "$OUTDIR/$NAME"
+  partial=""
+  echo "ok: crDroid 13.2 mainline images ready in $OUTDIR/$NAME"
+  ls -lh "$OUTDIR/$NAME"
+}
+
+do_selftest() {
+  local pass=0 fail=0
+  assert_ok() { if "$@"; then pass=$((pass+1)); else echo "FAIL: $*" >&2; fail=$((fail+1)); fi; }
+  assert_fail() { if ! "$@" 2>/dev/null; then pass=$((pass+1)); else echo "FAIL (expected error): $*" >&2; fail=$((fail+1)); fi; }
+
+  # 1. Verify no 4.14 kernel/device/QTI-blob patches are in MAINLINE_SAFE_CRDROID_PATCHES
+  local bad=0 p
+  for p in "${MAINLINE_SAFE_CRDROID_PATCHES[@]}"; do
+    case "$p" in
+      kernel/*|device/motorola/*|vendor/motorola/*|device/qcom/*|vendor/qcom/*|hardware/motorola) bad=1 ;;
+    esac
+  done
+  assert_ok test "$bad" -eq 0
+
+  # 2. Verify SELINUX name normalization
+  assert_ok bash -c "SELINUX=enforcing NAME=test1; source /dev/stdin; normalize_name; [ \"\$NAME\" = test1-enforcing ]" < <(declare -f normalize_name die)
+  assert_ok bash -c "SELINUX=permissive NAME=test1; source /dev/stdin; normalize_name; [ \"\$NAME\" = test1-permissive ]" < <(declare -f normalize_name die)
+  assert_fail bash -c "SELINUX=bogus NAME=test1; source /dev/stdin; normalize_name" < <(declare -f normalize_name die)
+
+  # 3. Verify SELINUX return guard blocks enforcing without ADB_KEY / SELINUX_NO_RETURN
+  assert_fail env -u ADB_KEY SELINUX=enforcing SELINUX_NO_RETURN=0 bash -c 'source /dev/stdin; check_selinux_return_guard' < <(declare -f check_selinux_return_guard die)
+  assert_ok env -u ADB_KEY SELINUX=enforcing SELINUX_NO_RETURN=1 bash -c 'source /dev/stdin; check_selinux_return_guard' < <(declare -f check_selinux_return_guard die)
+  assert_ok env ADB_KEY=/tmp/k SELINUX=enforcing SELINUX_NO_RETURN=0 CMDLINE_EXTRA="msm.separate_gpu_kms=1 androidboot.doha.timeout=300" bash -c 'source /dev/stdin; check_selinux_return_guard' < <(declare -f check_selinux_return_guard die)
+
+  # 4. Verify firmware input guard fails when neither FW_STAGE nor MODEM_IMG+BT_IMG is set
+  assert_fail env -u FW_STAGE -u MODEM_IMG -u BT_IMG bash -c 'source /dev/stdin; check_firmware_inputs' < <(declare -f check_firmware_inputs die)
+  local td
+  td=$(mktemp -d)
+  assert_ok env FW_STAGE="$td" bash -c 'source /dev/stdin; check_firmware_inputs' < <(declare -f check_firmware_inputs die)
+  rm -rf "$td"
+
+  echo "build-mainline.sh selftest: $pass passed, $fail failed"
+  [ "$fail" -eq 0 ]
+}
+
+case "${1:-all}" in
+  sync-rom) do_sync_rom ;;
+  kernel)   do_kernel ;;
+  mesa)     do_mesa ;;
+  stage)    do_stage ;;
+  build)    do_build ;;
+  all)      do_sync_rom; do_kernel; do_mesa; do_stage; do_build ;;
+  selftest) do_selftest ;;
+  *) echo "usage: $0 [sync-rom|kernel|mesa|stage|build|all|selftest]" >&2; exit 2 ;;
+esac
