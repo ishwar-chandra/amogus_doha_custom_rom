@@ -174,6 +174,8 @@ def build_template_setup_script() -> str:
             "| sh -s -- -y --default-toolchain 1.91.1 --profile minimal --component rust-src",
             "/opt/rust/cargo/bin/cargo install --locked bindgen-cli --version 0.71.1",
             "chmod -R a+rX /opt/rust /opt/aosp-shim",
+            "id -u user >/dev/null 2>&1 || useradd -m -s /bin/bash user",
+            "clang --version && ld.lld --version && /opt/rust/cargo/bin/rustc --version && /opt/rust/cargo/bin/bindgen --version",
         ]
     )
 
@@ -337,7 +339,7 @@ def cmd_setup_template(args: argparse.Namespace) -> int:
 
     tmpl = (
         Template()
-        .from_base_image()
+        .from_image("debian:trixie")
         .set_user("root")
         .run_cmd(build_template_setup_script())
         .set_user("user")
@@ -413,15 +415,21 @@ def cmd_build(args: argparse.Namespace) -> int:
         sbx_id = getattr(sbx, "sandbox_id", "unknown")
         print(f">>> Sandbox {sbx_id} started (timeout={args.timeout}s)")
         sbx.files.write("/tmp/run-doha-kernel.sh", script)
-        res = sbx.commands.run(
-            "bash /tmp/run-doha-kernel.sh",
-            timeout=int(args.timeout),
-            on_stdout=lambda chunk: sys.stdout.write(chunk) or sys.stdout.flush(),
-            on_stderr=lambda chunk: sys.stderr.write(chunk) or sys.stderr.flush(),
-        )
-        if getattr(res, "exit_code", 0) != 0:
-            print(f"✖ Kernel build failed with exit code {res.exit_code}", file=sys.stderr)
-            return int(res.exit_code)
+        try:
+            res = sbx.commands.run(
+                "bash /tmp/run-doha-kernel.sh",
+                timeout=int(args.timeout),
+                on_stdout=lambda chunk: sys.stdout.write(chunk) or sys.stdout.flush(),
+                on_stderr=lambda chunk: sys.stderr.write(chunk) or sys.stderr.flush(),
+            )
+            rc = int(getattr(res, "exit_code", 0))
+        except Exception as exc:
+            rc = int(getattr(exc, "exit_code", 1) or 1)
+            if not hasattr(exc, "exit_code"):
+                raise
+        if rc != 0:
+            print(f"✖ Kernel build failed with exit code {rc}", file=sys.stderr)
+            return rc
 
         print(f">>> Downloading artifacts to {out_dir}")
         ls_res = sbx.commands.run("ls -1 /tmp/doha-e2b/artifacts")
