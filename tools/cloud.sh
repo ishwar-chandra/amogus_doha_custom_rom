@@ -951,6 +951,85 @@ EOF
   return 1
 }
 
+_try_resolve_vm() {
+  [ -n "${VM:-}" ] && [ -n "${VM_IP:-}" ] && return 0
+  command -v gcloud >/dev/null 2>&1 || return 1
+  local resolved
+  resolved=$( (
+    unset ZONE VM_IP VUSER VM
+    resolve_instance >/dev/null 2>&1 && resolve_vuser >/dev/null 2>&1 && \
+      printf '%s\t%s\t%s\t%s\t%s\n' "$PROJECT" "$ZONE" "$NAME" "${VM_IP:-}" "$VM"
+  ) ) || return 1
+  [ -n "$resolved" ] || return 1
+  IFS=$'\t' read -r PROJECT ZONE NAME VM_IP VM <<< "$resolved"
+  [ -n "${VM_IP:-}" ] && [ -n "${VM:-}" ]
+}
+
+try_pull_rclone_from_vm() {
+  local rc_conf="${RCLONE_CONF:-$HOME/.config/rclone/rclone.conf}"
+  local rp_file="${RESTIC_PASS_FILE:-${RESTIC_PASSWORD_FILE:-$HOME/.restic-pass}}"
+  local need_conf=0 need_pass=0
+  [ ! -s "$rc_conf" ] && need_conf=1
+  [ ! -s "$rp_file" ] && need_pass=1
+  [ "$need_conf" = 1 ] || [ "$need_pass" = 1 ] || return 0
+  _try_resolve_vm || return 1
+  local pulled=0 tmp
+  if [ "$need_conf" = 1 ]; then
+    tmp=$(mktemp)
+    if gcloud_ compute ssh "$VM" --command '[ -s ~/.config/rclone/rclone.conf ] && cat ~/.config/rclone/rclone.conf' >"$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+      umask 077
+      mkdir -p "$(dirname "$rc_conf")"
+      chmod 700 "$(dirname "$rc_conf")" 2>/dev/null || true
+      mv "$tmp" "$rc_conf"
+      chmod 600 "$rc_conf"
+      echo "[OK]   pulled rclone config from VM ($VM) -> $rc_conf (0600)"
+      pulled=1
+    else
+      rm -f "$tmp"
+    fi
+  fi
+  if [ "$need_pass" = 1 ]; then
+    tmp=$(mktemp)
+    if gcloud_ compute ssh "$VM" --command '[ -s ~/.restic-pass ] && cat ~/.restic-pass' >"$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+      umask 077
+      mkdir -p "$(dirname "$rp_file")"
+      mv "$tmp" "$rp_file"
+      chmod 600 "$rp_file"
+      echo "[OK]   pulled restic passphrase from VM ($VM) -> $rp_file (0600)"
+      pulled=1
+    else
+      rm -f "$tmp"
+    fi
+  fi
+  [ "$pulled" = 1 ]
+}
+
+try_pull_gh_token_from_vm() {
+  [ -n "${GH_TOKEN:-}" ] && return 0
+  [ -s "$TOKEN_FILE" ] && return 0
+  _try_resolve_vm || return 1
+  local tok
+  tok=$(gcloud_ compute ssh "$VM" --command '
+for f in "$HOME/.config/crdroid-gh-token" "$HOME/.gh_token_master" "$HOME/.gh_token"; do
+  if [ -s "$f" ]; then
+    tr -d "\r\n[:space:]" < "$f"
+    exit 0
+  fi
+done
+if [ -s "$HOME/.config/gh/hosts.yml" ]; then
+  awk "/oauth_token:/ {print \$2; exit}" "$HOME/.config/gh/hosts.yml" | tr -d "\r\n\"[:space:]"
+fi
+' 2>/dev/null | tr -d "\r\n'\"[:space:]") || true
+  [ -n "$tok" ] || return 1
+  umask 077
+  mkdir -p "$(dirname "$TOKEN_FILE")"
+  chmod 700 "$(dirname "$TOKEN_FILE")" 2>/dev/null || true
+  printf '%s' "$tok" > "$TOKEN_FILE"
+  chmod 600 "$TOKEN_FILE"
+  echo "[OK]   pulled GitHub token from VM ($VM) -> $TOKEN_FILE (0600)"
+  return 0
+}
+
 ota_channel() {
   if [ -n "${OTA_CHANNEL:-}" ]; then
     printf '%s\n' "$OTA_CHANNEL"
@@ -1319,6 +1398,9 @@ auth)
   remote=${BACKUP_REMOTE%%:*}
   case $remote in ''|*[!A-Za-z0-9_-]*) echo "auth: bad remote in BACKUP_REMOTE: $BACKUP_REMOTE" >&2; exit 1 ;; esac
   mkdir -p "$(dirname "$RCLONE_CONF")"
+  if [ ! -s "$RCLONE_CONF" ] || [ ! -s "$RESTIC_PASS_FILE" ]; then
+    try_pull_rclone_from_vm || true
+  fi
   if [ -s "$RCLONE_CONF" ]; then
     cp -p "$RCLONE_CONF" "$RCLONE_CONF.bak.$(date +%Y%m%d%H%M%S)" &&
       echo "auth: kept the previous config as $RCLONE_CONF.bak.*"
@@ -2687,6 +2769,9 @@ create)
   fi ;;
 
 gh-check)
+  if [ -z "${GH_TOKEN:-}" ] && [ ! -s "$TOKEN_FILE" ]; then
+    try_pull_gh_token_from_vm || true
+  fi
   tok=$(resolve_token) || exit 1
   echo "token: ${tok:0:6}...${tok: -4} (${#tok} chars)"
   api=https://api.github.com
@@ -3925,6 +4010,20 @@ PYEOF
   fi ;;
 
 
+pull-creds)
+  echo "=== Pulling missing credentials from VM ==="
+  rc_before=$( [ -s "${RCLONE_CONF:-$HOME/.config/rclone/rclone.conf}" ] && echo 1 || echo 0 )
+  rp_before=$( [ -s "${RESTIC_PASSWORD_FILE:-$HOME/.restic-pass}" ] && echo 1 || echo 0 )
+  gh_before=$( [ -s "$TOKEN_FILE" ] && echo 1 || echo 0 )
+  try_pull_rclone_from_vm || true
+  try_pull_gh_token_from_vm || true
+  [ "$rc_before" = 1 ] && echo "[SKIP] rclone config already present: ${RCLONE_CONF:-$HOME/.config/rclone/rclone.conf}"
+  [ "$rp_before" = 1 ] && echo "[SKIP] restic passphrase already present: ${RESTIC_PASSWORD_FILE:-$HOME/.restic-pass}"
+  [ "$gh_before" = 1 ] && echo "[SKIP] GitHub token already present: $TOKEN_FILE"
+  [ ! -s "${RCLONE_CONF:-$HOME/.config/rclone/rclone.conf}" ] && echo "[MISS] rclone config not found on VM"
+  [ ! -s "${RESTIC_PASSWORD_FILE:-$HOME/.restic-pass}" ] && echo "[MISS] restic passphrase not found on VM"
+  [ ! -s "$TOKEN_FILE" ] && echo "[MISS] GitHub token not found on VM"
+  exit 0 ;;
 backup-auth)   shift; cmd_drive_backup auth "$@" ;;
 rclone-status) shift; cmd_drive_backup rclone-status "$@" ;;
 backup)        shift; cmd_drive_backup backup "$@" ;;
@@ -3936,7 +4035,7 @@ backup-reset)  shift; cmd_drive_backup reset "$@" ;;
   echo "Usage: tools/cloud.sh <command> [args...]"
   echo "  VM:      create | setup | ssh | att | stop | delete"
   echo "  Build:   build | pipeline | logs [--full] | pipeline-logs | state | verify | fetch | validate"
-  echo "  GitHub:  gh-check | gh-set | release | ota | promote"
+  echo "  GitHub:  gh-check | gh-set | pull-creds | release | ota | promote"
   echo "  Drive:   backup-auth | rclone-status | backup | restore | backup-watch | backup-status | backup-reset"
   exit 0 ;;
 *)      sed -n '2,26p' "$0"; exit 1 ;;
