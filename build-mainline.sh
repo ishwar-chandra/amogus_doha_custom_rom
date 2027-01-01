@@ -201,36 +201,35 @@ PY_SPARSE
 ensure_linux_firmware() {
   local base="${LINUX_FIRMWARE:-/lib/firmware}"
   local lf_dir="$WORK/linux-firmware"
-  local rels=(
-    "ath10k/WCN3990/hw1.0/firmware-5.bin"
-    "regulatory.db"
-    "regulatory.db.p7s"
-  )
-  local need_cache=0 rel
-  for rel in "${rels[@]}"; do
-    if [ ! -f "$base/$rel" ] && [ ! -f "$base/$rel.zst" ] && [ ! -f "$base/$rel.xz" ]; then
-      need_cache=1
-      break
-    fi
-  done
-  if [ "$need_cache" = 0 ]; then
+  local ath="ath10k/WCN3990/hw1.0/firmware-5.bin"
+  if { [ -f "$base/$ath" ] || [ -f "$base/$ath.zst" ] || [ -f "$base/$ath.xz" ]; } \
+     && { [ -f "$base/regulatory.db" ] || [ -f "$base/regulatory.db.zst" ] || [ -f "$base/regulatory.db.xz" ]; } \
+     && { [ -f "$base/regulatory.db.p7s" ] || [ -f "$base/regulatory.db.p7s.zst" ] || [ -f "$base/regulatory.db.p7s.xz" ]; }; then
     LINUX_FIRMWARE="$base"
     return 0
   fi
-  for rel in "${rels[@]}"; do
-    if [ ! -s "$lf_dir/$rel" ]; then
-      mkdir -p "$lf_dir/$(dirname "$rel")"
-      if [ -f "$base/$rel" ]; then
-        cp "$base/$rel" "$lf_dir/$rel"
-      else
-        echo "firmware: fetching upstream linux-firmware $rel..."
-        curl -fsSL -o "$lf_dir/$rel.part" \
-          "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/$rel"
-        mv -f "$lf_dir/$rel.part" "$lf_dir/$rel"
-        echo "ok: cached $lf_dir/$rel"
-      fi
+  if [ ! -s "$lf_dir/$ath" ]; then
+    mkdir -p "$lf_dir/$(dirname "$ath")"
+    if [ -f "$base/$ath" ]; then
+      cp "$base/$ath" "$lf_dir/$ath"
+    else
+      echo "firmware: fetching upstream linux-firmware $ath..."
+      curl -fsSL -o "$lf_dir/$ath.part" \
+        "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/$ath"
+      mv -f "$lf_dir/$ath.part" "$lf_dir/$ath"
+      echo "ok: cached $lf_dir/$ath"
     fi
-  done
+  fi
+  if [ ! -s "$lf_dir/regulatory.db" ] || [ ! -s "$lf_dir/regulatory.db.p7s" ]; then
+    mkdir -p "$lf_dir"
+    local rtmp="$WORK/wireless-regdb-git"
+    rm -rf "$rtmp"
+    echo "firmware: fetching upstream wireless-regdb (regulatory.db + .p7s)..."
+    git clone --depth 1 -q https://git.kernel.org/pub/scm/linux/kernel/git/wens/wireless-regdb.git "$rtmp"
+    cp "$rtmp/regulatory.db" "$rtmp/regulatory.db.p7s" "$lf_dir/"
+    rm -rf "$rtmp"
+    echo "ok: cached $lf_dir/regulatory.db(.p7s)"
+  fi
   LINUX_FIRMWARE="$lf_dir"
 }
 
