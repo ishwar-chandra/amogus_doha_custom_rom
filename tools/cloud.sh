@@ -1398,9 +1398,6 @@ auth)
   remote=${BACKUP_REMOTE%%:*}
   case $remote in ''|*[!A-Za-z0-9_-]*) echo "auth: bad remote in BACKUP_REMOTE: $BACKUP_REMOTE" >&2; exit 1 ;; esac
   mkdir -p "$(dirname "$RCLONE_CONF")"
-  if [ ! -s "$RCLONE_CONF" ] || [ ! -s "$RESTIC_PASS_FILE" ]; then
-    try_pull_rclone_from_vm || true
-  fi
   if [ -s "$RCLONE_CONF" ]; then
     cp -p "$RCLONE_CONF" "$RCLONE_CONF.bak.$(date +%Y%m%d%H%M%S)" &&
       echo "auth: kept the previous config as $RCLONE_CONF.bak.*"
@@ -1730,6 +1727,9 @@ rclone-status)
     echo "[OK]   restic: $(restic version 2>/dev/null | head -n 1)"
   else
     echo "[WARN] restic not installed locally (optional — VM installs its own)"
+  fi
+  if [ ! -s "$RCLONE_CONF" ] || [ ! -s "$RESTIC_PASS_FILE" ]; then
+    try_pull_rclone_from_vm || true
   fi
   if [ -s "$RCLONE_CONF" ]; then
     echo "[OK]   config: $RCLONE_CONF"
