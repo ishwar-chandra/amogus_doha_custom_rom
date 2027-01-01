@@ -2667,13 +2667,27 @@ build)
     fi
     if [ -n "${MODEM_IMG:-}" ]; then
       [ -f "$MODEM_IMG" ] || { echo "MODEM_IMG: no such file: $MODEM_IMG" >&2; exit 1; }
-      gcloud_ compute scp "$MODEM_IMG" "$VM:modem.img" >/dev/null
-      echo "MODEM_IMG: uploaded $(basename "$MODEM_IMG") -> $NAME:~/modem.img"
+      _msz=$(stat -c %s "$MODEM_IMG" 2>/dev/null || echo 0)
+      _rmsz=$(gcloud_ compute ssh "$VM" --command "stat -c %s ~/modem.img 2>/dev/null || echo 0" 2>/dev/null | tr -d '[:space:]' || echo 0)
+      if [ "$_msz" = "$_rmsz" ] && [ "$_msz" -gt 0 ]; then
+        echo "MODEM_IMG: reusing existing $NAME:~/modem.img ($_msz bytes)"
+      else
+        echo "MODEM_IMG: uploading $(basename "$MODEM_IMG") ($_msz bytes) -> $NAME:~/modem.img ..."
+        gcloud_ compute scp "$MODEM_IMG" "$VM:modem.img" >/dev/null
+        echo "MODEM_IMG: uploaded $(basename "$MODEM_IMG") -> $NAME:~/modem.img"
+      fi
     fi
     if [ -n "${BT_IMG:-}" ]; then
       [ -f "$BT_IMG" ] || { echo "BT_IMG: no such file: $BT_IMG" >&2; exit 1; }
-      gcloud_ compute scp "$BT_IMG" "$VM:bt.img" >/dev/null
-      echo "BT_IMG: uploaded $(basename "$BT_IMG") -> $NAME:~/bt.img"
+      _bsz=$(stat -c %s "$BT_IMG" 2>/dev/null || echo 0)
+      _rbsz=$(gcloud_ compute ssh "$VM" --command "stat -c %s ~/bt.img 2>/dev/null || echo 0" 2>/dev/null | tr -d '[:space:]' || echo 0)
+      if [ "$_bsz" = "$_rbsz" ] && [ "$_bsz" -gt 0 ]; then
+        echo "BT_IMG: reusing existing $NAME:~/bt.img ($_bsz bytes)"
+      else
+        echo "BT_IMG: uploading $(basename "$BT_IMG") ($_bsz bytes) -> $NAME:~/bt.img ..."
+        gcloud_ compute scp "$BT_IMG" "$VM:bt.img" >/dev/null
+        echo "BT_IMG: uploaded $(basename "$BT_IMG") -> $NAME:~/bt.img"
+      fi
     fi
     if [ -n "${PRIVATE_CAMERA_REGS_DIR:-}" ] && [ -d "$PRIVATE_CAMERA_REGS_DIR" ]; then
       gcloud_ compute ssh "$VM" --command "mkdir -p ~/private-camera-regs" >/dev/null

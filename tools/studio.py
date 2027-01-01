@@ -2354,6 +2354,12 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
                 f"Start Build ({st.profile['name']})",
                 ["tools/cloud.sh", st.profile["flag"], "build"],
                 extra_env=b_env,
+                on_success=lambda: streamer.start(
+                    "Build Logs (Clean)",
+                    ["tools/cloud.sh", "logs"],
+                    raw_mode=False,
+                    is_build_log=True,
+                ),
             ),
         },
         {
