@@ -2258,7 +2258,7 @@ EOS
         # own process tree; a leftover sync would fight the new one. repo
         # resumes where it stopped.
         pkill -f "repo/main.py" 2>/dev/null || true
-        sleep 2; : > "$LOG"; rm -f "$EXIT"
+        sleep 0.5; : > "$LOG"; rm -f "$EXIT"
         # ADB_KEY builds need the public key on the VM; build.sh does the rest
         # (vendor/extra/product.mk, adb_keys in recovery+product).
         adb_env=
@@ -2267,7 +2267,7 @@ EOS
         [ "$BRANCH" = "mainline" ] && ml_build=1
         tmux new-session -d -s "$SESSION" \
           "$adb_env MAINLINE_BUILD='$ml_build' DOHA_LOCK_HELD='${DOHA_LOCK_HELD:-0}' SKIP_SYNC='$SKIP_SYNC_BUILD' SYNC_ONLY='$SYNC_ONLY_BUILD' BUILD_TARGET='$BUILD_TARGET_BUILD' VARIANT='$VARIANT' DEBLOAT='$DEBLOAT_BUILD' WITH_GAPPS='$WITH_GAPPS_BUILD' OTA_CHANNEL='$CHANNEL' SYNC_JOBS='$SYNC_JOBS' JOBS='$JOBS_BUILD' REPO_DEPTH='$REPO_DEPTH' '$HOME/run-build.sh' 2>&1 | tee '$LOG'"
-        sleep 3; tmux ls
+        sleep 1; tmux ls
         echo "started in tmux '$SESSION'; log: $LOG" ;;
 
 resume) ensure_swap

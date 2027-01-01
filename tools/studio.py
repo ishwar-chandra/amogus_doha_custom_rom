@@ -904,6 +904,8 @@ class LogStreamer:
         def _reader(p: subprocess.Popen, gen: int, ev: threading.Event) -> None:
             cr_pending = False
             eat_leading_nl = False
+            remote_exit_rc: int | None = None
+            _re_build_exit = re.compile(r"---\s*build\.sh exited\s+(\d+)\s*---")
             try:
                 assert p.stdout is not None
                 fd = p.stdout.fileno()
@@ -976,7 +978,19 @@ class LogStreamer:
                                             self._replace_last_locked(clean, bump_ver=False)
                                         else:
                                             self._append_locked(clean, bump_ver=False)
+                                        if self.is_build_log or "Logs" in self.title:
+                                            m_ex = _re_build_exit.search(clean)
+                                            if m_ex:
+                                                remote_exit_rc = int(m_ex.group(1))
+                                            elif "Pipeline and build tmux sessions are NOT running" in clean:
+                                                remote_exit_rc = 1
                                     self._ver += 1
+                                if remote_exit_rc is not None:
+                                    try:
+                                        os.killpg(p.pid, signal.SIGTERM)
+                                    except Exception:
+                                        pass
+                                    break
                         if eof:
                             break
                     else:
@@ -1011,7 +1025,11 @@ class LogStreamer:
                     rc = p.wait(timeout=2)
                 except Exception:
                     rc = -1
-                was_stopped = ev.is_set()
+                if remote_exit_rc is not None:
+                    rc = remote_exit_rc
+                    was_stopped = False
+                else:
+                    was_stopped = ev.is_set()
                 should_cb_ok = False
                 should_cb_fail = False
                 with self._lock:
@@ -1025,6 +1043,9 @@ class LogStreamer:
                         self.active_action = ""
                         if rc == 0 and not was_stopped and self.progress_pct is not None:
                             self.progress_pct = 100.0
+                        elif was_stopped or rc != 0:
+                            self.progress_pct = None
+                            self.progress_label = ""
                         _dur = max(0.0, self.ended_at - self.started_at) if self.started_at else 0.0
                         self._append_locked("")
                         if was_stopped:
@@ -1256,7 +1277,9 @@ class SSHMasterManager:
         self._lock = threading.Lock()
         self._warming = False
         # Share one persistent master across every tools/cloud.sh child process
+        # and close it cleanly when the user exits the TUI.
         os.environ.setdefault("DOHA_SSH_PERSIST", "yes")
+        os.environ.setdefault("DOHA_SSH_CLOSE_ON_EXIT", "1")
         self._thread = threading.Thread(target=self._loop, name="doha-ssh-mux", daemon=True)
 
     def start(self) -> None:
@@ -1326,7 +1349,7 @@ class SSHMasterManager:
                 stderr=subprocess.DEVNULL,
                 stdin=subprocess.DEVNULL,
                 text=True,
-                timeout=15,
+                timeout=25,
             )
             if p.returncode == 0 and p.stdout.startswith("CONNECTED"):
                 parts = p.stdout.strip().split()
@@ -1342,7 +1365,7 @@ class SSHMasterManager:
     def _loop(self) -> None:
         self._warm_once()
         while not self._stop.is_set():
-            woke = self._wake.wait(timeout=45.0)
+            woke = self._wake.wait(timeout=30.0)
             self._wake.clear()
             if self._stop.is_set():
                 break
@@ -1352,8 +1375,8 @@ class SSHMasterManager:
                 ok, host = self._check_local()
                 if ok:
                     self._set_state("connected", host)
-                elif self._st.ssh_state == "connected":
-                    # Previously connected master dropped (e.g. Wi-Fi switch): heal silently
+                else:
+                    # Keep one persistent SSH master alive for the entire TUI session
                     self._warm_once()
 
 
