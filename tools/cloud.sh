@@ -240,9 +240,8 @@ GCE_KNOWN_HOSTS="${GCE_KNOWN_HOSTS:-$HOME/.ssh/google_compute_known_hosts}"
 _ssh_mux_drop() {
   if [ -S "$SSH_MUX_SOCK" ]; then
     timeout 2 ssh -S "$SSH_MUX_SOCK" -O exit _ >/dev/null 2>&1 || true
-    rm -f "$SSH_MUX_SOCK" 2>/dev/null || true
   fi
-  rm -f "$SSH_MUX_LAST_OK" 2>/dev/null || true
+  rm -f "$SSH_MUX_SOCK" "$SSH_MUX_LAST_OK" 2>/dev/null || true
 }
 
 ssh_mux_close() {
@@ -348,6 +347,7 @@ gcloud_() {
     # Falls back to `gcloud compute ssh` only on transport/auth failure (rc=255),
     # e.g. first login to a brand-new VM before keys are synced or changed IP.
     if [ -n "${VM_IP:-}" ] && [ -f "$GCE_SSH_KEY" ]; then
+      [ -e "$SSH_MUX_SOCK" ] && _ssh_mux_drop
       local direct_opts=(
         -i "$GCE_SSH_KEY"
         -o IdentitiesOnly=yes
@@ -384,6 +384,8 @@ gcloud_() {
     fi
 
     # Fallback: full gcloud compute ssh (provisions keys/metadata if needed).
+    [ -e "$SSH_MUX_SOCK" ] && _ssh_mux_drop
+    [ -n "${VM_IP:-}" ] && [ -f "$GCE_KNOWN_HOSTS" ] && ssh-keygen -R "$VM_IP" -f "$GCE_KNOWN_HOSTS" >/dev/null 2>&1 || true
     case ${PROJECT:-} in ''|'(unset)') PROJECT=$(gcloud config get-value project 2>/dev/null) ;; esac
     local pre=() post=() seen_dd=0 a
     for a in "${orig_args[@]}"; do
@@ -2707,7 +2709,9 @@ build)
       [ -f "$MODEM_IMG" ] || { echo "MODEM_IMG: no such file: $MODEM_IMG" >&2; exit 1; }
       _msz=$(stat -c %s "$MODEM_IMG" 2>/dev/null || echo 0)
       _rmsz=$(gcloud_ compute ssh "$VM" --command "stat -c %s ~/modem.img 2>/dev/null || echo 0" 2>/dev/null | tr -d '[:space:]' || echo 0)
-      if [ "$_msz" = "$_rmsz" ] && [ "$_msz" -gt 0 ]; then
+      if [ "$_msz" -eq 0 ]; then
+        echo "WARN: $MODEM_IMG is 0 bytes (empty) — skipping upload (put a real modem dump in img/ before stage)" >&2
+      elif [ "$_msz" = "$_rmsz" ]; then
         echo "MODEM_IMG: reusing existing $NAME:~/modem.img ($_msz bytes)"
       else
         echo "MODEM_IMG: uploading $(basename "$MODEM_IMG") ($_msz bytes) -> $NAME:~/modem.img ..."
@@ -2719,7 +2723,9 @@ build)
       [ -f "$BT_IMG" ] || { echo "BT_IMG: no such file: $BT_IMG" >&2; exit 1; }
       _bsz=$(stat -c %s "$BT_IMG" 2>/dev/null || echo 0)
       _rbsz=$(gcloud_ compute ssh "$VM" --command "stat -c %s ~/bt.img 2>/dev/null || echo 0" 2>/dev/null | tr -d '[:space:]' || echo 0)
-      if [ "$_bsz" = "$_rbsz" ] && [ "$_bsz" -gt 0 ]; then
+      if [ "$_bsz" -eq 0 ]; then
+        echo "WARN: $BT_IMG is 0 bytes (empty) — skipping upload (put a real bluetooth dump in img/ before stage)" >&2
+      elif [ "$_bsz" = "$_rbsz" ]; then
         echo "BT_IMG: reusing existing $NAME:~/bt.img ($_bsz bytes)"
       else
         echo "BT_IMG: uploading $(basename "$BT_IMG") ($_bsz bytes) -> $NAME:~/bt.img ..."
@@ -2850,7 +2856,7 @@ STOP_EOF
     ssh_mux_close
     SSH_TIMEOUT=25 gcloud_ compute ssh "$VM" --command "$stop_cmd" </dev/null
   fi ;;
-ssh)    gcloud_ compute ssh "$VM" ;;
+ssh)    shift; if [ $# -gt 0 ]; then gcloud_ compute ssh "$VM" --command="$*"; else gcloud_ compute ssh "$VM"; fi ;;
 fetch)
   # Default: fetch from GitHub Releases (all previous releases supported, no GCP VM required).
   # Pass FROM_VM=1 to use the legacy direct-from-GCP-VM scp path.
