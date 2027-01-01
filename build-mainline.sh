@@ -346,14 +346,42 @@ do_kernel() {
   fi
 }
 
+ensure_android_ndk_r29() {
+  if [ -n "${NDK:-}" ] && [ -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang" ]; then
+    return 0
+  fi
+  if [ -x "$HOME/android/ndk/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang" ]; then
+    NDK="$HOME/android/ndk/android-ndk-r29"
+    return 0
+  fi
+  NDK="${NDK:-$WORK/ndk/android-ndk-r29}"
+  if [ -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang" ]; then
+    return 0
+  fi
+  local ndk_parent zip_path
+  ndk_parent=$(dirname "$NDK")
+  mkdir -p "$ndk_parent"
+  zip_path="$ndk_parent/android-ndk-r29-linux.zip"
+  echo "mesa: downloading android-ndk-r29-linux.zip into $ndk_parent..."
+  curl -fsSL -o "$zip_path.part" "https://dl.google.com/android/repository/android-ndk-r29-linux.zip"
+  mv -f "$zip_path.part" "$zip_path"
+  unzip -q -o "$zip_path" -d "$ndk_parent"
+  rm -f "$zip_path"
+  [ -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang" ] || \
+    die "android-ndk-r29 extracted to $ndk_parent but clang API 35 not found at $NDK"
+  echo "ok: android-ndk-r29 ready at $NDK"
+}
+
 do_mesa() {
   ensure_doha_mainline
   if [ -f "$MESA_OUT/lib64/.complete" ]; then
     echo "ok: reusing completed Mesa build in $MESA_OUT"
     return 0
   fi
+  ensure_android_ndk_r29
+  command -v docker >/dev/null 2>&1 || die "docker not installed (required by build-mesa.sh; run: sudo apt-get install -y docker.io && sudo usermod -aG docker \$USER)"
   DOHA_MESA_ALLOW_UNPINNED=1 DOHA_MESA_OUT_ROOTS="$WORK:$HOME/android:$HOME/doha/mainline" \
-    TREE="$SRC" MESA_OUT="$MESA_OUT" LOGDIR="$LOGDIR" \
+    TREE="$SRC" MESA_OUT="$MESA_OUT" LOGDIR="$LOGDIR" NDK="$NDK" \
     "$DOHA_MAINLINE_DIR/mainline/android/mesa/build-mesa.sh"
 }
 
