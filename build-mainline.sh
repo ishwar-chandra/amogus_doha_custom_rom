@@ -105,6 +105,58 @@ check_firmware_inputs() {
     die "BT_IMG not set or missing (extract bluetooth_a.img/bluetooth_b.img or stock BTFM.bin, or set FW_STAGE)"
 }
 
+# Auto-fetch universal Global Retail (RETAIL) stock NON-HLOS.bin + BTFM.bin
+# when no local MODEM_IMG/BT_IMG or FW_STAGE is supplied. Only generic SM6125/doha
+# SoC firmware is extracted (FW_EFS=0, FW_SENSORS=0 — each phone keeps its own
+# EFS/IMEI and calibration partitions at runtime).
+ensure_firmware_inputs() {
+  [ "${AUTO_FETCH_FIRMWARE:-1}" = 1 ] || return 0
+  [ -n "${FW_STAGE:-}" ] && return 0
+  if [ -n "${MODEM_IMG:-}" ] && [ -f "$MODEM_IMG" ] && [ -n "${BT_IMG:-}" ] && [ -f "$BT_IMG" ]; then
+    return 0
+  fi
+  local ch="${STOCK_FW_CHANNEL:-RETAIL}"
+  local fw_dir="$WORK/firmware/$ch"
+  if [ ! -s "$fw_dir/NON-HLOS.bin" ] || [ ! -s "$fw_dir/BTFM.bin" ]; then
+    mkdir -p "$fw_dir/dl" "$fw_dir/ext"
+    echo "firmware: auto-fetching universal $ch stock firmware (NON-HLOS.bin + BTFM.bin)..."
+    python3 "$HERE/tools/studio.py" --stock-fw --channel "$ch" --download-only --out "$fw_dir/dl"
+    local zipf
+    zipf=$(ls -1t "$fw_dir/dl/$ch"/*.zip 2>/dev/null | head -1 || true)
+    [ -f "$zipf" ] || die "failed to download stock firmware zip for channel $ch"
+    unzip -q -j -o "$zipf" "*NON-HLOS.bin" "*BTFM.bin" -d "$fw_dir/ext"
+    [ -s "$fw_dir/ext/NON-HLOS.bin" ] || die "NON-HLOS.bin not found inside $zipf"
+    [ -s "$fw_dir/ext/BTFM.bin" ] || die "BTFM.bin not found inside $zipf"
+    mv -f "$fw_dir/ext/NON-HLOS.bin" "$fw_dir/NON-HLOS.bin"
+    mv -f "$fw_dir/ext/BTFM.bin" "$fw_dir/BTFM.bin"
+    rm -rf "$fw_dir/dl" "$fw_dir/ext"
+    echo "ok: cached universal $ch firmware in $fw_dir"
+  else
+    echo "ok: reusing cached $ch firmware in $fw_dir"
+  fi
+  [ -n "${MODEM_IMG:-}" ] && [ -f "$MODEM_IMG" ] || MODEM_IMG="$fw_dir/NON-HLOS.bin"
+  [ -n "${BT_IMG:-}" ] && [ -f "$BT_IMG" ] || BT_IMG="$fw_dir/BTFM.bin"
+}
+
+ensure_linux_firmware() {
+  local base="${LINUX_FIRMWARE:-/lib/firmware}"
+  local rel="ath10k/WCN3990/hw1.0/firmware-5.bin"
+  if [ -f "$base/$rel" ] || [ -f "$base/$rel.zst" ] || [ -f "$base/$rel.xz" ]; then
+    LINUX_FIRMWARE="$base"
+    return 0
+  fi
+  local lf_dir="$WORK/linux-firmware"
+  if [ ! -s "$lf_dir/$rel" ]; then
+    mkdir -p "$lf_dir/$(dirname "$rel")"
+    echo "firmware: fetching upstream linux-firmware $rel..."
+    curl -fsSL -o "$lf_dir/$rel.part" \
+      "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/$rel"
+    mv -f "$lf_dir/$rel.part" "$lf_dir/$rel"
+    echo "ok: cached $lf_dir/$rel"
+  fi
+  LINUX_FIRMWARE="$lf_dir"
+}
+
 ensure_doha_mainline() {
   mkdir -p "$WORK"
   if [ ! -d "$DOHA_MAINLINE_DIR/.git" ]; then
@@ -388,17 +440,20 @@ do_mesa() {
 do_stage() {
   normalize_name
   check_selinux_return_guard
+  ensure_firmware_inputs
   check_firmware_inputs
+  ensure_linux_firmware
   ensure_doha_mainline
   [ -d "$SRC/.repo" ] || die "no crDroid source tree at $SRC (run: $0 sync-rom)"
 
   # Delegate staging to doha-mainline's own build.sh sync, pointed at our crDroid $SRC
-  DOHA_NO_DOCKER=1 TREE="$SRC" BASE="$SRC" KOUT="$KOUT" MESA_OUT="$MESA_OUT" \
+  PATH="$PATH:/usr/sbin:/sbin" DOHA_NO_DOCKER=1 TREE="$SRC" BASE="$SRC" KOUT="$KOUT" MESA_OUT="$MESA_OUT" \
     USERSPACE_SRC="$USERSPACE_SRC" REGDB_CACHE="$REGDB_CACHE" \
     OUTDIR="$OUTDIR" LOGDIR="$LOGDIR" NAME="$NAME" \
     SELINUX="$SELINUX" SELINUX_NO_RETURN="${SELINUX_NO_RETURN:-0}" \
     CMDLINE_EXTRA="$CMDLINE_EXTRA" \
     MODEM_IMG="${MODEM_IMG:-}" BT_IMG="${BT_IMG:-}" FW_STAGE="${FW_STAGE:-}" \
+    LINUX_FIRMWARE="$LINUX_FIRMWARE" \
     ADB_KEY="${ADB_KEY:-}" \
     "$DOHA_MAINLINE_DIR/mainline/android/build.sh" sync
 
