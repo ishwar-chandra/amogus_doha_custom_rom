@@ -314,7 +314,13 @@ gcloud_() {
     done
     local mux_user="${VUSER:-$BUILD_USER}"
     case "$target" in *@*) mux_user="${target%@*}" ;; esac
-    local rc=0
+    local rc=0 stdin_tmp=""
+    # If stdin is piped/heredoc (e.g. remote_exec <<'REMOTE'), buffer it once
+    # so a failed fast-path ssh attempt (rc=255) never drains stdin before fallback.
+    if [ -n "$cmd" ] && [ ! -t 0 ]; then
+      stdin_tmp=$(mktemp)
+      cat > "$stdin_tmp"
+    fi
 
     # Fast path 1: reuse live ControlMaster socket (~50ms, zero gcloud overhead).
     if [ -n "${VM_IP:-}" ] && _ssh_mux_alive "${mux_user}@${VM_IP}"; then
@@ -322,11 +328,16 @@ gcloud_() {
       if [ "$has_dd" = 1 ]; then
         ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "${tail_args[@]}" || rc=$?
       elif [ -n "$cmd" ]; then
-        ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "$cmd" || rc=$?
+        if [ -n "$stdin_tmp" ]; then
+          ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "$cmd" < "$stdin_tmp" || rc=$?
+        else
+          ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "$cmd" || rc=$?
+        fi
       else
         ssh -S "$SSH_MUX_SOCK" -o ControlMaster=no "${extra_ssh[@]}" "${mux_user}@${VM_IP}" || rc=$?
       fi
       if [ "$rc" -ne 255 ]; then
+        [ -n "$stdin_tmp" ] && rm -f "$stdin_tmp"
         _ssh_mux_touch
         return "$rc"
       fi
@@ -356,11 +367,16 @@ gcloud_() {
       if [ "$has_dd" = 1 ]; then
         ssh "${direct_opts[@]}" "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "${tail_args[@]}" || rc=$?
       elif [ -n "$cmd" ]; then
-        ssh "${direct_opts[@]}" "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "$cmd" || rc=$?
+        if [ -n "$stdin_tmp" ]; then
+          ssh "${direct_opts[@]}" "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "$cmd" < "$stdin_tmp" || rc=$?
+        else
+          ssh "${direct_opts[@]}" "${extra_ssh[@]}" "${mux_user}@${VM_IP}" "$cmd" || rc=$?
+        fi
       else
         ssh "${direct_opts[@]}" "${extra_ssh[@]}" "${mux_user}@${VM_IP}" || rc=$?
       fi
       if [ "$rc" -ne 255 ]; then
+        [ -n "$stdin_tmp" ] && rm -f "$stdin_tmp"
         _ssh_mux_touch
         return "$rc"
       fi
@@ -384,17 +400,32 @@ gcloud_() {
       g_extra+=(--quiet --ssh-flag="-o BatchMode=yes" --ssh-flag="-o StrictHostKeyChecking=accept-new")
     fi
     rc=0
-    gcloud compute ssh "${pre[@]}" --project "$PROJECT" --zone "$ZONE" \
-      "${g_extra[@]}" \
-      --ssh-flag="-o ConnectTimeout=10" \
-      --ssh-flag="-o ControlMaster=auto" \
-      --ssh-flag="-o ControlPersist=$SSH_CONTROL_PERSIST" \
-      --ssh-flag="-o ControlPath=$SSH_MUX_SOCK" \
-      --ssh-flag="-o ServerAliveInterval=15" \
-      --ssh-flag="-o ServerAliveCountMax=3" \
-      --ssh-flag="-o TCPKeepAlive=yes" \
-      --ssh-flag="-o Compression=no" \
-      "${post[@]}" || rc=$?
+    if [ -n "$stdin_tmp" ]; then
+      gcloud compute ssh "${pre[@]}" --project "$PROJECT" --zone "$ZONE" \
+        "${g_extra[@]}" \
+        --ssh-flag="-o ConnectTimeout=10" \
+        --ssh-flag="-o ControlMaster=auto" \
+        --ssh-flag="-o ControlPersist=$SSH_CONTROL_PERSIST" \
+        --ssh-flag="-o ControlPath=$SSH_MUX_SOCK" \
+        --ssh-flag="-o ServerAliveInterval=15" \
+        --ssh-flag="-o ServerAliveCountMax=3" \
+        --ssh-flag="-o TCPKeepAlive=yes" \
+        --ssh-flag="-o Compression=no" \
+        "${post[@]}" < "$stdin_tmp" || rc=$?
+      rm -f "$stdin_tmp"
+    else
+      gcloud compute ssh "${pre[@]}" --project "$PROJECT" --zone "$ZONE" \
+        "${g_extra[@]}" \
+        --ssh-flag="-o ConnectTimeout=10" \
+        --ssh-flag="-o ControlMaster=auto" \
+        --ssh-flag="-o ControlPersist=$SSH_CONTROL_PERSIST" \
+        --ssh-flag="-o ControlPath=$SSH_MUX_SOCK" \
+        --ssh-flag="-o ServerAliveInterval=15" \
+        --ssh-flag="-o ServerAliveCountMax=3" \
+        --ssh-flag="-o TCPKeepAlive=yes" \
+        --ssh-flag="-o Compression=no" \
+        "${post[@]}" || rc=$?
+    fi
     [ "$rc" -ne 255 ] && _ssh_mux_touch
     return "$rc"
   elif [ "${1:-}" = compute ] && [ "${2:-}" = scp ]; then
@@ -405,6 +436,11 @@ gcloud_() {
       local scp_args=()
       if _ssh_mux_alive "${mux_user}@${VM_IP}"; then
         scp_args=(
+          -i "$GCE_SSH_KEY"
+          -o IdentitiesOnly=yes
+          -o BatchMode=yes
+          -o StrictHostKeyChecking=accept-new
+          -o UserKnownHostsFile="$GCE_KNOWN_HOSTS"
           -o ControlMaster=no
           -o ControlPath="$SSH_MUX_SOCK"
           -o ConnectTimeout=10
@@ -442,7 +478,9 @@ gcloud_() {
       _ssh_mux_drop
     fi
     case ${PROJECT:-} in ''|'(unset)') PROJECT=$(gcloud config get-value project 2>/dev/null) ;; esac
-    gcloud compute scp "${orig_scp[@]}" --project "$PROJECT" --zone "$ZONE" \
+    gcloud compute scp "${orig_scp[@]}" --project "$PROJECT" --zone "$ZONE" --quiet \
+      --scp-flag="-o BatchMode=yes" \
+      --scp-flag="-o StrictHostKeyChecking=accept-new" \
       --scp-flag="-o ConnectTimeout=10" \
       --scp-flag="-o ControlMaster=auto" \
       --scp-flag="-o ControlPersist=$SSH_CONTROL_PERSIST" \
