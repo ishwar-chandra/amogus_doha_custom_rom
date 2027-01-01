@@ -979,7 +979,16 @@ channel_for_vm() {
 # DRY persistent SSH log streamer (replaces 3 duplicated log loops)
 stream_remote_log() {
   local rfile=$1 off=$2 fmt=${3:-0} sess=${4:-} exitf=${5:-}
-  local first=1 rc=0 sz="" exit_tail="" rcmd=""
+  local first=1 rc=0 sz="" exit_tail="" rcmd="" bc_file="" got=0
+  local py_count='import os,sys; n=0
+try:
+ while True:
+  b=os.read(0,65536)
+  if not b: break
+  os.write(1,b); n+=len(b)
+except BrokenPipeError: pass
+open(sys.argv[1],"w").write(str(n))'
+  bc_file=$(mktemp)
   if [ -n "$exitf" ]; then
     exit_tail="; if [ -f $exitf ]; then _rc=\$(tr -dc '0-9' < $exitf 2>/dev/null); exit \${_rc:-0}; fi"
   fi
@@ -989,24 +998,32 @@ stream_remote_log() {
     else
       rcmd="tail -c +$((off + 1)) -F $rfile"
     fi
+    : > "$bc_file"
     rc=0
     if [ "$fmt" = 1 ]; then
       local skip=""
       [ "$first" = 1 ] && [ "$off" -gt 0 ] && skip=--skip-first
       gcloud_ compute ssh "$VM" --command "$rcmd" 2>/dev/null \
+        | python3 -u -c "$py_count" "$bc_file" \
         | python3 -u "$LOGFMT" --logfmt --pending "$pending" --state "$state" --seen "$seen" --color "$log_color" $skip \
         || rc=${PIPESTATUS[0]}
     else
-      gcloud_ compute ssh "$VM" --command "$rcmd" 2>/dev/null || rc=$?
+      gcloud_ compute ssh "$VM" --command "$rcmd" 2>/dev/null \
+        | python3 -u -c "$py_count" "$bc_file" \
+        || rc=${PIPESTATUS[0]}
     fi
     if [ -n "$sess" ] && [ "$rc" -ne 255 ]; then
+      rm -f "$bc_file"
       return "$rc"
     fi
     first=0
+    got=$(tr -d '[:space:]' < "$bc_file" 2>/dev/null || echo 0)
+    case ${got:-} in ''|*[!0-9]*) got=0 ;; esac
+    off=$((off + got))
     sz=$(gcloud_ compute ssh "$VM" --command "wc -c < $rfile 2>/dev/null || echo 0" 2>/dev/null | tr -d '[:space:]')
     case ${sz:-} in
-      ''|*[!0-9]*) off=0 ;;
-      *) off=$(( sz > 8192 ? sz - 8192 : 0 )) ;;
+      ''|*[!0-9]*) ;;
+      *) [ "$sz" -lt "$off" ] && off=0 ;;
     esac
     sleep 1
   done
