@@ -506,6 +506,29 @@ do_stage() {
   ensure_doha_mainline
   [ -d "$SRC/.repo" ] || die "no crDroid source tree at $SRC (run: $0 sync-rom)"
 
+  # crDroid's system/core already defines SetSafetyNetProps() in init/property_service.cpp.
+  # Strip that duplicate hunk from doha-mainline's 0002 patch while keeping the fastbootd hunk.
+  local sn_patch="$DOHA_MAINLINE_DIR/mainline/android/patches/system/core/0002-init-set-the-verified-boot-properties-as-the-LineageOS-build.patch"
+  if [ -f "$sn_patch" ] && git -C "$SRC/system/core" show HEAD:init/property_service.cpp 2>/dev/null | grep -q "SetSafetyNetProps"; then
+    python3 - "$sn_patch" <<'PYEOF'
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8")
+marker = "\ndiff --git a/init/property_service.cpp b/init/property_service.cpp\n"
+idx = txt.find(marker)
+if idx != -1:
+    p.write_text(txt[:idx] + "\n", encoding="utf-8")
+PYEOF
+    local had_sn="$SRC/.doha-mainline-patches/system/core/$(basename "$sn_patch")"
+    if [ ! -f "$had_sn" ] || ! cmp -s "$sn_patch" "$had_sn"; then
+      git -C "$SRC/system/core" checkout -- .
+      rm -rf "$SRC/.doha-mainline-patches/system/core"
+      echo "ok: stripped duplicate SetSafetyNetProps hunk from doha-mainline system/core patch (crDroid already has it)"
+    fi
+  fi
+
   # Delegate staging to doha-mainline's own build.sh sync, pointed at our crDroid $SRC
   PATH="$PATH:/usr/sbin:/sbin" DOHA_NO_DOCKER=1 TREE="$SRC" BASE="$SRC" KOUT="$KOUT" MESA_OUT="$MESA_OUT" \
     USERSPACE_SRC="$USERSPACE_SRC" REGDB_CACHE="$REGDB_CACHE" \
