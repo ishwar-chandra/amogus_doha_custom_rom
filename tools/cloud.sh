@@ -860,25 +860,36 @@ channel_for_vm() {
 
 # DRY persistent SSH log streamer (replaces 3 duplicated log loops)
 stream_remote_log() {
-  local rfile=$1 off=$2 fmt=${3:-0}
-  local first=1
+  local rfile=$1 off=$2 fmt=${3:-0} sess=${4:-} exitf=${5:-}
+  local first=1 rc=0 sz="" exit_tail="" rcmd=""
+  if [ -n "$exitf" ]; then
+    exit_tail="; if [ -f $exitf ]; then _rc=\$(tr -dc '0-9' < $exitf 2>/dev/null); exit \${_rc:-0}; fi"
+  fi
   while :; do
+    if [ -n "$sess" ]; then
+      rcmd="if tmux has-session -t '$sess' 2>/dev/null; then tail -c +$((off + 1)) -F $rfile 2>/dev/null & _tp=\$!; trap 'kill \$_tp 2>/dev/null || true' EXIT INT TERM; while tmux has-session -t '$sess' 2>/dev/null; do sleep 1; done; sleep 1; kill \$_tp 2>/dev/null || true; wait \$_tp 2>/dev/null || true; else tail -c +$((off + 1)) $rfile 2>/dev/null || true; fi${exit_tail}"
+    else
+      rcmd="tail -c +$((off + 1)) -F $rfile"
+    fi
+    rc=0
     if [ "$fmt" = 1 ]; then
       local skip=""
       [ "$first" = 1 ] && [ "$off" -gt 0 ] && skip=--skip-first
-      gcloud_ compute ssh "$VM" \
-        --command "tail -c +$((off + 1)) -F $rfile" 2>/dev/null \
-        | python3 -u "$LOGFMT" --logfmt --pending "$pending" --state "$state" --seen "$seen" --color "$log_color" $skip || true
-      first=0
-      off=$(gcloud_ compute ssh "$VM" --command "wc -c < $rfile 2>/dev/null || echo 0" 2>/dev/null | tr -d '[:space:]')
-      case ${off:-} in ''|*[!0-9]*) off=0 ;; esac
+      gcloud_ compute ssh "$VM" --command "$rcmd" 2>/dev/null \
+        | python3 -u "$LOGFMT" --logfmt --pending "$pending" --state "$state" --seen "$seen" --color "$log_color" $skip \
+        || rc=${PIPESTATUS[0]}
     else
-      gcloud_ compute ssh "$VM" \
-        --command "tail -c +$((off + 1)) -F $rfile" 2>/dev/null || true
-      first=0
-      off=$(gcloud_ compute ssh "$VM" --command "wc -c < $rfile 2>/dev/null || echo 0" 2>/dev/null | tr -d '[:space:]')
-      case ${off:-} in ''|*[!0-9]*) off=0 ;; esac
+      gcloud_ compute ssh "$VM" --command "$rcmd" 2>/dev/null || rc=$?
     fi
+    if [ -n "$sess" ] && [ "$rc" -ne 255 ]; then
+      return "$rc"
+    fi
+    first=0
+    sz=$(gcloud_ compute ssh "$VM" --command "wc -c < $rfile 2>/dev/null || echo 0" 2>/dev/null | tr -d '[:space:]')
+    case ${sz:-} in
+      ''|*[!0-9]*) off=0 ;;
+      *) off=$(( sz > 8192 ? sz - 8192 : 0 )) ;;
+    esac
     sleep 1
   done
 }
@@ -2845,8 +2856,9 @@ logs)
   if [ "$full" = 1 ]; then
     printf -- '-- full build log: %s (%s KiB), from the start --\n' "$NAME" "$((size / 1024))" >&2
     trap 'rm -f "$tmp"' EXIT
-    stream_remote_log '"$HOME/build.log"' 0 0
-    exit 0
+    rc=0
+    stream_remote_log '"$HOME/build.log"' 0 0 "$SESSION" '"$HOME/build.exit"' || rc=$?
+    exit "$rc"
   fi
   pending=$(mktemp); state=$(mktemp); seen=$(mktemp)
   LOGFMT="$ROOT/tools/studio.py"
@@ -2870,7 +2882,12 @@ logs)
     printf '\033[2m└─\033[0m following; Ctrl-C stops this view, the build keeps running\n' >&2
   fi
   off=$(( size > 8192 ? size - 8192 : 0 ))
-  stream_remote_log '"$HOME/build.log"' "$off" 1 ;;
+  rc=0
+  stream_remote_log '"$HOME/build.log"' "$off" 1 "$SESSION" '"$HOME/build.exit"' || rc=$?
+  python3 "$LOGFMT" --logfmt --flush --pending "$pending" --state "$state" --seen "$seen" \
+    --color "$log_color" 2>/dev/null || true
+  rm -f "$tmp" "$pending" "$state" "$seen"
+  exit "$rc" ;;
 stop|pipeline-stop)
   echo "stopping build/pipeline on $NAME..."
   stop_cmd=$(cat <<STOP_EOF
@@ -3498,7 +3515,9 @@ pipeline-logs)
   esac
   off=0
   [ "$full" = 0 ] && [ "$size" -gt 16384 ] && off=$((size - 16384))
-  stream_remote_log '"$HOME/doha-pipeline.log"' "$off" 0 ;;
+  rc=0
+  stream_remote_log '"$HOME/doha-pipeline.log"' "$off" 0 pipeline '"$HOME/pipeline.exit"' || rc=$?
+  exit "$rc" ;;
 
 
 
