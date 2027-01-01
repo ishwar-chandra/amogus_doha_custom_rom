@@ -200,6 +200,84 @@ do_sync_rom() {
   apply_crdroid_userspace_patches
 }
 
+
+version_lt() {
+  [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ]
+}
+
+resolve_kernel_toolchain() {
+  # Auto-detect AOSP Clang and Rust prebuilts (preferring doha-mainline's tested
+  # clang-r596125 / rustc 1.91.1, falling back to the newest available in $SRC).
+  if [ -z "${CLANG:-}" ] || [ ! -x "$CLANG/bin/clang" ]; then
+    if [ -x "$SRC/prebuilts/clang/host/linux-x86/clang-r596125/bin/clang" ]; then
+      CLANG="$SRC/prebuilts/clang/host/linux-x86/clang-r596125"
+    else
+      CLANG=$(ls -d "$SRC"/prebuilts/clang/host/linux-x86/clang-r* 2>/dev/null | sort -V | tail -1 || true)
+    fi
+  fi
+  [ -n "${CLANG:-}" ] && [ -x "$CLANG/bin/clang" ] || die "no AOSP clang found under $SRC/prebuilts/clang/host/linux-x86"
+
+  if [ -z "${RUSTC:-}" ] || [ ! -x "$RUSTC" ]; then
+    if [ -x "$SRC/prebuilts/rust-toolchain/linux-x86/1.91.1/bin/rustc" ]; then
+      RUSTC="$SRC/prebuilts/rust-toolchain/linux-x86/1.91.1/bin/rustc"
+    else
+      RUSTC=$(ls "$SRC"/prebuilts/rust-toolchain/linux-x86/1.*/bin/rustc 2>/dev/null | sort -V | tail -1 || true)
+    fi
+  fi
+  [ -n "${RUSTC:-}" ] && [ -x "$RUSTC" ] || die "no AOSP rustc found under $SRC/prebuilts/rust-toolchain/linux-x86"
+
+  if [ -z "${BINDGEN:-}" ]; then
+    BINDGEN="$SRC/prebuilts/clang-tools/linux-x86/bin/bindgen"
+  fi
+
+  # Guard against rust-lang/rust-bindgen#3264: bindgen < 0.72.1 with libclang >= 22
+  # emits opaque `pub _address: u8` structs for C kernel headers (breaking rust/kernel.o).
+  local clang_maj bg_ver cached_bg cargo_bin libdir
+  clang_maj=$("$CLANG/bin/clang" --version 2>/dev/null | sed -nE 's/.*clang version ([0-9]+).*/\1/p' | head -1)
+  clang_maj=${clang_maj:-0}
+  bg_ver=""
+  if [ -x "$BINDGEN" ]; then
+    bg_ver=$("$BINDGEN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+  fi
+
+  if [ -z "$bg_ver" ] || { [ "$clang_maj" -ge 22 ] && version_lt "$bg_ver" "0.72.1"; }; then
+    cached_bg="$WORK/bindgen-0.72.1/bin/bindgen"
+    if [ ! -x "$cached_bg" ]; then
+      cargo_bin="$(dirname "$RUSTC")/cargo"
+      [ -x "$cargo_bin" ] || cargo_bin=$(ls "$SRC"/prebuilts/rust-toolchain/linux-x86/1.*/bin/cargo 2>/dev/null | sort -V | tail -1 || true)
+      [ -x "$cargo_bin" ] || cargo_bin=$(command -v cargo || true)
+      [ -x "$cargo_bin" ] || die "bindgen (${bg_ver:-missing}) < 0.72.1 with clang $clang_maj and no cargo available to build bindgen-cli 0.72.1"
+      echo "toolchain: AOSP bindgen (${bg_ver:-missing}) < 0.72.1 with clang $clang_maj (rust-bindgen#3264); building cached bindgen-cli 0.72.1..."
+      mkdir -p "$WORK/bindgen-0.72.1"
+      CARGO_HOME="${CARGO_HOME:-$WORK/cargo-home}" \
+        RUSTC="$RUSTC" \
+        CC="$CLANG/bin/clang" \
+        PATH="$(dirname "$cargo_bin"):$CLANG/bin:$PATH" \
+        "$cargo_bin" install --locked --root "$WORK/bindgen-0.72.1" bindgen-cli --version 0.72.1
+    fi
+    BINDGEN="$cached_bg"
+    if [ -z "${LIBCLANG_PATH:-}" ]; then
+      for libdir in \
+        "$CLANG/lib" \
+        "$CLANG/lib64" \
+        "$SRC/prebuilts/clang-tools/linux-x86/lib64" \
+        $(ls -d /usr/lib/llvm-*/lib 2>/dev/null | sort -Vr) \
+        /usr/lib/x86_64-linux-gnu; do
+        if [ -d "$libdir" ] && ls "$libdir"/libclang*.so* >/dev/null 2>&1; then
+          LIBCLANG_PATH="$libdir"
+          break
+        fi
+      done
+    fi
+    if [ -d "$KOUT/rust" ]; then
+      rm -rf "$KOUT/rust"
+      echo "toolchain: cleared stale $KOUT/rust bindings for bindgen 0.72.1"
+    fi
+  fi
+
+  echo "ok: kernel toolchain CLANG=$(basename "$CLANG") (clang $clang_maj) RUSTC=$("$RUSTC" --version | awk '{print $2}') BINDGEN=$("$BINDGEN" --version 2>/dev/null | head -1)${LIBCLANG_PATH:+ LIBCLANG_PATH=$LIBCLANG_PATH}"
+}
+
 do_kernel() {
   [ -d "$SRC/prebuilts/clang" ] || die "crDroid tree not synced at $SRC (run: $0 sync-rom)"
   ensure_doha_mainline
@@ -235,12 +313,22 @@ do_kernel() {
     fi
   fi
 
+  resolve_kernel_toolchain
+
+  local tc_env=(
+    ANDROID=1 AOSP="$SRC" KSRC="$KSRC" KOUT="$KOUT" LOGDIR="$LOGDIR"
+    CLANG="$CLANG" RUSTC="$RUSTC" BINDGEN="$BINDGEN"
+  )
+  [ -n "${LIBCLANG_PATH:-}" ] && tc_env+=(LIBCLANG_PATH="$LIBCLANG_PATH")
+
   if [ -n "$cam_extra_frag" ]; then
-    ANDROID=1 AOSP="$SRC" KSRC="$KSRC" KOUT="$KOUT" LOGDIR="$LOGDIR"       EXTRA_FRAGMENTS="$cam_extra_frag"       "$DOHA_MAINLINE_DIR/mainline/build.sh" config
-    ANDROID=1 AOSP="$SRC" KSRC="$KSRC" KOUT="$KOUT" LOGDIR="$LOGDIR"       EXTRA_FRAGMENTS="$cam_extra_frag"       "$DOHA_MAINLINE_DIR/mainline/build.sh" kernel
+    env "${tc_env[@]}" EXTRA_FRAGMENTS="$cam_extra_frag" \
+      "$DOHA_MAINLINE_DIR/mainline/build.sh" config
+    env "${tc_env[@]}" EXTRA_FRAGMENTS="$cam_extra_frag" \
+      "$DOHA_MAINLINE_DIR/mainline/build.sh" kernel
   else
-    ANDROID=1 AOSP="$SRC" KSRC="$KSRC" KOUT="$KOUT" LOGDIR="$LOGDIR"       "$DOHA_MAINLINE_DIR/mainline/build.sh" config
-    ANDROID=1 AOSP="$SRC" KSRC="$KSRC" KOUT="$KOUT" LOGDIR="$LOGDIR"       "$DOHA_MAINLINE_DIR/mainline/build.sh" kernel
+    env "${tc_env[@]}" "$DOHA_MAINLINE_DIR/mainline/build.sh" config
+    env "${tc_env[@]}" "$DOHA_MAINLINE_DIR/mainline/build.sh" kernel
   fi
 
   if [ "${#cam_mods[@]}" -gt 0 ] && [ -d "$KOUT/doha-camera-modules" ]; then
