@@ -824,14 +824,11 @@ stream_remote_log() {
       off=$(gcloud_ compute ssh "$VM" --command "wc -c < $rfile 2>/dev/null || echo 0" 2>/dev/null | tr -d '[:space:]')
       case ${off:-} in ''|*[!0-9]*) off=0 ;; esac
     else
-      if [ "$first" = 1 ]; then
-        gcloud_ compute ssh "$VM" \
-          --command "tail -c +$((off + 1)) -F $rfile" 2>/dev/null || true
-        first=0
-      else
-        gcloud_ compute ssh "$VM" \
-          --command "tail -n 50 -F $rfile" 2>/dev/null || true
-      fi
+      gcloud_ compute ssh "$VM" \
+        --command "tail -c +$((off + 1)) -F $rfile" 2>/dev/null || true
+      first=0
+      off=$(gcloud_ compute ssh "$VM" --command "wc -c < $rfile 2>/dev/null || echo 0" 2>/dev/null | tr -d '[:space:]')
+      case ${off:-} in ''|*[!0-9]*) off=0 ;; esac
     fi
     sleep 1
   done
@@ -2094,6 +2091,8 @@ setup)  echo ">>> [1/5] Storage mounted at $BUILD (cache: $CACHE)"
         echo "setup done: $(nproc) cpus, $(free -g | awk 'NR==2{print $2}') GiB RAM, swap $(swapon --show=SIZE --noheadings | tr -d ' ')" ;;
 
 build)
+        : > "$LOG"
+        rm -f "$EXIT"
         ADB_KEY_BUILD=${1:-0}
         # Feed baked into this build (build.sh's OTA_CHANNEL): handed in by a
         # normal `build`, derived from the variant when auto-finish starts it.
@@ -2219,7 +2218,7 @@ EOS
         # own process tree; a leftover sync would fight the new one. repo
         # resumes where it stopped.
         pkill -f "repo/main.py" 2>/dev/null || true
-        sleep 2; rm -f "$EXIT"
+        sleep 2; : > "$LOG"; rm -f "$EXIT"
         # ADB_KEY builds need the public key on the VM; build.sh does the rest
         # (vendor/extra/product.mk, adb_keys in recovery+product).
         adb_env=
