@@ -114,127 +114,68 @@ ensure_firmware_inputs() {
   [ -n "${FW_STAGE:-}" ] && return 0
   local ch="${STOCK_FW_CHANNEL:-RETAIL}"
   local fw_dir="$WORK/firmware/$ch"
-  local v_doha="$SRC/vendor/motorola/amogus_doha/proprietary/vendor"
-  local v_amogus="$SRC/vendor/motorola/amogus/proprietary/vendor"
-  local cache_ok=1
-  local req_cache
-  for req_cache in \
-    "$fw_dir/NON-HLOS.bin" \
-    "$fw_dir/BTFM.bin" \
-    "$fw_dir/vendor-firmware/a630_sqe.fw" \
-    "$fw_dir/vendor-firmware/focaltech-ft8719-a0-0000-doha.bin" \
-    "$fw_dir/vendor-firmware/ds_Himax_firmware.bin" \
-    "$fw_dir/vendor-firmware/aw8695_haptic_doha.bin" \
-    "$fw_dir/vendor-firmware/cs35l41-dsp1-prot.wmfw" \
-    "$fw_dir/vendor-firmware/cs35l41-dsp1-spk-prot.bin" \
-    "$fw_dir/vendor-firmware/cs35l41-dsp1-rcv-prot.bin" \
-    "$fw_dir/vendor-etc/sensors/sns_reg_config" \
-    "$fw_dir/vendor-etc/libnfc-nci.conf" \
-    "$fw_dir/vendor-etc/libnfc-nxp.conf"; do
-    [ -s "$req_cache" ] || { cache_ok=0; break; }
-  done
+  local vb_dir="$WORK/firmware/vendor-blobs"
 
-  if [ "$cache_ok" = 0 ]; then
-    mkdir -p "$fw_dir/dl" "$fw_dir/ext" "$fw_dir/vendor-firmware" "$fw_dir/vendor-etc/sensors"
-    echo "firmware: auto-fetching universal $ch stock firmware (modem + bt + vendor blobs)..."
+  # 1. Universal Global Retail (RETAIL) stock NON-HLOS.bin + BTFM.bin
+  if [ ! -s "$fw_dir/NON-HLOS.bin" ] || [ ! -s "$fw_dir/BTFM.bin" ]; then
+    mkdir -p "$fw_dir/dl" "$fw_dir/ext"
+    echo "firmware: auto-fetching universal $ch stock firmware (NON-HLOS.bin + BTFM.bin)..."
     python3 "$HERE/tools/studio.py" --stock-fw --channel "$ch" --download-only --out "$fw_dir/dl" </dev/null
     local zipf
     zipf=$(ls -1t "$fw_dir/dl/$ch"/*.zip 2>/dev/null | head -1 || true)
     [ -f "$zipf" ] || die "failed to download stock firmware zip for channel $ch"
-    unzip -q -j -o "$zipf" "*NON-HLOS.bin" "*BTFM.bin" "*vendor.img_sparsechunk.*" -d "$fw_dir/ext"
+    unzip -q -j -o "$zipf" "*NON-HLOS.bin" "*BTFM.bin" -d "$fw_dir/ext"
     [ -s "$fw_dir/ext/NON-HLOS.bin" ] || die "NON-HLOS.bin not found inside $zipf"
     [ -s "$fw_dir/ext/BTFM.bin" ] || die "BTFM.bin not found inside $zipf"
     mv -f "$fw_dir/ext/NON-HLOS.bin" "$fw_dir/NON-HLOS.bin"
     mv -f "$fw_dir/ext/BTFM.bin" "$fw_dir/BTFM.bin"
-    local vchunks=()
-    mapfile -t vchunks < <(ls -1 "$fw_dir/ext"/vendor.img_sparsechunk.* 2>/dev/null | sort -V)
-    [ "${#vchunks[@]}" -gt 0 ] || die "vendor.img_sparsechunk.* not found inside $zipf"
-    echo "firmware: extracting /vendor/firmware & /vendor/etc from ${#vchunks[@]} stock vendor sparse chunks..."
-    python3 - "$fw_dir/ext/vendor.raw" "${vchunks[@]}" << 'PY_SPARSE'
-import struct, sys
-outp, chunks = sys.argv[1], sys.argv[2:]
-total_size = 0
-with open(outp, "wb+") as out:
-    for path in chunks:
-        with open(path, "rb") as f:
-            magic, _, _, fhs, chs, bsz, tblks, tchunks, _ = struct.unpack("<IHHHHIIII", f.read(28))
-            if magic != 0xED26FF3A:
-                raise RuntimeError(f"not a sparse image: {path}")
-            if fhs > 28:
-                f.seek(fhs - 28, 1)
-            total_size = max(total_size, tblks * bsz)
-            out.seek(0)
-            for _ in range(tchunks):
-                ctype, _, csz, tsz = struct.unpack("<HHII", f.read(12))
-                if chs > 12:
-                    f.seek(chs - 12, 1)
-                dlen = tsz - chs
-                if ctype == 0xCAC1:
-                    rem = dlen
-                    while rem > 0:
-                        buf = f.read(min(rem, 1048576))
-                        if not buf:
-                            break
-                        out.write(buf)
-                        rem -= len(buf)
-                elif ctype == 0xCAC2:
-                    pat = f.read(4)
-                    out.write(pat * ((csz * bsz) // 4))
-                elif ctype == 0xCAC3:
-                    out.seek(csz * bsz, 1)
-                elif ctype == 0xCAC4:
-                    f.seek(dlen, 1)
-                else:
-                    raise RuntimeError(f"unknown sparse chunk {ctype:#x}")
-    out.truncate(total_size)
-PY_SPARSE
-    rm -rf "$fw_dir/vendor-firmware" "$fw_dir/vendor-etc"
-    mkdir -p "$fw_dir/vendor-firmware" "$fw_dir/vendor-etc/sensors"
-    PATH="$PATH:/usr/sbin:/sbin" debugfs -R "rdump /firmware $fw_dir/vendor-firmware" "$fw_dir/ext/vendor.raw" >/dev/null 2>&1
-    if [ -d "$fw_dir/vendor-firmware/firmware" ]; then
-      mv -f "$fw_dir/vendor-firmware/firmware"/* "$fw_dir/vendor-firmware/" 2>/dev/null || true
-      rmdir "$fw_dir/vendor-firmware/firmware" 2>/dev/null || true
-    fi
-    PATH="$PATH:/usr/sbin:/sbin" debugfs -R "dump /etc/sensors/sns_reg_config $fw_dir/vendor-etc/sensors/sns_reg_config" "$fw_dir/ext/vendor.raw" >/dev/null 2>&1 || true
-    PATH="$PATH:/usr/sbin:/sbin" debugfs -R "dump /etc/libnfc-nci.conf $fw_dir/vendor-etc/libnfc-nci.conf" "$fw_dir/ext/vendor.raw" >/dev/null 2>&1 || true
-    PATH="$PATH:/usr/sbin:/sbin" debugfs -R "dump /etc/libnfc-nxp.conf $fw_dir/vendor-etc/libnfc-nxp.conf" "$fw_dir/ext/vendor.raw" >/dev/null 2>&1 || true
-    for req_cache in \
-      "$fw_dir/vendor-firmware/a630_sqe.fw" \
-      "$fw_dir/vendor-firmware/focaltech-ft8719-a0-0000-doha.bin" \
-      "$fw_dir/vendor-firmware/ds_Himax_firmware.bin" \
-      "$fw_dir/vendor-firmware/aw8695_haptic_doha.bin" \
-      "$fw_dir/vendor-firmware/cs35l41-dsp1-prot.wmfw" \
-      "$fw_dir/vendor-firmware/cs35l41-dsp1-spk-prot.bin" \
-      "$fw_dir/vendor-firmware/cs35l41-dsp1-rcv-prot.bin" \
-      "$fw_dir/vendor-etc/sensors/sns_reg_config" \
-      "$fw_dir/vendor-etc/libnfc-nci.conf" \
-      "$fw_dir/vendor-etc/libnfc-nxp.conf"; do
-      [ -s "$req_cache" ] || die "failed to extract $(basename "$req_cache") from stock vendor image"
-    done
     rm -rf "$fw_dir/dl" "$fw_dir/ext"
-    echo "ok: cached universal $ch firmware (modem + bt + vendor blobs) in $fw_dir"
+    echo "ok: cached universal $ch firmware (NON-HLOS.bin + BTFM.bin) in $fw_dir"
   else
     echo "ok: reusing cached $ch firmware in $fw_dir"
   fi
   [ -n "${MODEM_IMG:-}" ] && [ -f "$MODEM_IMG" ] || MODEM_IMG="$fw_dir/NON-HLOS.bin"
   [ -n "${BT_IMG:-}" ] && [ -f "$BT_IMG" ] || BT_IMG="$fw_dir/BTFM.bin"
-  # Stage into both vendor/motorola/amogus_doha and vendor/motorola/amogus so
-  # both stage-firmware.sh (--vendor) and device.mk PRODUCT_COPY_FILES find them.
-  if [ ! -s "$v_doha/firmware/a630_sqe.fw" ] \
-     || [ ! -s "$v_amogus/firmware/cs35l41-dsp1-prot.wmfw" ] \
-     || [ ! -s "$v_amogus/etc/sensors/sns_reg_config" ] \
-     || [ ! -s "$v_doha/etc/libnfc-nci.conf" ] \
-     || [ ! -s "$v_doha/etc/libnfc-nxp.conf" ]; then
-    mkdir -p "$v_doha/firmware" "$v_doha/etc" "$v_amogus/firmware" "$v_amogus/etc/sensors"
-    cp -a "$fw_dir/vendor-firmware/." "$v_doha/firmware/"
-    cp -a "$fw_dir/vendor-firmware/." "$v_amogus/firmware/"
-    cp -f "$fw_dir/vendor-etc/sensors/sns_reg_config" "$v_amogus/etc/sensors/sns_reg_config"
-    cp -f "$fw_dir/vendor-etc/libnfc-nci.conf" "$v_doha/etc/libnfc-nci.conf"
-    cp -f "$fw_dir/vendor-etc/libnfc-nxp.conf" "$v_doha/etc/libnfc-nxp.conf"
-    echo "ok: staged universal vendor blobs into $SRC/vendor/motorola/{amogus_doha,amogus}"
+
+  # 2. 10 universal SM6125/doha vendor blobs (touch, haptic, amp, GPU SQE,
+  #    sensors registry, NFC config) from the pinned vendor repos — zero
+  #    per-device EFS/IMEI/calibration data.
+  local base_doha="https://raw.githubusercontent.com/aldair402/android_vendor_motorola_amogus_doha/7b6d8adfee61b37bea3f08715d89936dd74d6849"
+  local base_amogus="https://raw.githubusercontent.com/aldair402/android_vendor_motorola_amogus/85187ccfe24f696f8ccfc68f2f03529fc0caa98f"
+  local spec repo rel base dst src_dst fetched=0
+  for spec in \
+    "amogus_doha:proprietary/vendor/firmware/focaltech-ft8719-a0-0000-doha.bin" \
+    "amogus_doha:proprietary/vendor/firmware/ds_Himax_firmware.bin" \
+    "amogus_doha:proprietary/vendor/firmware/aw8695_haptic_doha.bin" \
+    "amogus_doha:proprietary/vendor/etc/libnfc-nci.conf" \
+    "amogus_doha:proprietary/vendor/etc/libnfc-nxp.conf" \
+    "amogus:proprietary/vendor/firmware/a630_sqe.fw" \
+    "amogus:proprietary/vendor/firmware/cs35l41-dsp1-prot.wmfw" \
+    "amogus:proprietary/vendor/firmware/cs35l41-dsp1-spk-prot.bin" \
+    "amogus:proprietary/vendor/firmware/cs35l41-dsp1-rcv-prot.bin" \
+    "amogus:proprietary/vendor/etc/sensors/sns_reg_config"; do
+    repo="${spec%%:*}"
+    rel="${spec#*:}"
+    dst="$vb_dir/$repo/$rel"
+    if [ ! -s "$dst" ]; then
+      [ "$repo" = "amogus_doha" ] && base="$base_doha" || base="$base_amogus"
+      mkdir -p "$(dirname "$dst")"
+      curl -fsSL -o "$dst.part" "$base/$rel" || die "failed to fetch universal vendor blob $repo/$rel"
+      mv -f "$dst.part" "$dst"
+      fetched=$((fetched + 1))
+    fi
+    src_dst="$SRC/vendor/motorola/$repo/$rel"
+    if [ ! -s "$src_dst" ]; then
+      mkdir -p "$(dirname "$src_dst")"
+      cp -f "$dst" "$src_dst"
+    fi
+  done
+  if [ "$fetched" -gt 0 ]; then
+    echo "ok: fetched $fetched universal vendor blob(s) into $vb_dir and staged in $SRC/vendor/motorola"
+  else
+    echo "ok: universal vendor blobs staged in $SRC/vendor/motorola/{amogus_doha,amogus}"
   fi
 }
-
 ensure_linux_firmware() {
   local base="${LINUX_FIRMWARE:-/lib/firmware}"
   local lf_dir="$WORK/linux-firmware"
