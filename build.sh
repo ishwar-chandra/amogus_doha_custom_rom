@@ -33,7 +33,6 @@
 #                 iteration; the zip gets a -dev suffix and must not ship
 #   SKIP_SYNC=1   don't run repo init or repo sync
 #   SYNC_ONLY=1   run repo init/sync (plus clang/siso self-heal) and exit without building
-#   KEEP_OUT_ON_SYNC=1  keep existing out/ after a full repo sync (default: wipe stale out/)
 #   VARIANT       build variant: userdebug (default), user or eng.
 #                 crDroid sets PRODUCT_NOT_DEBUGGABLE_IN_USERDEBUG, so both
 #                 userdebug and user report ro.build.type=user and
@@ -261,14 +260,6 @@ PY_SYNC
            .repo/project-objects/platform/prebuilts/clang/host/linux-x86.git
     repo sync -c -j"$SYNC_JOBS" --retry-fetches=5 --force-sync --no-tags --no-clone-bundle \
       prebuilts/clang/host/linux-x86 prebuilts/clang/host/linux-x86/clang-r383902
-  fi
-
-  # A full repo sync invalidates upstream module hashes; Soong/Ninja leaves old
-  # hashed intermediates in out/soong/.intermediates, bloating builds and backups.
-  # Wipe stale out/ on full sync while keeping ccache intact.
-  if [ -z "${SYNC_PROJECTS:-}" ] && [ "${KEEP_OUT_ON_SYNC:-0}" != 1 ] && [ -d "${OUT_DIR:-out}" ]; then
-    echo "build.sh: full repo sync completed — clearing stale ${OUT_DIR:-out}/ (set KEEP_OUT_ON_SYNC=1 to keep)"
-    rm -rf "${OUT_DIR:-out}"
   fi
 fi
 
