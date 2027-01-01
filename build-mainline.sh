@@ -114,18 +114,29 @@ ensure_firmware_inputs() {
   [ -n "${FW_STAGE:-}" ] && return 0
   local ch="${STOCK_FW_CHANNEL:-RETAIL}"
   local fw_dir="$WORK/firmware/$ch"
-  local have_modem=0 have_bt=0 have_vfw=0
-  [ -n "${MODEM_IMG:-}" ] && [ -f "$MODEM_IMG" ] && have_modem=1
-  [ -n "${BT_IMG:-}" ] && [ -f "$BT_IMG" ] && have_bt=1
-  if [ -s "$SRC/vendor/motorola/firmware/a630_sqe.fw" ] || [ -s "$fw_dir/vendor-firmware/a630_sqe.fw" ]; then
-    have_vfw=1
-  fi
-  if [ "$have_modem" = 1 ] && [ "$have_bt" = 1 ] && [ "$have_vfw" = 1 ]; then
-    return 0
-  fi
-  if [ ! -s "$fw_dir/NON-HLOS.bin" ] || [ ! -s "$fw_dir/BTFM.bin" ] || [ ! -s "$fw_dir/vendor-firmware/a630_sqe.fw" ]; then
-    mkdir -p "$fw_dir/dl" "$fw_dir/ext" "$fw_dir/vendor-firmware"
-    echo "firmware: auto-fetching universal $ch stock firmware (modem + bt + vendor/firmware)..."
+  local v_doha="$SRC/vendor/motorola/amogus_doha/proprietary/vendor"
+  local v_amogus="$SRC/vendor/motorola/amogus/proprietary/vendor"
+  local cache_ok=1
+  local req_cache
+  for req_cache in \
+    "$fw_dir/NON-HLOS.bin" \
+    "$fw_dir/BTFM.bin" \
+    "$fw_dir/vendor-firmware/a630_sqe.fw" \
+    "$fw_dir/vendor-firmware/focaltech-ft8719-a0-0000-doha.bin" \
+    "$fw_dir/vendor-firmware/ds_Himax_firmware.bin" \
+    "$fw_dir/vendor-firmware/aw8695_haptic_doha.bin" \
+    "$fw_dir/vendor-firmware/cs35l41-dsp1-prot.wmfw" \
+    "$fw_dir/vendor-firmware/cs35l41-dsp1-spk-prot.bin" \
+    "$fw_dir/vendor-firmware/cs35l41-dsp1-rcv-prot.bin" \
+    "$fw_dir/vendor-etc/sensors/sns_reg_config" \
+    "$fw_dir/vendor-etc/libnfc-nci.conf" \
+    "$fw_dir/vendor-etc/libnfc-nxp.conf"; do
+    [ -s "$req_cache" ] || { cache_ok=0; break; }
+  done
+
+  if [ "$cache_ok" = 0 ]; then
+    mkdir -p "$fw_dir/dl" "$fw_dir/ext" "$fw_dir/vendor-firmware" "$fw_dir/vendor-etc/sensors"
+    echo "firmware: auto-fetching universal $ch stock firmware (modem + bt + vendor blobs)..."
     python3 "$HERE/tools/studio.py" --stock-fw --channel "$ch" --download-only --out "$fw_dir/dl" </dev/null
     local zipf
     zipf=$(ls -1t "$fw_dir/dl/$ch"/*.zip 2>/dev/null | head -1 || true)
@@ -138,7 +149,7 @@ ensure_firmware_inputs() {
     local vchunks=()
     mapfile -t vchunks < <(ls -1 "$fw_dir/ext"/vendor.img_sparsechunk.* 2>/dev/null | sort -V)
     [ "${#vchunks[@]}" -gt 0 ] || die "vendor.img_sparsechunk.* not found inside $zipf"
-    echo "firmware: extracting /vendor/firmware from ${#vchunks[@]} stock vendor sparse chunks..."
+    echo "firmware: extracting /vendor/firmware & /vendor/etc from ${#vchunks[@]} stock vendor sparse chunks..."
     python3 - "$fw_dir/ext/vendor.raw" "${vchunks[@]}" << 'PY_SPARSE'
 import struct, sys
 outp, chunks = sys.argv[1], sys.argv[2:]
@@ -177,24 +188,50 @@ with open(outp, "wb+") as out:
                     raise RuntimeError(f"unknown sparse chunk {ctype:#x}")
     out.truncate(total_size)
 PY_SPARSE
-    rm -rf "$fw_dir/vendor-firmware" && mkdir -p "$fw_dir/vendor-firmware"
+    rm -rf "$fw_dir/vendor-firmware" "$fw_dir/vendor-etc"
+    mkdir -p "$fw_dir/vendor-firmware" "$fw_dir/vendor-etc/sensors"
     PATH="$PATH:/usr/sbin:/sbin" debugfs -R "rdump /firmware $fw_dir/vendor-firmware" "$fw_dir/ext/vendor.raw" >/dev/null 2>&1
     if [ -d "$fw_dir/vendor-firmware/firmware" ]; then
       mv -f "$fw_dir/vendor-firmware/firmware"/* "$fw_dir/vendor-firmware/" 2>/dev/null || true
       rmdir "$fw_dir/vendor-firmware/firmware" 2>/dev/null || true
     fi
-    [ -s "$fw_dir/vendor-firmware/a630_sqe.fw" ] || die "failed to extract /firmware/a630_sqe.fw from stock vendor image"
+    PATH="$PATH:/usr/sbin:/sbin" debugfs -R "dump /etc/sensors/sns_reg_config $fw_dir/vendor-etc/sensors/sns_reg_config" "$fw_dir/ext/vendor.raw" >/dev/null 2>&1 || true
+    PATH="$PATH:/usr/sbin:/sbin" debugfs -R "dump /etc/libnfc-nci.conf $fw_dir/vendor-etc/libnfc-nci.conf" "$fw_dir/ext/vendor.raw" >/dev/null 2>&1 || true
+    PATH="$PATH:/usr/sbin:/sbin" debugfs -R "dump /etc/libnfc-nxp.conf $fw_dir/vendor-etc/libnfc-nxp.conf" "$fw_dir/ext/vendor.raw" >/dev/null 2>&1 || true
+    for req_cache in \
+      "$fw_dir/vendor-firmware/a630_sqe.fw" \
+      "$fw_dir/vendor-firmware/focaltech-ft8719-a0-0000-doha.bin" \
+      "$fw_dir/vendor-firmware/ds_Himax_firmware.bin" \
+      "$fw_dir/vendor-firmware/aw8695_haptic_doha.bin" \
+      "$fw_dir/vendor-firmware/cs35l41-dsp1-prot.wmfw" \
+      "$fw_dir/vendor-firmware/cs35l41-dsp1-spk-prot.bin" \
+      "$fw_dir/vendor-firmware/cs35l41-dsp1-rcv-prot.bin" \
+      "$fw_dir/vendor-etc/sensors/sns_reg_config" \
+      "$fw_dir/vendor-etc/libnfc-nci.conf" \
+      "$fw_dir/vendor-etc/libnfc-nxp.conf"; do
+      [ -s "$req_cache" ] || die "failed to extract $(basename "$req_cache") from stock vendor image"
+    done
     rm -rf "$fw_dir/dl" "$fw_dir/ext"
-    echo "ok: cached universal $ch firmware (modem + bt + vendor/firmware) in $fw_dir"
+    echo "ok: cached universal $ch firmware (modem + bt + vendor blobs) in $fw_dir"
   else
     echo "ok: reusing cached $ch firmware in $fw_dir"
   fi
   [ -n "${MODEM_IMG:-}" ] && [ -f "$MODEM_IMG" ] || MODEM_IMG="$fw_dir/NON-HLOS.bin"
   [ -n "${BT_IMG:-}" ] && [ -f "$BT_IMG" ] || BT_IMG="$fw_dir/BTFM.bin"
-  if [ -d "$fw_dir/vendor-firmware" ] && [ ! -s "$SRC/vendor/motorola/firmware/a630_sqe.fw" ]; then
-    mkdir -p "$SRC/vendor/motorola/firmware"
-    cp -a "$fw_dir/vendor-firmware/." "$SRC/vendor/motorola/firmware/"
-    echo "ok: staged universal vendor/firmware blobs into $SRC/vendor/motorola/firmware"
+  # Stage into both vendor/motorola/amogus_doha and vendor/motorola/amogus so
+  # both stage-firmware.sh (--vendor) and device.mk PRODUCT_COPY_FILES find them.
+  if [ ! -s "$v_doha/firmware/a630_sqe.fw" ] \
+     || [ ! -s "$v_amogus/firmware/cs35l41-dsp1-prot.wmfw" ] \
+     || [ ! -s "$v_amogus/etc/sensors/sns_reg_config" ] \
+     || [ ! -s "$v_doha/etc/libnfc-nci.conf" ] \
+     || [ ! -s "$v_doha/etc/libnfc-nxp.conf" ]; then
+    mkdir -p "$v_doha/firmware" "$v_doha/etc" "$v_amogus/firmware" "$v_amogus/etc/sensors"
+    cp -a "$fw_dir/vendor-firmware/." "$v_doha/firmware/"
+    cp -a "$fw_dir/vendor-firmware/." "$v_amogus/firmware/"
+    cp -f "$fw_dir/vendor-etc/sensors/sns_reg_config" "$v_amogus/etc/sensors/sns_reg_config"
+    cp -f "$fw_dir/vendor-etc/libnfc-nci.conf" "$v_doha/etc/libnfc-nci.conf"
+    cp -f "$fw_dir/vendor-etc/libnfc-nxp.conf" "$v_doha/etc/libnfc-nxp.conf"
+    echo "ok: staged universal vendor blobs into $SRC/vendor/motorola/{amogus_doha,amogus}"
   fi
 }
 
@@ -304,7 +341,12 @@ cleanup_legacy_414_tree() {
   # reset the 4 legacy 4.14 kernel-workaround repos so repo sync succeeds cleanly.
   local rel
   for rel in     kernel/motorola/msm-4.14     hardware/motorola     device/motorola/amogus     device/motorola/amogus-kernel     device/motorola/amogus_doha     device/motorola/common     device/motorola/targets     device/qcom/common     device/qcom/qssi     device/sony/sepolicy     vendor/motorola     vendor/motorola-dolby     vendor/qcom/common     vendor/qcom/opensource/audio/sm8150     vendor/qcom/opensource/audio/st-hal     vendor/qcom/opensource/data-ipa-cfg-mgr     vendor/qcom/opensource/data-ipa-cfg-mgr-legacy     vendor/qcom/opensource/display-commonsys-intf     vendor/qcom/opensource/display/sm8150     vendor/qcom/opensource/gps/legacy     vendor/qcom/opensource/media/sm8150     vendor/qcom/opensource/recovery-ext     vendor/qcom/opensource/thermal     hardware/qcom/bootctrl     prebuilts/clang/host/linux-x86/clang-r383902; do
-    if [ -e "$SRC/$rel" ]; then
+    if [ "$rel" = "vendor/motorola" ]; then
+      if [ -e "$SRC/vendor/motorola/.git" ] || [ -e "$SRC/vendor/motorola/amogus/.git" ] || [ -e "$SRC/vendor/motorola/amogus_doha/.git" ]; then
+        rm -rf "$SRC/vendor/motorola"
+        echo "cleanup: removed obsolete 4.14 tree vendor/motorola"
+      fi
+    elif [ -e "$SRC/$rel" ]; then
       rm -rf "$SRC/$rel"
       echo "cleanup: removed obsolete 4.14 tree $rel"
     fi
@@ -397,7 +439,7 @@ resolve_kernel_toolchain() {
         fi
       done
     fi
-    if [ -d "$KOUT/rust" ]; then
+    if [ -d "$KOUT/rust" ] && [ ! -f "$KOUT/rust/.bindgen-0.72.1" ]; then
       rm -rf "$KOUT/rust"
       echo "toolchain: cleared stale $KOUT/rust bindings for bindgen 0.72.1"
     fi
@@ -458,6 +500,7 @@ do_kernel() {
     env "${tc_env[@]}" "$DOHA_MAINLINE_DIR/mainline/build.sh" config
     env "${tc_env[@]}" "$DOHA_MAINLINE_DIR/mainline/build.sh" kernel
   fi
+  [ -d "$KOUT/rust" ] && touch "$KOUT/rust/.bindgen-0.72.1"
 
   if [ "${#cam_mods[@]}" -gt 0 ] && [ -d "$KOUT/doha-camera-modules" ]; then
     local clang_dir
@@ -595,7 +638,7 @@ do_build() {
     # shellcheck disable=SC1091
     source build/envsetup.sh
     breakfast "$DEVICE" userdebug || exit 1
-    mka -j"$JOBS" bootimage target-files-package || exit 1
+    m -j"$JOBS" bootimage target-files-package || exit 1
     set -eu
 
     # Run doha-mainline's built-in product verification checks
@@ -687,8 +730,8 @@ do_selftest() {
   # 7. Verify cleanup_legacy_414_tree removes obsolete 4.14 dirs without touching amogus_doha_mainline
   local ctd
   ctd=$(mktemp -d)
-  mkdir -p "$ctd/kernel/motorola/msm-4.14" "$ctd/device/motorola/amogus_doha" "$ctd/device/motorola/amogus_doha_mainline"
-  assert_ok env SRC="$ctd" bash -c 'source /dev/stdin; cleanup_legacy_414_tree >/dev/null; [ ! -e "$SRC/kernel/motorola/msm-4.14" ] && [ ! -e "$SRC/device/motorola/amogus_doha" ] && [ -d "$SRC/device/motorola/amogus_doha_mainline" ]' < <(declare -f cleanup_legacy_414_tree)
+  mkdir -p "$ctd/kernel/motorola/msm-4.14" "$ctd/device/motorola/amogus_doha" "$ctd/device/motorola/amogus_doha_mainline" "$ctd/vendor/motorola/amogus_doha/proprietary/vendor/firmware"
+  assert_ok env SRC="$ctd" bash -c 'source /dev/stdin; cleanup_legacy_414_tree >/dev/null; [ ! -e "$SRC/kernel/motorola/msm-4.14" ] && [ ! -e "$SRC/device/motorola/amogus_doha" ] && [ -d "$SRC/device/motorola/amogus_doha_mainline" ] && [ -d "$SRC/vendor/motorola/amogus_doha/proprietary/vendor/firmware" ]' < <(declare -f cleanup_legacy_414_tree)
   rm -rf "$ctd"
 
   echo "build-mainline.sh selftest: $pass passed, $fail failed"
