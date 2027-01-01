@@ -684,6 +684,14 @@ install_idle_guard() {
   local idle_min="${IDLE_DELETE_MIN:-30}"
   local nurl="${NOTIFY_URL:-}"
   [ -z "$nurl" ] && [ -s "$HOME/.doha-notify-url" ] && nurl=$(tr -d '\r\n' < "$HOME/.doha-notify-url")
+  local rclone_conf="${RCLONE_CONF:-$HOME/.config/rclone/rclone.conf}"
+  local restic_pass="${RESTIC_PASSWORD_FILE:-$HOME/.restic-pass}"
+  if [ -s "$rclone_conf" ]; then
+    gcloud_ compute ssh "$VM" --command 'umask 077; mkdir -p ~/.config/rclone && { [ -s ~/.config/rclone/rclone.conf ] || cat > ~/.config/rclone/rclone.conf; }' < "$rclone_conf" 2>/dev/null || true
+  fi
+  if [ -s "$restic_pass" ]; then
+    gcloud_ compute ssh "$VM" --command 'umask 077; [ -s ~/.restic-pass ] || cat > ~/.restic-pass' < "$restic_pass" 2>/dev/null || true
+  fi
   gcloud_ compute ssh "$VM" --command "bash -s -- '$idle_min' '$NAME' '$ZONE' '$PROJECT' '${BACKUP_REMOTE:-gdrive:doha-backup/crdroid-17.0}' '$nurl'" </dev/null <<'IDLE_INSTALL'
 set -euo pipefail
 IDLE_MIN=$1; VM_NAME=$2; VM_ZONE=$3; VM_PROJECT=$4; BACKUP_REMOTE=$5; NOTIFY_URL=$6
@@ -712,37 +720,137 @@ CONF="$HOME/.idle-guard.conf"
 # shellcheck source=/dev/null
 . "$CONF"
 
+# Prevent overlapping cron runs while pre-delete upload/backup is in progress.
+exec 9>"$HOME/.idle-guard.lock"
+flock -n 9 || exit 0
+
 IDLE_MIN="${IDLE_DELETE_MIN:-30}"
-[ "$IDLE_MIN" -gt 0 ] 2>/dev/null || { rm -f $HOME/.doha-idle-since; exit 0; }
-[ -f "$HOME/keep-vm" ] && { rm -f $HOME/.doha-idle-since; exit 0; }
+[ "$IDLE_MIN" -gt 0 ] 2>/dev/null || { rm -f "$HOME/.doha-idle-since"; exit 0; }
+[ -f "$HOME/keep-vm" ] && { rm -f "$HOME/.doha-idle-since"; exit 0; }
 
 # Active if any build/pipeline/backup/restore tmux session, heavy process, or SSH login exists.
 if tmux ls 2>/dev/null | grep -qE '^(doha|pipeline|backup|restore):'; then
-  rm -f $HOME/.doha-idle-since; exit 0
+  rm -f "$HOME/.doha-idle-since"; exit 0
 fi
 if pgrep -f 'doha-pipeline\.sh|run-build\.sh|build\.sh|soong_ui|soong_build|ckati|siso|ninja|repo/main\.py|restic|rclone|chown -R' >/dev/null 2>&1; then
-  rm -f $HOME/.doha-idle-since; exit 0
+  rm -f "$HOME/.doha-idle-since"; exit 0
 fi
 if who 2>/dev/null | grep -q .; then
-  rm -f $HOME/.doha-idle-since; exit 0
+  rm -f "$HOME/.doha-idle-since"; exit 0
 fi
 
 now=$(date +%s)
-if [ ! -f $HOME/.doha-idle-since ]; then
+if [ ! -f "$HOME/.doha-idle-since" ]; then
   printf '%s
-' "$now" > $HOME/.doha-idle-since
+' "$now" > "$HOME/.doha-idle-since"
   exit 0
 fi
-since=$(cat $HOME/.doha-idle-since 2>/dev/null || echo "$now")
+since=$(cat "$HOME/.doha-idle-since" 2>/dev/null || echo "$now")
 elapsed=$(( now - since ))
 limit=$(( IDLE_MIN * 60 ))
 [ "$elapsed" -lt "$limit" ] && exit 0
 
 ts=$(date -u +%Y%m%d-%H%M%S)
+BUILD_DIR=/mnt/build
+CACHE_DIR="$BUILD_DIR/cache"
+[ -d "$CACHE_DIR" ] || CACHE_DIR=/mnt/cache
+
+build_ok=0
+if [ -f "$HOME/build.exit" ] && [ "$(tr -dc '0-9' < "$HOME/build.exit" 2>/dev/null)" = "0" ]; then
+  build_ok=1
+fi
+released=0
+compgen -G "$HOME/stage.release.*.done" >/dev/null 2>&1 && released=1
+
+saved_notes=()
 if [ -n "${BACKUP_REMOTE:-}" ] && command -v rclone >/dev/null 2>&1 && [ -f "$HOME/.config/rclone/rclone.conf" ]; then
+  # 1) Save unpublished manual/test build artifacts to Google Drive so work isn't lost.
+  if [ "$build_ok" = 1 ] && [ "$released" = 0 ] && [ -d "$BUILD_DIR/zips" ]; then
+    has_artifacts=0
+    if compgen -G "$BUILD_DIR/zips/*.zip" >/dev/null 2>&1 || compgen -G "$BUILD_DIR/zips/*.img" >/dev/null 2>&1; then
+      has_artifacts=1
+    fi
+    if [ "$has_artifacts" = 1 ]; then
+      test_dest="${BACKUP_REMOTE}/test-builds/${ts}"
+      rclone mkdir "$test_dest" >/dev/null 2>&1 || true
+      if rclone copy "$BUILD_DIR/zips" "$test_dest"            --drive-chunk-size 64M --transfers 4 --retries 5 --low-level-retries 10 >/dev/null 2>&1; then
+        for bp in "$HOME"/build.prop.*; do
+          [ -s "$bp" ] && rclone copyto "$bp" "${test_dest}/$(basename "$bp")" >/dev/null 2>&1 || true
+        done
+        saved_notes+=("test-build -> ${test_dest}")
+      else
+        saved_notes+=("test-build upload FAILED")
+      fi
+    fi
+  fi
+
+  # 2) Run incremental restic backup if a build succeeded and no newer backup exists.
+  need_backup=0
+  if [ "$build_ok" = 1 ] && command -v restic >/dev/null 2>&1 && [ -s "$HOME/.restic-pass" ]; then
+    if [ ! -f "$HOME/backup.exit" ]        || [ "$(tr -dc '0-9' < "$HOME/backup.exit" 2>/dev/null)" != "0" ]        || [ "$HOME/build.exit" -nt "$HOME/backup.exit" ]; then
+      need_backup=1
+    fi
+  fi
+  if [ "$need_backup" = 1 ] && [ -d "$BUILD_DIR/src" ]; then
+    export RESTIC_REPOSITORY="rclone:${BACKUP_REMOTE}/restic"
+    export RESTIC_PASSWORD_FILE="$HOME/.restic-pass"
+    paths=("$BUILD_DIR/src")
+    [ -d "$CACHE_DIR/ccache" ] && paths+=("$CACHE_DIR/ccache")
+    excludes=(
+      --exclude "$BUILD_DIR/src/out/target/product/*/obj/PACKAGING"
+      --exclude "$BUILD_DIR/src/out/target/product/*/*.zip"
+      --exclude "$BUILD_DIR/src/out/target/product/*/*.img"
+      --exclude "$BUILD_DIR/src/out/target/product/*/*.md5sum"
+      --exclude "$BUILD_DIR/src/out/target/product/*/*.sha256sum"
+      --exclude "$BUILD_DIR/src/out/soong/.temp"
+      --exclude "$BUILD_DIR/src/out/siso.android-build.*"
+      --exclude "$BUILD_DIR/src/out/siso_trace.*"
+      --exclude "$BUILD_DIR/src/out/siso_metrics.*"
+      --exclude "$BUILD_DIR/src/out/siso_localexec.*"
+      --exclude "$BUILD_DIR/src/out/siso_explain.*"
+      --exclude "$BUILD_DIR/src/out/siso_output.*"
+      --exclude "$BUILD_DIR/src/out/verbose.log*"
+      --exclude "$BUILD_DIR/src/out/build.trace*"
+      --exclude "$BUILD_DIR/src/out/soong_metrics*"
+      --exclude "$BUILD_DIR/src/out/soong.log"
+      --exclude "$BUILD_DIR/src/out/target/product/*/system"
+      --exclude "$BUILD_DIR/src/out/target/product/*/vendor"
+      --exclude "$BUILD_DIR/src/out/target/product/*/product"
+      --exclude "$BUILD_DIR/src/out/target/product/*/system_ext"
+      --exclude "$BUILD_DIR/src/out/target/product/*/odm"
+      --exclude "$BUILD_DIR/src/out/target/product/*/recovery"
+      --exclude "$BUILD_DIR/src/out/target/product/*/ramdisk"
+      --exclude "$BUILD_DIR/src/out/target/product/*/root"
+      --exclude "$BUILD_DIR/src/out/target/product/*/installed-files*"
+      --exclude "$BUILD_DIR/src/out/dist"
+      --exclude "$BUILD_DIR/src/out/error.log"
+      --exclude "$BUILD_DIR/src/out/verbose.log.gz"
+    )
+    RESTIC_PACK_OPT=""
+    restic --help 2>&1 | grep -q -- '--pack-size' && RESTIC_PACK_OPT="--pack-size 64"
+    rclone mkdir "${BACKUP_REMOTE}/restic" >/dev/null 2>&1 || true
+    restic snapshots --no-lock >/dev/null 2>&1 || restic init >/dev/null 2>&1 || true
+    bk_rc=0
+    restic -o rclone.connections=8       -o rclone.args="serve restic --stdio --drive-chunk-size 64M --buffer-size 32M --tpslimit 10 --tpslimit-burst 12 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5"       $RESTIC_PACK_OPT backup --tag doha --one-file-system "${excludes[@]}" "${paths[@]}"       >"$HOME/backup.log" 2>&1 || bk_rc=$?
+    echo "$bk_rc" > "$HOME/backup.exit"
+    if [ "$bk_rc" = 0 ]; then
+      restic forget --tag doha --keep-latest 2 >/dev/null 2>&1 || true
+      saved_notes+=("restic backup OK")
+    else
+      saved_notes+=("restic backup FAILED (exit $bk_rc)")
+    fi
+  fi
+
+  # 3) Upload idle-delete diagnostic log.
   tmp_log=$(mktemp)
   {
     echo "=== IDLE AUTO-DELETE ($ts UTC) | VM=$VM_NAME ($VM_ZONE) | idle=${IDLE_MIN}m ==="
+    if [ "${#saved_notes[@]}" -gt 0 ]; then
+      printf 'Pre-delete actions: %s
+' "$(printf '%s; ' "${saved_notes[@]}" | sed 's/; $//')"
+    fi
+    echo "--- tail ~/backup.log ---"
+    tail -n 60 "$HOME/backup.log" 2>/dev/null || true
     echo "--- tail ~/doha-pipeline.log ---"
     tail -n 150 "$HOME/doha-pipeline.log" 2>/dev/null || true
     echo "--- tail ~/build.log ---"
@@ -752,8 +860,18 @@ if [ -n "${BACKUP_REMOTE:-}" ] && command -v rclone >/dev/null 2>&1 && [ -f "$HO
   rm -f "$tmp_log"
 fi
 
+# Re-check in case user reconnected, touched ~/keep-vm, or started a job during backup.
+if [ -f "$HOME/keep-vm" ]    || tmux ls 2>/dev/null | grep -qE '^(doha|pipeline|backup|restore):'    || who 2>/dev/null | grep -q .; then
+  rm -f "$HOME/.doha-idle-since"
+  exit 0
+fi
+
 if [ -n "${NOTIFY_URL:-}" ]; then
-  curl -fsS -m 10 -H "Title: crDroid doha VM auto-deleted"     -d "VM $VM_NAME was idle for ${IDLE_MIN}m (no active build/SSH) and has been auto-deleted to stop billing."     "$NOTIFY_URL" >/dev/null 2>&1 || true
+  note_str=""
+  if [ "${#saved_notes[@]}" -gt 0 ]; then
+    note_str=" Saved: $(printf '%s; ' "${saved_notes[@]}" | sed 's/; $//')."
+  fi
+  curl -fsS -m 10 -H "Title: crDroid doha VM auto-deleted"     -d "VM $VM_NAME was idle for ${IDLE_MIN}m (no active build/SSH) and has been auto-deleted to stop billing.${note_str}"     "$NOTIFY_URL" >/dev/null 2>&1 || true
 fi
 
 if command -v gcloud >/dev/null 2>&1 && [ -n "${VM_NAME:-}" ] && [ -n "${VM_ZONE:-}" ]; then
@@ -761,11 +879,11 @@ if command -v gcloud >/dev/null 2>&1 && [ -n "${VM_NAME:-}" ] && [ -n "${VM_ZONE
 fi
 GUARD_EOF
 chmod +x "$HOME/doha-idle-guard.sh"
-rm -f $HOME/.doha-idle-since
+rm -f "$HOME/.doha-idle-since"
 
 cron_line="*/5 * * * * $HOME/doha-idle-guard.sh >/dev/null 2>&1"
 ( crontab -l 2>/dev/null | grep -v 'doha-idle-guard\.sh' || true; echo "$cron_line" ) | crontab -
-echo "idle-guard: armed (auto-delete after ${IDLE_MIN}m idle; touch ~/keep-vm to pause)"
+echo "idle-guard: armed (auto-delete after ${IDLE_MIN}m idle; saves test builds + restic backup if build succeeded; touch ~/keep-vm to pause)"
 IDLE_INSTALL
 }
 
