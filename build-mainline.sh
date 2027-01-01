@@ -112,48 +112,125 @@ check_firmware_inputs() {
 ensure_firmware_inputs() {
   [ "${AUTO_FETCH_FIRMWARE:-1}" = 1 ] || return 0
   [ -n "${FW_STAGE:-}" ] && return 0
-  if [ -n "${MODEM_IMG:-}" ] && [ -f "$MODEM_IMG" ] && [ -n "${BT_IMG:-}" ] && [ -f "$BT_IMG" ]; then
-    return 0
-  fi
   local ch="${STOCK_FW_CHANNEL:-RETAIL}"
   local fw_dir="$WORK/firmware/$ch"
-  if [ ! -s "$fw_dir/NON-HLOS.bin" ] || [ ! -s "$fw_dir/BTFM.bin" ]; then
-    mkdir -p "$fw_dir/dl" "$fw_dir/ext"
-    echo "firmware: auto-fetching universal $ch stock firmware (NON-HLOS.bin + BTFM.bin)..."
+  local have_modem=0 have_bt=0 have_vfw=0
+  [ -n "${MODEM_IMG:-}" ] && [ -f "$MODEM_IMG" ] && have_modem=1
+  [ -n "${BT_IMG:-}" ] && [ -f "$BT_IMG" ] && have_bt=1
+  if [ -s "$SRC/vendor/motorola/firmware/a630_sqe.fw" ] || [ -s "$fw_dir/vendor-firmware/a630_sqe.fw" ]; then
+    have_vfw=1
+  fi
+  if [ "$have_modem" = 1 ] && [ "$have_bt" = 1 ] && [ "$have_vfw" = 1 ]; then
+    return 0
+  fi
+  if [ ! -s "$fw_dir/NON-HLOS.bin" ] || [ ! -s "$fw_dir/BTFM.bin" ] || [ ! -s "$fw_dir/vendor-firmware/a630_sqe.fw" ]; then
+    mkdir -p "$fw_dir/dl" "$fw_dir/ext" "$fw_dir/vendor-firmware"
+    echo "firmware: auto-fetching universal $ch stock firmware (modem + bt + vendor/firmware)..."
     python3 "$HERE/tools/studio.py" --stock-fw --channel "$ch" --download-only --out "$fw_dir/dl" </dev/null
     local zipf
     zipf=$(ls -1t "$fw_dir/dl/$ch"/*.zip 2>/dev/null | head -1 || true)
     [ -f "$zipf" ] || die "failed to download stock firmware zip for channel $ch"
-    unzip -q -j -o "$zipf" "*NON-HLOS.bin" "*BTFM.bin" -d "$fw_dir/ext"
+    unzip -q -j -o "$zipf" "*NON-HLOS.bin" "*BTFM.bin" "*vendor.img_sparsechunk.*" -d "$fw_dir/ext"
     [ -s "$fw_dir/ext/NON-HLOS.bin" ] || die "NON-HLOS.bin not found inside $zipf"
     [ -s "$fw_dir/ext/BTFM.bin" ] || die "BTFM.bin not found inside $zipf"
     mv -f "$fw_dir/ext/NON-HLOS.bin" "$fw_dir/NON-HLOS.bin"
     mv -f "$fw_dir/ext/BTFM.bin" "$fw_dir/BTFM.bin"
+    local vchunks=()
+    mapfile -t vchunks < <(ls -1 "$fw_dir/ext"/vendor.img_sparsechunk.* 2>/dev/null | sort -V)
+    [ "${#vchunks[@]}" -gt 0 ] || die "vendor.img_sparsechunk.* not found inside $zipf"
+    echo "firmware: extracting /vendor/firmware from ${#vchunks[@]} stock vendor sparse chunks..."
+    python3 - "$fw_dir/ext/vendor.raw" "${vchunks[@]}" << 'PY_SPARSE'
+import struct, sys
+outp, chunks = sys.argv[1], sys.argv[2:]
+total_size = 0
+with open(outp, "wb+") as out:
+    for path in chunks:
+        with open(path, "rb") as f:
+            magic, _, _, fhs, chs, bsz, tblks, tchunks, _ = struct.unpack("<IHHHHIIII", f.read(28))
+            if magic != 0xED26FF3A:
+                raise RuntimeError(f"not a sparse image: {path}")
+            if fhs > 28:
+                f.seek(fhs - 28, 1)
+            total_size = max(total_size, tblks * bsz)
+            out.seek(0)
+            for _ in range(tchunks):
+                ctype, _, csz, tsz = struct.unpack("<HHII", f.read(12))
+                if chs > 12:
+                    f.seek(chs - 12, 1)
+                dlen = tsz - chs
+                if ctype == 0xCAC1:
+                    rem = dlen
+                    while rem > 0:
+                        buf = f.read(min(rem, 1048576))
+                        if not buf:
+                            break
+                        out.write(buf)
+                        rem -= len(buf)
+                elif ctype == 0xCAC2:
+                    pat = f.read(4)
+                    out.write(pat * ((csz * bsz) // 4))
+                elif ctype == 0xCAC3:
+                    out.seek(csz * bsz, 1)
+                elif ctype == 0xCAC4:
+                    f.seek(dlen, 1)
+                else:
+                    raise RuntimeError(f"unknown sparse chunk {ctype:#x}")
+    out.truncate(total_size)
+PY_SPARSE
+    rm -rf "$fw_dir/vendor-firmware" && mkdir -p "$fw_dir/vendor-firmware"
+    PATH="$PATH:/usr/sbin:/sbin" debugfs -R "rdump /firmware $fw_dir/vendor-firmware" "$fw_dir/ext/vendor.raw" >/dev/null 2>&1
+    if [ -d "$fw_dir/vendor-firmware/firmware" ]; then
+      mv -f "$fw_dir/vendor-firmware/firmware"/* "$fw_dir/vendor-firmware/" 2>/dev/null || true
+      rmdir "$fw_dir/vendor-firmware/firmware" 2>/dev/null || true
+    fi
+    [ -s "$fw_dir/vendor-firmware/a630_sqe.fw" ] || die "failed to extract /firmware/a630_sqe.fw from stock vendor image"
     rm -rf "$fw_dir/dl" "$fw_dir/ext"
-    echo "ok: cached universal $ch firmware in $fw_dir"
+    echo "ok: cached universal $ch firmware (modem + bt + vendor/firmware) in $fw_dir"
   else
     echo "ok: reusing cached $ch firmware in $fw_dir"
   fi
   [ -n "${MODEM_IMG:-}" ] && [ -f "$MODEM_IMG" ] || MODEM_IMG="$fw_dir/NON-HLOS.bin"
   [ -n "${BT_IMG:-}" ] && [ -f "$BT_IMG" ] || BT_IMG="$fw_dir/BTFM.bin"
+  if [ -d "$fw_dir/vendor-firmware" ] && [ ! -s "$SRC/vendor/motorola/firmware/a630_sqe.fw" ]; then
+    mkdir -p "$SRC/vendor/motorola/firmware"
+    cp -a "$fw_dir/vendor-firmware/." "$SRC/vendor/motorola/firmware/"
+    echo "ok: staged universal vendor/firmware blobs into $SRC/vendor/motorola/firmware"
+  fi
 }
 
 ensure_linux_firmware() {
   local base="${LINUX_FIRMWARE:-/lib/firmware}"
-  local rel="ath10k/WCN3990/hw1.0/firmware-5.bin"
-  if [ -f "$base/$rel" ] || [ -f "$base/$rel.zst" ] || [ -f "$base/$rel.xz" ]; then
+  local lf_dir="$WORK/linux-firmware"
+  local rels=(
+    "ath10k/WCN3990/hw1.0/firmware-5.bin"
+    "regulatory.db"
+    "regulatory.db.p7s"
+  )
+  local need_cache=0 rel
+  for rel in "${rels[@]}"; do
+    if [ ! -f "$base/$rel" ] && [ ! -f "$base/$rel.zst" ] && [ ! -f "$base/$rel.xz" ]; then
+      need_cache=1
+      break
+    fi
+  done
+  if [ "$need_cache" = 0 ]; then
     LINUX_FIRMWARE="$base"
     return 0
   fi
-  local lf_dir="$WORK/linux-firmware"
-  if [ ! -s "$lf_dir/$rel" ]; then
-    mkdir -p "$lf_dir/$(dirname "$rel")"
-    echo "firmware: fetching upstream linux-firmware $rel..."
-    curl -fsSL -o "$lf_dir/$rel.part" \
-      "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/$rel"
-    mv -f "$lf_dir/$rel.part" "$lf_dir/$rel"
-    echo "ok: cached $lf_dir/$rel"
-  fi
+  for rel in "${rels[@]}"; do
+    if [ ! -s "$lf_dir/$rel" ]; then
+      mkdir -p "$lf_dir/$(dirname "$rel")"
+      if [ -f "$base/$rel" ]; then
+        cp "$base/$rel" "$lf_dir/$rel"
+      else
+        echo "firmware: fetching upstream linux-firmware $rel..."
+        curl -fsSL -o "$lf_dir/$rel.part" \
+          "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/$rel"
+        mv -f "$lf_dir/$rel.part" "$lf_dir/$rel"
+        echo "ok: cached $lf_dir/$rel"
+      fi
+    fi
+  done
   LINUX_FIRMWARE="$lf_dir"
 }
 
