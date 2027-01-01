@@ -1020,10 +1020,10 @@ open(sys.argv[1],"w").write(str(n))'
     got=$(tr -d '[:space:]' < "$bc_file" 2>/dev/null || echo 0)
     case ${got:-} in ''|*[!0-9]*) got=0 ;; esac
     off=$((off + got))
-    sz=$(gcloud_ compute ssh "$VM" --command "wc -c < $rfile 2>/dev/null || echo 0" 2>/dev/null | tr -d '[:space:]')
+    sz=$(gcloud_ compute ssh "$VM" --command "wc -c < $rfile 2>/dev/null" 2>/dev/null | tr -d '[:space:]')
     case ${sz:-} in
       ''|*[!0-9]*) ;;
-      *) [ "$sz" -lt "$off" ] && off=0 ;;
+      *) [ "$sz" -gt 0 ] && [ "$sz" -lt "$off" ] && off=0 ;;
     esac
     sleep 1
   done

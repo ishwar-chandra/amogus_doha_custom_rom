@@ -120,7 +120,7 @@ ensure_firmware_inputs() {
   if [ ! -s "$fw_dir/NON-HLOS.bin" ] || [ ! -s "$fw_dir/BTFM.bin" ]; then
     mkdir -p "$fw_dir/dl" "$fw_dir/ext"
     echo "firmware: auto-fetching universal $ch stock firmware (NON-HLOS.bin + BTFM.bin)..."
-    python3 "$HERE/tools/studio.py" --stock-fw --channel "$ch" --download-only --out "$fw_dir/dl"
+    python3 "$HERE/tools/studio.py" --stock-fw --channel "$ch" --download-only --out "$fw_dir/dl" </dev/null
     local zipf
     zipf=$(ls -1t "$fw_dir/dl/$ch"/*.zip 2>/dev/null | head -1 || true)
     [ -f "$zipf" ] || die "failed to download stock firmware zip for channel $ch"
