@@ -393,6 +393,8 @@ gcloud_() {
         seen_dd=1; post+=("$a")
       elif [ "$seen_dd" = 1 ]; then
         post+=("$a")
+      elif [ "$a" = "$NAME" ] && [ -n "${mux_user:-}" ]; then
+        pre+=("${mux_user}@${NAME}")
       else
         pre+=("$a")
       fi
@@ -480,7 +482,14 @@ gcloud_() {
       _ssh_mux_drop
     fi
     case ${PROJECT:-} in ''|'(unset)') PROJECT=$(gcloud config get-value project 2>/dev/null) ;; esac
-    gcloud compute scp "${orig_scp[@]}" --project "$PROJECT" --zone "$ZONE" --quiet \
+    local fb_user="${VUSER:-$BUILD_USER}" fb_scp=() _sa
+    for _sa in "${orig_scp[@]}"; do
+      case "$_sa" in
+        "$NAME":*) fb_scp+=("${fb_user}@${NAME}:${_sa#"$NAME":}") ;;
+        *)         fb_scp+=("$_sa") ;;
+      esac
+    done
+    gcloud compute scp "${fb_scp[@]}" --project "$PROJECT" --zone "$ZONE" --quiet \
       --scp-flag="-o BatchMode=yes" \
       --scp-flag="-o StrictHostKeyChecking=accept-new" \
       --scp-flag="-o ConnectTimeout=10" \
@@ -938,9 +947,13 @@ FULL_TREE=${FULL_TREE:-1}
 PRUNE=${PRUNE:-0}
 
 
+VM=${VM:-${VUSER:-$BUILD_USER}@$NAME}
+
 need_vm() {
-  local s; s=$(instance_status)
-  [ "$s" = RUNNING ] || { echo "$1: $NAME is $s" >&2; exit 1; }
+  if ! { [ -n "${VM_IP:-}" ] && _ssh_mux_alive "${VUSER:-$BUILD_USER}@${VM_IP}"; }; then
+    local s; s=$(instance_status)
+    [ "$s" = RUNNING ] || { echo "$1: $NAME is $s" >&2; exit 1; }
+  fi
   [ -s "$RCLONE_CONF" ] || { echo "$1: missing rclone config: $RCLONE_CONF" >&2; exit 1; }
   case $BACKUP_WAIT in 0|1) ;; *) echo "BACKUP_WAIT must be 0 or 1" >&2; exit 1 ;; esac
   case $FULL_TREE in 0|1) ;; *) echo "FULL_TREE must be 0 or 1" >&2; exit 1 ;; esac
@@ -950,11 +963,11 @@ need_vm() {
 # Install rclone/restic and the rclone config on the VM. The config holds an
 # OAuth token, so it is mode 600.
 push_prereqs() {
-  gcloud_ compute scp --quiet "$RCLONE_CONF" "$NAME:.rclone.conf.tmp" >/dev/null
-  gcloud_ compute ssh "$NAME" --command "bash -s -- '${BACKUP_REMOTE%%:*}'" <<'PREREQ_EOF' || { echo "prereqs failed: is the Drive remote authorised? try: rclone config reconnect ${BACKUP_REMOTE%%:*}" >&2; exit 1; }
+  gcloud_ compute ssh "$VM" --command 'umask 077; mkdir -p ~/.config/rclone && cat > ~/.config/rclone/rclone.conf' < "$RCLONE_CONF" \
+    || { echo "prereqs failed: could not write ~/.config/rclone/rclone.conf" >&2; exit 1; }
+  gcloud_ compute ssh "$VM" --command "bash -s -- '${BACKUP_REMOTE%%:*}'" <<'PREREQ_EOF' || { echo "prereqs failed: is the Drive remote authorised? try: rclone config reconnect ${BACKUP_REMOTE%%:*}" >&2; exit 1; }
     set -e
     REMOTE="$1"
-    mkdir -p ~/.config/rclone && mv ~/.rclone.conf.tmp ~/.config/rclone/rclone.conf
     chmod 600 ~/.config/rclone/rclone.conf
     if [ ! -x /usr/local/bin/restic ] || [ ! -x /usr/local/bin/rclone ]; then
       if ! command -v curl >/dev/null || ! command -v bzip2 >/dev/null || ! command -v unzip >/dev/null; then
@@ -1026,11 +1039,11 @@ push_restic_pass() {
   fi
   if [ -n "${RESTIC_PASSWORD:-}" ]; then
     printf '%s\n' "$RESTIC_PASSWORD" \
-      | gcloud_ compute ssh "$NAME" --command 'umask 077; cat > ~/.restic-pass' \
+      | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.restic-pass' \
       || { echo "pass: could not write ~/.restic-pass" >&2; exit 1; }
   elif [ -s "$RESTIC_PASS_FILE" ]; then
-    gcloud_ compute scp --quiet "$RESTIC_PASS_FILE" "$NAME:.restic-pass.tmp" >/dev/null
-    gcloud_ compute ssh "$NAME" --command 'mv ~/.restic-pass.tmp ~/.restic-pass; chmod 600 ~/.restic-pass'
+    gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.restic-pass' < "$RESTIC_PASS_FILE" \
+      || { echo "pass: could not write ~/.restic-pass" >&2; exit 1; }
   else
     echo "missing restic passphrase: set RESTIC_PASSWORD or RESTIC_PASSWORD_FILE (default $RESTIC_PASS_FILE)" >&2
     exit 1
@@ -1039,7 +1052,7 @@ push_restic_pass() {
 
 watch_drive_job() {
   local mode="${1:-auto}"
-  gcloud_ compute ssh "$NAME" --command "bash -s -- '$mode' '$RESTIC_REPO'" <<'WATCH_SH'
+  gcloud_ compute ssh "$VM" --command "bash -s -- '$mode' '$RESTIC_REPO'" <<'WATCH_SH'
 set -u
 MODE=$1 REPO=$2
 export RESTIC_REPOSITORY="$REPO"
@@ -1321,8 +1334,8 @@ echo 0 > "$HOME/backup.exit"
 echo "=== backup done $(date -u) ==="
 BACKUP_SH
   push_prereqs
-  gcloud_ compute scp --quiet "$tmpd/doha-backup.sh" "$NAME:doha-backup.sh" >/dev/null
-  gcloud_ compute ssh "$NAME" --command "
+  gcloud_ compute scp --quiet "$tmpd/doha-backup.sh" "$VM:doha-backup.sh" >/dev/null
+  gcloud_ compute ssh "$VM" --command "
     chmod +x \$HOME/doha-backup.sh
     tmux kill-session -t backup 2>/dev/null || true
     tmux new-session -d -s backup \"RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass FULL_TREE='$FULL_TREE' PRUNE='$PRUNE' BACKUP_WAIT='$BACKUP_WAIT' SESS='$SESSION' bash \$HOME/doha-backup.sh\"
@@ -1384,6 +1397,7 @@ def fmt_s(s):
     h, r = divmod(s, 3600); m, sc = divmod(r, 60)
     return f"{h}h{m:02d}m" if h else (f"{m}m{sc:02d}s" if m else f"{sc}s")
 last_t, last_p, last_b = 0.0, -1.0, -1
+err_counts = {}
 for raw in sys.stdin:
     s = raw.strip()
     if not s:
@@ -1444,8 +1458,8 @@ echo 0 > "$HOME/restore.exit"
 echo "=== restore done $(date -u) ==="
 RESTORE_SH
   push_prereqs
-  gcloud_ compute scp --quiet "$tmpd/doha-restore.sh" "$NAME:doha-restore.sh" >/dev/null
-  gcloud_ compute ssh "$NAME" --command "
+  gcloud_ compute scp --quiet "$tmpd/doha-restore.sh" "$VM:doha-restore.sh" >/dev/null
+  gcloud_ compute ssh "$VM" --command "
     : > \$HOME/restore.log; rm -f \$HOME/restore.exit
     chmod +x \$HOME/doha-restore.sh
     tmux kill-session -t restore 2>/dev/null || true
@@ -1462,7 +1476,7 @@ RESTORE_SH
 
 status)
   need_vm status
-  gcloud_ compute ssh "$NAME" --command "
+  gcloud_ compute ssh "$VM" --command "
     echo '--- tmux ---'; tmux ls 2>&1 || true
     echo '--- backup ---'; [ -f ~/backup.exit ] && echo exit=\$(cat ~/backup.exit); tail -n 3 ~/backup.log 2>/dev/null || echo 'no backup.log'
     echo '--- restore ---'; [ -f ~/restore.exit ] && echo exit=\$(cat ~/restore.exit); tail -n 3 ~/restore.log 2>/dev/null || echo 'no restore.log'
@@ -2430,13 +2444,13 @@ REMOTE
 # create/delete never log in (and create is the first call on a fresh VM, so
 # there is no metadata to read yet); everything that talks to the VM does.
 case "${1:-}" in
-  setup|sync|build|state|stop|verify|release|ota|att|logs|ssh|ssh-warm|finish|auto-finish|pause|delete|pipeline|pipeline-logs|pipeline-stop)
+  setup|sync|build|state|stop|verify|release|ota|att|logs|ssh|ssh-warm|finish|auto-finish|pause|delete|pipeline|pipeline-logs|pipeline-stop|backup|restore|backup-status|backup-watch)
     resolve_instance; resolve_vuser ;;
   resume)
     ALLOW_STOPPED=1 resolve_instance; resolve_vuser ;;
   fetch)
     [ "${FROM_VM:-0}" = 1 ] && { resolve_instance; resolve_vuser; } || true ;;
-  create|build-both|validate|backup-auth|rclone-status|backup|restore|backup-status|backup-watch|backup-reset|-h|--help|help|'')
+  create|build-both|validate|backup-auth|rclone-status|backup-reset|-h|--help|help|'')
     # create/build-both may run on a fresh project, so default name and zone.
     NAME=${NAME:-crdroid-build}
     ZONE=${ZONE:-us-central1-a} ;;
