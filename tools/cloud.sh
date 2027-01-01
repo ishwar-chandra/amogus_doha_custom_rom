@@ -956,9 +956,9 @@ _try_resolve_vm() {
   command -v gcloud >/dev/null 2>&1 || return 1
   local resolved
   resolved=$( (
-    unset ZONE VM_IP VUSER VM
+    ZONE="" VM_IP="" VUSER="" VM=""
     resolve_instance >/dev/null 2>&1 && resolve_vuser >/dev/null 2>&1 && \
-      printf '%s\t%s\t%s\t%s\t%s\n' "$PROJECT" "$ZONE" "$NAME" "${VM_IP:-}" "$VM"
+      printf '%s\t%s\t%s\t%s\t%s\n' "${PROJECT:-}" "${ZONE:-}" "${NAME:-}" "${VM_IP:-}" "${VM:-}"
   ) ) || return 1
   [ -n "$resolved" ] || return 1
   IFS=$'\t' read -r PROJECT ZONE NAME VM_IP VM <<< "$resolved"
@@ -976,7 +976,7 @@ try_pull_rclone_from_vm() {
   local pulled=0 tmp
   if [ "$need_conf" = 1 ]; then
     tmp=$(mktemp)
-    if gcloud_ compute ssh "$VM" --command '[ -s ~/.config/rclone/rclone.conf ] && cat ~/.config/rclone/rclone.conf' >"$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+    if gcloud_ compute ssh "$VM" --command '[ -s ~/.config/rclone/rclone.conf ] && cat ~/.config/rclone/rclone.conf' </dev/null >"$tmp" 2>/dev/null && [ -s "$tmp" ]; then
       umask 077
       mkdir -p "$(dirname "$rc_conf")"
       chmod 700 "$(dirname "$rc_conf")" 2>/dev/null || true
@@ -990,7 +990,7 @@ try_pull_rclone_from_vm() {
   fi
   if [ "$need_pass" = 1 ]; then
     tmp=$(mktemp)
-    if gcloud_ compute ssh "$VM" --command '[ -s ~/.restic-pass ] && cat ~/.restic-pass' >"$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+    if gcloud_ compute ssh "$VM" --command '[ -s ~/.restic-pass ] && cat ~/.restic-pass' </dev/null >"$tmp" 2>/dev/null && [ -s "$tmp" ]; then
       umask 077
       mkdir -p "$(dirname "$rp_file")"
       mv "$tmp" "$rp_file"
@@ -1019,7 +1019,7 @@ done
 if [ -s "$HOME/.config/gh/hosts.yml" ]; then
   awk "/oauth_token:/ {print \$2; exit}" "$HOME/.config/gh/hosts.yml" | tr -d "\r\n\"[:space:]"
 fi
-' 2>/dev/null | tr -d "\r\n'\"[:space:]") || true
+' </dev/null 2>/dev/null | tr -d "\r\n'\"[:space:]") || true
   [ -n "$tok" ] || return 1
   umask 077
   mkdir -p "$(dirname "$TOKEN_FILE")"
