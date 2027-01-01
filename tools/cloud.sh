@@ -1345,7 +1345,7 @@ restore)
   cat > "$tmpd/doha-restore.sh" <<'RESTORE_SH'
 #!/usr/bin/env bash
 set -uo pipefail
-exec >>"$HOME/restore.log" 2>&1
+exec >"$HOME/restore.log" 2>&1
 BUILD=/mnt/build
 CACHE=$([ -b /dev/nvme0n2 ] && echo /mnt/cache || echo "$BUILD/cache")
 rm -f "$HOME/restore.exit"
@@ -1353,9 +1353,7 @@ fail() { echo "restore FAILED: $*"; echo 1 > "$HOME/restore.exit"; exit 1; }
 
 echo "=== restore start $(date -u) repo=$RESTIC_REPOSITORY ==="
 mkdir -p "$BUILD" "$CACHE"
-restic snapshots --tag doha --latest 1 >/dev/null 2>&1 || fail "no doha snapshot on $RESTIC_REPOSITORY"
-
-snap=$(restic snapshots --tag doha --latest 1 --json | sed -n 's/.*"short_id":"\([0-9a-f]*\)".*/\1/p' | tail -1)
+snap=$(restic snapshots --no-lock --tag doha --latest 1 --json 2>/dev/null | sed -n 's/.*"short_id":"\([0-9a-f]*\)".*/\1/p' | tail -1)
 [ -n "$snap" ] || fail "could not read the latest snapshot id"
 echo "restoring snapshot $snap..."
 RESTIC_JSON=""
@@ -1426,14 +1424,13 @@ echo 0 > "$HOME/restore.exit"
 echo "=== restore done $(date -u) ==="
 RESTORE_SH
   push_prereqs
-  gcloud_ compute ssh "$NAME" --command "RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass restic snapshots --no-lock --tag doha --latest 1 >/dev/null" \
-    || { echo "restore: no doha snapshot on $RESTIC_REPO" >&2; exit 1; }
   gcloud_ compute scp --quiet "$tmpd/doha-restore.sh" "$NAME:doha-restore.sh" >/dev/null
   gcloud_ compute ssh "$NAME" --command "
+    : > \$HOME/restore.log; rm -f \$HOME/restore.exit
     chmod +x \$HOME/doha-restore.sh
     tmux kill-session -t restore 2>/dev/null || true
     tmux new-session -d -s restore \"RESTIC_REPOSITORY='$RESTIC_REPO' RESTIC_PASSWORD_FILE=\$HOME/.restic-pass bash \$HOME/doha-restore.sh\"
-    sleep 2; tmux ls; tail -n 3 \$HOME/restore.log 2>/dev/null || true"
+    sleep 0.5; tmux ls; tail -n 3 \$HOME/restore.log 2>/dev/null || true"
   echo "restore: pulling $RESTIC_REPO in tmux 'restore' on $NAME"
   if [ "${WATCH:-0}" = 1 ]; then
     watch_drive_job restore
