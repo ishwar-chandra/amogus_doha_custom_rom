@@ -1261,6 +1261,7 @@ def fmt_s(s):
     h, r = divmod(s, 3600); m, sc = divmod(r, 60)
     return f"{h}h{m:02d}m" if h else (f"{m}m{sc:02d}s" if m else f"{sc}s")
 last_t, last_p, last_b = 0.0, -1.0, -1
+err_counts = {}
 for raw in sys.stdin:
     s = raw.strip()
     if not s:
@@ -1352,7 +1353,18 @@ rm -f "$HOME/restore.exit"
 fail() { echo "restore FAILED: $*"; echo 1 > "$HOME/restore.exit"; exit 1; }
 
 echo "=== restore start $(date -u) repo=$RESTIC_REPOSITORY ==="
-mkdir -p "$BUILD" "$CACHE"
+sudo mkdir -p "$BUILD" "$BUILD/cache" "$CACHE"
+sudo chown "$(id -u):$(id -g)" "$BUILD" "$BUILD/cache" "$CACHE"
+sudo chmod u+rwx "$BUILD" "$BUILD/cache" "$CACHE"
+for _d in "$BUILD/cache/ccache" "$CACHE/ccache" "$BUILD/src" "$HOME/.cache/restic"; do
+  [ -d "$_d" ] || continue
+  if [ "$(stat -c '%u' "$_d" 2>/dev/null || echo 0)" != "$(id -u)" ] || [ ! -w "$_d" ] \
+     || [ -n "$(find "$_d" -maxdepth 2 \( ! -user "$(id -u)" -o ! -writable \) -print -quit 2>/dev/null)" ]; then
+    echo "fixing ownership/permissions on $_d..."
+    sudo chown -R "$(id -u):$(id -g)" "$_d"
+    sudo chmod -R u+rwX "$_d"
+  fi
+done
 snap=$(restic snapshots --no-lock --tag doha --latest 1 --json 2>/dev/null | sed -n 's/.*"short_id":"\([0-9a-f]*\)".*/\1/p' | tail -1)
 [ -n "$snap" ] || fail "could not read the latest snapshot id"
 echo "restoring snapshot $snap..."
@@ -1416,7 +1428,15 @@ for raw in sys.stdin:
         print("[restore 100.0%] done · " + " · ".join(parts), flush=True)
     elif mt == "error":
         err = d.get("error", d)
-        print(f"restic error: {err}", flush=True)
+        msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+        err_counts[msg] = err_counts.get(msg, 0) + 1
+        if err_counts[msg] == 1 and len(err_counts) <= 25:
+            print(f"restic error: {msg}", flush=True)
+if err_counts:
+    total_e = sum(err_counts.values())
+    if total_e > len(err_counts) or len(err_counts) > 25:
+        top_msg, top_n = max(err_counts.items(), key=lambda kv: kv[1])
+        print(f"restic error summary: {total_e} total ({len(err_counts)} unique; most common x{top_n}: {top_msg})", flush=True)
 ' || fail "restic restore failed"
 
 df -h "$BUILD" "$CACHE"
@@ -1575,7 +1595,10 @@ mount_ssds() {
       fi
       # Reusing a persistent data disk on a recreated VM can leave files owned
       # by the previous VM's numeric UID, triggering git dubious-ownership errors.
-      for _small in "$mnt/manifest" "$mnt/zips"; do
+      if [ -d "$mnt/cache" ] && [ "$(stat -c '%u' "$mnt/cache" 2>/dev/null || echo 0)" != "$(id -u)" ]; then
+        sudo chown "$(id -u):$(id -g)" "$mnt/cache"
+      fi
+      for _small in "$mnt/manifest" "$mnt/zips" "$mnt/cache/ccache"; do
         if [ -d "$_small" ] && [ "$(stat -c '%u' "$_small" 2>/dev/null || echo 0)" != "$(id -u)" ]; then
           sudo chown -R "$(id -u):$(id -g)" "$_small"
         fi
@@ -3127,6 +3150,19 @@ if [ "${DO_RESTORE:-1}" = 1 ] && [ ! -d /mnt/build/src/.repo ] && [ -s "$HOME/.c
   _snap=$(restic snapshots --tag doha --latest 1 --json 2>/dev/null     | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d[-1]["short_id"] if d else "")' 2>/dev/null || true)
   if [ -n "$_snap" ]; then
     echo ">>> [0] Restoring snapshot $_snap from $RESTIC_REPO..."
+    _cache=$([ -b /dev/nvme0n2 ] && echo /mnt/cache || echo /mnt/build/cache)
+    sudo mkdir -p /mnt/build /mnt/build/cache "$_cache"
+    sudo chown "$(id -u):$(id -g)" /mnt/build /mnt/build/cache "$_cache"
+    sudo chmod u+rwx /mnt/build /mnt/build/cache "$_cache"
+    for _d in /mnt/build/cache/ccache "$_cache/ccache" /mnt/build/src "$HOME/.cache/restic"; do
+      [ -d "$_d" ] || continue
+      if [ "$(stat -c '%u' "$_d" 2>/dev/null || echo 0)" != "$(id -u)" ] || [ ! -w "$_d" ] \
+         || [ -n "$(find "$_d" -maxdepth 2 \( ! -user "$(id -u)" -o ! -writable \) -print -quit 2>/dev/null)" ]; then
+        echo ">>> [0] Fixing ownership/permissions on $_d..."
+        sudo chown -R "$(id -u):$(id -g)" "$_d"
+        sudo chmod -R u+rwX "$_d"
+      fi
+    done
     _rjson=""
     restic restore --help 2>&1 | grep -q -- '--json' && _rjson="--json"
     RESTIC_PROGRESS_FPS=0.5 restic -o rclone.connections=12 -o rclone.args="serve restic --stdio --drive-chunk-size 64M --buffer-size 32M --tpslimit 14 --tpslimit-burst 20 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" restore "$_snap" --target / $_rjson 2>&1       | python3 -u -c '
@@ -3138,6 +3174,7 @@ def fmt_b(b):
             return f"{b:.1f} {u}" if u != "B" else f"{int(b)} B"
         b /= 1024.0
 last_t = 0.0
+err_counts = {}
 for raw in sys.stdin:
     s = raw.strip()
     if not s: continue
@@ -3158,7 +3195,15 @@ for raw in sys.stdin:
         print(f"[restore 100.0%] done · {bd}", flush=True)
     elif mt == "error":
         err = d.get("error", d)
-        print(f"restic error: {err}", flush=True)
+        msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+        err_counts[msg] = err_counts.get(msg, 0) + 1
+        if err_counts[msg] == 1 and len(err_counts) <= 25:
+            print(f"restic error: {msg}", flush=True)
+if err_counts:
+    total_e = sum(err_counts.values())
+    if total_e > len(err_counts) or len(err_counts) > 25:
+        top_msg, top_n = max(err_counts.items(), key=lambda kv: kv[1])
+        print(f"restic error summary: {total_e} total ({len(err_counts)} unique; most common x{top_n}: {top_msg})", flush=True)
 ' || fail "auto-restore of snapshot $_snap failed"
     echo ">>> [0] Auto-restore complete!"
   else
