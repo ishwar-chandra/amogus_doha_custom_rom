@@ -69,7 +69,8 @@ ANSI_RE = re.compile(
 )
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 CLIP_TERMUX_MAX_BYTES = 256 * 1024  # Safe under Android Binder ~1 MiB clipboard IPC limit
-CLIP_OSC52_MAX_BYTES = 48 * 1024    # Safe under Termux/xterm/tmux OSC 52 buffer limits
+CLIP_OSC52_TERMUX_BYTES = 5800      # Termux v0.118.3 MAX_OSC_STRING_LENGTH=8192 b64 chars (~6 KiB raw)
+CLIP_OSC52_MAX_BYTES = 48 * 1024    # Safe under desktop xterm/tmux OSC 52 buffer limits
 
 
 def _sanitize_log_line(raw: str) -> str:
@@ -614,7 +615,8 @@ def copy_to_clipboard(text: str) -> tuple[str, bool, bool]:
             except Exception:
                 pass
     try:
-        payload, truncated = _tail_utf8(clean, CLIP_OSC52_MAX_BYTES)
+        osc_limit = CLIP_OSC52_TERMUX_BYTES if IS_TERMUX else CLIP_OSC52_MAX_BYTES
+        payload, truncated = _tail_utf8(clean, osc_limit)
         b64 = base64.b64encode(payload.encode("utf-8")).decode("ascii")
         seq = f"\x1b]52;c;{b64}\x07"
         if os.environ.get("TMUX"):
@@ -1318,7 +1320,8 @@ class LogStreamer:
         via, truncated, needs_redraw = copy_to_clipboard(text)
         saved = _save_last_copied_log(text) if (truncated or not via) else ""
         if via and truncated:
-            cap_kb = (CLIP_OSC52_MAX_BYTES if via == "osc52" else CLIP_TERMUX_MAX_BYTES) // 1024
+            osc_lim = CLIP_OSC52_TERMUX_BYTES if IS_TERMUX else CLIP_OSC52_MAX_BYTES
+            cap_kb = max(1, (osc_lim if via == "osc52" else CLIP_TERMUX_MAX_BYTES) // 1024)
             suffix = f" · full → {saved}" if saved else ""
             notice = f"✓ copied tail {cap_kb} KiB ({via}){suffix}"
         elif via:
