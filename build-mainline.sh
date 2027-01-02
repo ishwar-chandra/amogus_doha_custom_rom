@@ -58,6 +58,7 @@ DEBLOAT=${DEBLOAT:-0}
 PRIVATE_CAMERA_REGS_DIR=${PRIVATE_CAMERA_REGS_DIR:-}
 CAMERA_BLOBS_DIR=${CAMERA_BLOBS_DIR:-}
 AUTO_FETCH_CAMERA_BLOBS=${AUTO_FETCH_CAMERA_BLOBS:-1}
+CAMERA_GPU_ISP=${CAMERA_GPU_ISP:-1}
 DEVICE=amogus_doha_mainline
 SUPER_DYNAMIC_LIMIT_BYTES=3854565376
 
@@ -587,7 +588,10 @@ PYEOF
   local dev_mk="$SRC/device/motorola/$DEVICE/device.mk"
   if [ "$staged_sensors" -gt 0 ] && [ -f "$dev_mk" ]; then
     sed -i 's/persist\.vendor\.doha\.camera=0/persist.vendor.doha.camera=1/' "$dev_mk"
-    echo "ok: enabled persist.vendor.doha.camera=1 in $DEVICE/device.mk ($staged_sensors sensor module(s) staged)"
+    if [ "${CAMERA_GPU_ISP:-1}" = 1 ] && ! grep -q "persist.vendor.doha.camera.gpu_isp=" "$dev_mk"; then
+      printf '\nPRODUCT_VENDOR_PROPERTIES += persist.vendor.doha.camera.gpu_isp=1\n' >> "$dev_mk"
+    fi
+    echo "ok: enabled persist.vendor.doha.camera=1 (gpu_isp=${CAMERA_GPU_ISP:-1}) in $DEVICE/device.mk ($staged_sensors sensor module(s) staged)"
   fi
   # Ensure Jio IMS PLMN default is active
   if ! grep -q "DOHA_IMS_PLMN" "$dev_mk"; then

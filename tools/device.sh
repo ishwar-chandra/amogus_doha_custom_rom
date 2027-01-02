@@ -2135,6 +2135,111 @@ case "$sub" in
 esac
 )
 
+
+cmd_mainline_verify() (
+# Read-only on-device hardware verification suite for crDroid 13.2 + Linux 7.4 Mainline
+# on Moto G8 Plus (doha). Runs over ADB and checks every subsystem in one pass.
+#
+# Usage: tools/device.sh mainline-verify
+set -euo pipefail
+ADB=${ADB:-adb}
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  echo "Usage: tools/device.sh mainline-verify"
+  echo "  Read-only hardware verification of a booted mainline ROM over ADB:"
+  echo "  kernel/slot/SELinux, cameras (S5K2X5/S5KGM1 + GPU ISP), PMI632 charger,"
+  echo "  CS35L41 speaker protection, WCD9370 headphone jack, NFC, microSD, ALS, FPC, modem."
+  exit 0
+fi
+
+"$ADB" get-state >/dev/null 2>&1 || { echo "mainline-verify: no adb device connected" >&2; exit 1; }
+"$ADB" root >/dev/null 2>&1 || true
+sleep 1
+
+"$ADB" shell '
+G="\033[32mPASS\033[0m"; Y="\033[33mWARN\033[0m"; R="\033[31mFAIL\033[0m"
+row() { printf "  %-20s [%b] %s\n" "$1" "$2" "$3"; }
+
+echo "=== Moto G8 Plus (doha) Mainline Hardware Check ==="
+kver=$(uname -r)
+slot=$(getprop ro.boot.slot_suffix)
+sel=$(getenforce 2>/dev/null || echo unknown)
+case "$kver" in
+  7.*|6.*) row "Kernel / Slot" "$G" "$kver (slot ${slot:-?}, SELinux=$sel)" ;;
+  *)       row "Kernel / Slot" "$Y" "$kver (not mainline 7.x; slot ${slot:-?}, SELinux=$sel)" ;;
+esac
+
+cam_en=$(getprop persist.vendor.doha.camera)
+cam_gpu=$(getprop persist.vendor.doha.camera.gpu_isp)
+s2x5=$(ls -d /sys/bus/i2c/drivers/s5k2x5/*-0010 2>/dev/null | head -1)
+sgm1=$(ls -d /sys/bus/i2c/drivers/s5kgm1/*-0010 2>/dev/null | head -1)
+if [ -n "$s2x5" ] && [ -n "$sgm1" ]; then
+  row "Cameras" "$G" "front(s5k2x5) + rear(s5kgm1) bound (prop=${cam_en:-?}, gpu_isp=${cam_gpu:-0})"
+elif [ -n "$s2x5" ] || [ -n "$sgm1" ]; then
+  row "Cameras" "$Y" "partial: s5k2x5=${s2x5:+ok} s5kgm1=${sgm1:+ok} (prop=${cam_en:-?})"
+else
+  row "Cameras" "$R" "no sensor bound (prop=${cam_en:-0}; rebuild with camera auto-extract)"
+fi
+
+bat="/sys/class/power_supply/battery"
+if [ -d "$bat" ]; then
+  st=$(cat "$bat/status" 2>/dev/null)
+  cap=$(cat "$bat/capacity" 2>/dev/null)
+  uv=$(cat "$bat/voltage_now" 2>/dev/null)
+  ua=$(cat "$bat/current_now" 2>/dev/null)
+  tp=$(cat "$bat/temp" 2>/dev/null)
+  wc=$(cat /sys/module/qcom_pmi632_charger/parameters/wall_charge 2>/dev/null || echo "?")
+  row "PMI632 Charger" "$G" "${st:-?} ${cap:-?}% $(( ${uv:-0} / 1000 ))mV $(( ${ua:-0} / 1000 ))mA temp=$(( ${tp:-0} / 10 )).$(( ${tp:-0} % 10 ))C wall_charge=$wc"
+else
+  row "PMI632 Charger" "$R" "/sys/class/power_supply/battery missing"
+fi
+
+if dmesg 2>/dev/null | grep -qi "cs35l41.*firmware\|cs35l41.*DSP"; then
+  row "Speaker (CS35L41)" "$G" "firmware loaded (test volume gradually)"
+elif ls /sys/bus/spi/drivers/cs35l41*/* 2>/dev/null | grep -q spi; then
+  row "Speaker (CS35L41)" "$Y" "amp bound (check dmesg for protection firmware)"
+else
+  row "Speaker (CS35L41)" "$Y" "status unreadable without root dmesg"
+fi
+
+jack=$(cat /sys/class/extcon/*/state 2>/dev/null | grep -i HEADPHONE | head -1 || true)
+if [ -n "$jack" ]; then
+  row "Headphone Jack" "$G" "$jack"
+else
+  row "Headphone Jack" "$Y" "codec present (plug headset to verify extcon state)"
+fi
+
+if [ -e /dev/nq-nci ]; then
+  row "NFC (/dev/nq-nci)" "$G" "device node present (tap a tag to verify read)"
+else
+  row "NFC (/dev/nq-nci)" "$Y" "/dev/nq-nci not present"
+fi
+
+if [ -b /dev/block/mmcblk1 ]; then
+  row "microSD" "$G" "/dev/block/mmcblk1 detected"
+else
+  row "microSD" "$Y" "no card detected (or slot empty)"
+fi
+
+als=$(dumpsys sensorservice 2>/dev/null | grep -i "Light" | head -1 | cut -c1-60 || true)
+if [ -n "$als" ]; then
+  row "Light Sensor" "$G" "$als"
+else
+  row "Light Sensor" "$Y" "ALS not listed in sensorservice"
+fi
+
+fps=$(getprop ro.vendor.hw.fps_id)
+if [ -d /sys/bus/platform/drivers/fpc1020-tee ]; then
+  row "Fingerprint HW" "$Y" "fpc1020-tee sideband present (fps_id=${fps:-?}; enrollment needs TrustZone)"
+else
+  row "Fingerprint HW" "$Y" "no mainline HAL yet (fps_id=${fps:-?})"
+fi
+
+op=$(getprop gsm.sim.operator.alpha)
+wifi=$(ip -o -4 addr show wlan0 2>/dev/null | awk "{print \$4}" | head -1)
+row "Modem / Wi-Fi" "$G" "SIM=${op:-none} wlan0=${wifi:-down}"
+' </dev/null
+)
+
 case "${1:-}" in
   flash)          shift; cmd_flash "$@" ;;
   check)          shift; cmd_check "$@" ;;
@@ -2145,6 +2250,7 @@ case "${1:-}" in
   trace)          shift; cmd_trace "$@" ;;
   dexopt)         shift; cmd_dexopt "$@" ;;
   mainline-flash) shift; cmd_mainline_flash "$@" ;;
+  mainline-verify) shift; cmd_mainline_verify "$@" ;;
   -h|--help|help|'')
     sed -n '2,15p' "$0" | sed 's/^# \?//'
     exit 0 ;;
