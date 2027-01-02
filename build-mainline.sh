@@ -636,10 +636,17 @@ do_build() {
     echo "target files: $tf"
 
     # Verify summed logical EROFS images fit inside the 3.854 GiB retrofit super partition
+    tf_dir="${tf%.zip}"
     total_dyn=0
     for part in system system_ext product vendor; do
+      img_p=""
       if [ -f "$product/$part.img" ]; then
-        psz=$(stat -c %s "$product/$part.img")
+        img_p="$product/$part.img"
+      elif [ -f "$tf_dir/IMAGES/$part.img" ]; then
+        img_p="$tf_dir/IMAGES/$part.img"
+      fi
+      if [ -n "$img_p" ]; then
+        psz=$(stat -c %s "$img_p")
         total_dyn=$((total_dyn + psz))
       fi
     done
@@ -649,7 +656,7 @@ do_build() {
 
     rm -rf /tmp/doha-mainline-super && mkdir -p /tmp/doha-mainline-super
     PATH="$PWD/out/host/linux-x86/bin:$PATH" \
-      build/make/tools/releasetools/build_super_image.py "$tf" /tmp/doha-mainline-super
+      python3 build/make/tools/releasetools/build_super_image.py "$tf" /tmp/doha-mainline-super
 
     cp "$product/boot.img" "$partial/"
     cp /tmp/doha-mainline-super/*.img "$partial/"
