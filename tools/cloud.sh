@@ -78,12 +78,16 @@ set -euo pipefail
 # `tools/cloud.sh --test build` or `tools/cloud.sh --release build`).
 while [ $# -gt 0 ]; do
   case "$1" in
-    --release) RELEASE=1; shift ;;
-    --test)    TEST=1; shift ;;
-    --)        shift; break ;;
-    *)         break ;;
+    --release)    RELEASE=1; shift ;;
+    --test)       TEST=1; TEST_BUILD=1; PRERELEASE=1; shift ;;
+    --prerelease) TEST_BUILD=1; PRERELEASE=1; shift ;;
+    --)           shift; break ;;
+    *)            break ;;
   esac
 done
+TEST_BUILD=${TEST_BUILD:-0}
+PRERELEASE=${PRERELEASE:-$TEST_BUILD}
+[ "${PRERELEASE:-0}" = 1 ] && TEST_BUILD=1
 
 _read_gcloud_project_fast() {
   local cfg_dir="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
@@ -182,8 +186,18 @@ GH_REPO=${GH_REPO:-ishwar-chandra/amogus_doha_custom_rom}
 OTA_REPO=${OTA_REPO:-$GH_REPO}
 OTA_BRANCH=${OTA_BRANCH:-ota}
 default_tag() {
-  local d; d=$(date -u +%Y%m%d)
-  [ "${BRANCH:-erofs}" = "erofs" ] && echo "crdroid-${d}-erofs" || echo "crdroid-${d}"
+  local d base
+  d=$(date -u +%Y%m%d)
+  case "${BRANCH:-erofs}" in
+    erofs)    base="crdroid-${d}-erofs" ;;
+    mainline) base="crdroid-${d}-mainline" ;;
+    *)        base="crdroid-${d}" ;;
+  esac
+  if [ "${TEST_BUILD:-0}" = 1 ] || [ "${PRERELEASE:-0}" = 1 ]; then
+    echo "${base}-test"
+  else
+    echo "$base"
+  fi
 }
 # Keep USER_TAG empty when automatic (TAG unset or TAG=auto) so release tags
 # are computed from the build completion date rather than launch time.
@@ -1797,7 +1811,7 @@ publish_release() {
   local rel_tag
   rel_tag=$(resolve_release_tag)
   printf '%s' "$(resolve_token)" | gcloud_ compute ssh "$VM" --command 'umask 077; cat > ~/.gh_token'
-  remote_exec release "$rel_tag" "$GH_REPO"
+  remote_exec release "$rel_tag" "$GH_REPO" "${PRERELEASE:-0}"
 }
 
 # Run a mode-specific script inside the VM. The mode is $1; the rest are
@@ -2192,8 +2206,45 @@ release_notes() {
   fi
   local meta_line="**Variants:** $variants · **branch:** $BRANCH · **manifest:** $(git -C "$MANIFEST" rev-parse --short HEAD 2>/dev/null || echo unknown)"
   [ -n "$sec_patch" ] && meta_line="$meta_line · **security patch:** $sec_patch"
-  local fs_note gapps_note
-  if [ "$BRANCH" = "erofs" ]; then
+  local warn_block=""
+  if [ "${PRERELEASE:-0}" = 1 ]; then
+    warn_block=$(cat <<'WARN_EOF'
+> [!WARNING]
+> **EXPERIMENTAL TEST BUILD (PRE-RELEASE) — FLASH AT YOUR OWN RISK**
+>
+> This is an **untested / work-in-progress pre-release build** intended for testing and bug-hunting—not daily-driver use.
+> - **Risks included:** bootloops, data loss, broken hardware subsystems (modem, Wi-Fi, camera, audio, sensors, or charging), thermal/battery regressions, or SELinux denials.
+> - **Before flashing:** back up all important data off the device, keep a known-good stock or stable ROM image ready, and prefer flashing to the **inactive A/B slot** (`slot_a` / `slot_b`) so you can switch back immediately if it fails to boot.
+> - This pre-release is **not** pushed to stable OTA channels. Please attach `adb logcat` / `dmesg` / `pstore` logs when reporting issues.
+
+WARN_EOF
+)
+  fi
+  local fs_note gapps_note flash_steps checksum_cmd
+  if [ "$BRANCH" = "mainline" ]; then
+    variants="mainline (Linux 7.4)"
+    meta_line="**Build:** $variants · **branch:** $BRANCH · **manifest:** $(git -C "$MANIFEST" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    [ -n "$sec_patch" ] && meta_line="$meta_line · **security patch:** $sec_patch"
+    fs_note="This is a **Linux 7.4 mainline** build with open-source HALs (flashed via fastboot images to the inactive A/B slot)."
+    gapps_note="Mainline test builds ship without GApps by default unless baked into the image."
+    flash_steps=$(cat <<'FLASH_ML'
+1. Unlock the bootloader and back up your current slot. Keep your daily-driver ROM intact on the other slot (e.g. `slot_b`).
+2. Flash to the **inactive slot** using the repo helper or fastboot:
+   ```
+   tools/device.sh mainline-flash <dir-with-images>
+   ```
+   Or manually to `slot_a`:
+   ```
+   fastboot flash boot_a boot.img
+   fastboot flash super  super.img   # or super_empty.img / partition images in this release
+   fastboot --set-active=a
+   fastboot reboot
+   ```
+3. To roll back anytime, boot to fastboot (power + volume down) and run `fastboot --set-active=b && fastboot reboot`.
+FLASH_ML
+)
+    checksum_cmd='`sha256sum -c SHA256SUMS`'
+  elif [ "$BRANCH" = "erofs" ]; then
     local ng_name
     ng_name=$(sed -n 's/.*from \(NikGapps-[^ ]*\.zip\).*/\1/p' "$SRC/vendor/nikgapps/nikgapps.mk" 2>/dev/null | head -1)
     if ls "$ZIPS"/*-vanilla.zip 2>/dev/null | grep -vq -- -adbkey; then
@@ -2203,9 +2254,40 @@ release_notes() {
       fs_note="This release uses **EROFS** for \`/system\` and \`/vendor\` (**Debloat** with baked Core NikGapps)."
       gapps_note="**Debloat** already includes official crDroid Core NikGapps (\`${ng_name:-NikGapps-crdroid-official-arm64}\`) baked into EROFS \`/system\`—do **not** sideload GApps on top."
     fi
+    flash_steps=$(cat <<'FLASH_ZIP'
+1. Unlock the bootloader. From stock or another ROM, flash the images of this release:
+   ```
+   fastboot flash boot  crDroid-doha-*-boot.img
+   fastboot flash dtbo  crDroid-doha-*-dtbo.img
+   fastboot flash vbmeta crDroid-doha-*-vbmeta.img   # only if verification complains
+   ```
+2. Boot to recovery (power + volume down → Recovery).
+3. **Factory reset → Format data** when coming from another ROM or switching variants.
+4. **Apply update → Apply from ADB**, then `adb sideload crDroid-doha-*.zip`.
+5. Reboot. First boot takes several minutes; the second is normal.
+FLASH_ZIP
+)
+    checksum_cmd='`sha256sum -c crDroid-doha-*.sha256sum`'
   else
     fs_note="Each zip has its own images (\`crDroid-doha-*-debloat-boot.img\` for Debloat, \`crDroid-doha-*-vanilla-boot.img\` for Vanilla)."
     gapps_note="No Google apps included. Sideload crDroid's official Android 17 NikGapps (or MindTheGapps 17.0.0 arm64) right after the ROM in the same recovery session."
+    flash_steps=$(cat <<'FLASH_ZIP2'
+1. Unlock the bootloader. From stock or another ROM, flash the images of this release:
+   ```
+   fastboot flash boot  crDroid-doha-*-boot.img
+   fastboot flash dtbo  crDroid-doha-*-dtbo.img
+   fastboot flash vbmeta crDroid-doha-*-vbmeta.img   # only if verification complains
+   ```
+2. Boot to recovery (power + volume down → Recovery).
+3. **Factory reset → Format data** when coming from another ROM or switching variants.
+4. **Apply update → Apply from ADB**, then `adb sideload crDroid-doha-*.zip`.
+5. Reboot. First boot takes several minutes; the second is normal.
+FLASH_ZIP2
+)
+    checksum_cmd='`sha256sum -c crDroid-doha-*.sha256sum`'
+  fi
+  if [ -n "$warn_block" ]; then
+    printf '%s\n\n' "$warn_block"
   fi
   cat <<EOF
 crDroid $ver (Android $android_rel) for the Motorola Moto G8 Plus — device \`doha\`, tree \`amogus_doha\`.
@@ -2221,16 +2303,7 @@ ${changes:-See the repository CHANGELOG.md for this build.}
 
 The phone is A/B and recovery lives inside \`boot\`. $fs_note
 
-1. Unlock the bootloader. From stock or another ROM, flash the images of this release:
-   \`\`\`
-   fastboot flash boot  crDroid-doha-*-boot.img
-   fastboot flash dtbo  crDroid-doha-*-dtbo.img
-   fastboot flash vbmeta crDroid-doha-*-vbmeta.img   # only if verification complains
-   \`\`\`
-2. Boot to recovery (power + volume down → Recovery).
-3. **Factory reset → Format data** when coming from another ROM or switching variants.
-4. **Apply update → Apply from ADB**, then \`adb sideload crDroid-doha-*.zip\`.
-5. Reboot. First boot takes several minutes; the second is normal.
+$flash_steps
 
 ## Google apps
 
@@ -2238,7 +2311,7 @@ $gapps_note
 
 ## Checksums
 
-\`sha256sum -c crDroid-doha-*.sha256sum\`
+$checksum_cmd
 
 Tested items, known issues and the untested checklist: see the repository README ("Status") and
 docs/BUGREPORT.md. Do not flash a zip from a different variant over this one without wiping data.
@@ -2554,6 +2627,20 @@ state)  [ -f "$EXIT" ] && echo "finished exit=$(cat "$EXIT")" || echo "no exit f
         tail -n 3 "$LOG" 2>/dev/null || true ;;
 
 verify) fail=0 newest="" latest_zip="" base=""
+        if [ "$BRANCH" = "mainline" ] && ! ls "$ZIPS"/crDroid-doha-*.zip >/dev/null 2>&1; then
+          # Mainline builds ship fastboot images (boot.img, super*.img, etc.) + SHA256SUMS.
+          ls "$ZIPS"/boot*.img >/dev/null 2>&1 || { echo "missing boot*.img in $ZIPS"; fail=1; }
+          if [ -s "$ZIPS/SHA256SUMS" ]; then
+            if ( cd "$ZIPS" && sha256sum -c SHA256SUMS >/dev/null ); then
+              echo "checksums ok: SHA256SUMS"
+            else
+              echo "FAIL: SHA256SUMS does not match its files" >&2
+              fail=1
+            fi
+          fi
+          [ "$fail" = 0 ] && echo "mainline artifacts ok: $(ls "$ZIPS" | tr '\n' ' ')"
+          exit "$fail"
+        fi
         # Never verify a test build: an -adbkey zip trusts the builder's key.
         latest_zip=$(ls -t "$ZIPS"/crDroid-doha-*.zip 2>/dev/null |
                      grep -v -e '-adbkey' | head -1)
@@ -2581,24 +2668,32 @@ verify) fail=0 newest="" latest_zip="" base=""
         [ "$fail" = 0 ] && echo "artifacts ok: $(ls "$ZIPS" | tr '\n' ' ')"
         exit "$fail" ;;
 
-release) TAG=${1:?release needs a tag} GH_REPO=${2:?release needs owner/repo}
+release) TAG=${1:?release needs a tag} GH_REPO=${2:?release needs owner/repo} PRERELEASE=${3:-0}
+         case "$TAG" in *-test|*-beta|*-rc*) PRERELEASE=1 ;; esac
+         export PRERELEASE
          install_gh
          [ -s "$HOME/.gh_token" ] || { echo "no ~/.gh_token on the VM" >&2; exit 1; }
          export GH_TOKEN=$(cat "$HOME/.gh_token")
          mapfile -t assets < <(release_assets)
          [ ${#assets[@]} -gt 0 ] || { echo "no assets for $TAG in $ZIPS" >&2; exit 1; }
-         echo "assets: ${assets[*]}"
+         echo "assets: ${assets[*]} (prerelease=$PRERELEASE)"
+         rel_title="$TAG"
+         gh_pre_flags=()
+         if [ "$PRERELEASE" = 1 ]; then
+           rel_title="$TAG (Pre-Release · Experimental)"
+           gh_pre_flags=(--prerelease)
+         fi
          # One tag carries every variant, and the variants are built one after
          # the other, so the second `release` for a date must add its files to
          # the tag that the first one created instead of failing on it.
          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
            gh release upload "$TAG" "${assets[@]}" --clobber --repo "$GH_REPO"
-           gh release edit "$TAG" --notes "$(release_notes)" --repo "$GH_REPO"
-           echo "updated $TAG on $GH_REPO ($(ls "$ZIPS" | grep -c '\.zip$') zips)"
+           gh release edit "$TAG" --title "$rel_title" "${gh_pre_flags[@]}" --notes "$(release_notes)" --repo "$GH_REPO"
+           echo "updated $TAG on $GH_REPO (prerelease=$PRERELEASE, ${#assets[@]} assets)"
          else
-           gh release create "$TAG" --repo "$GH_REPO" --target "$BRANCH" --title "$TAG" \
-              --notes "$(release_notes)" "${assets[@]}" && rm -f "$HOME/.gh_token"
-           echo "published $TAG to $GH_REPO"
+           gh release create "$TAG" --repo "$GH_REPO" --target "$BRANCH" --title "$rel_title" \
+              "${gh_pre_flags[@]}" --notes "$(release_notes)" "${assets[@]}" && rm -f "$HOME/.gh_token"
+           echo "published $TAG to $GH_REPO (prerelease=$PRERELEASE)"
          fi ;;
 
 ota)  TAG=${1:?usage: ota <tag> <owner/repo> [--dry-run]}
@@ -3261,7 +3356,9 @@ pipeline)
     printf 'export TAG_SPEC=%q TAG=%q GHR=%q OTAR=%q OTAB=%q SKIP_SYNC=%q SKIP_DEBLOAT=%q SKIP_VANILLA=%q WITH_VANILLA=%q\n' "$TAG_SPEC" "$TAG_SPEC" "$GH_REPO" "$OTA_REPO" "$OTA_BRANCH" "${SKIP_SYNC:-0}" "$DO_SKIP_DEBLOAT" "$DO_SKIP_VANILLA" "$DO_WITH_VANILLA"
     printf 'export DO_BACKUP=%q DO_RESTORE=%q DO_DELETE=%q RESTIC_REPO=%q PASS_REMOTE=%q\n' "$DO_BACKUP" "$DO_RESTORE" "$DO_DELETE" "$RESTIC_REPO" "$PASS_REMOTE" 
     printf 'export VM_NAME=%q VM_ZONE=%q VM_PROJECT=%q ONLY_VARIANT=%q RESUME_MODE=%q NOTIFY_URL=%q\n' "$NAME" "$ZONE" "$PROJECT" "${ONLY_VARIANT:-}" "${RESUME:-0}" "${NOTIFY_URL_VAL:-}"
+    DO_NO_OTA=${NO_OTA:-$TEST_BUILD}
     printf 'export BACKUP_REMOTE=%q DELETE_ON_FAIL=%q FAIL_DELETE_GRACE_MIN=%q FULL_TREE=%q PRUNE=%q\n' "$BACKUP_REMOTE" "${DELETE_ON_FAIL:-1}" "${FAIL_DELETE_GRACE_MIN:-15}" "${FULL_TREE:-1}" "${PRUNE:-0}"
+    printf 'export TEST_BUILD=%q PRERELEASE=%q NO_OTA=%q\n' "${TEST_BUILD:-0}" "${PRERELEASE:-0}" "${DO_NO_OTA:-0}"
   } > "$tmpd/doha-pipeline.sh"
   cat >> "$tmpd/doha-pipeline.sh" <<'PIPELINE_SH'
 export PATH="$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
@@ -3399,8 +3496,8 @@ ensure_restic_rclone() {
 }
 
 echo "============================================================"
-echo "=== PIPELINE START $(date -u) | tag=${TAG_SPEC} (auto=build completion date) | branch=$BRANCH ==="
-echo "=== restore=${DO_RESTORE:-1} | backup=$DO_BACKUP | auto_delete=$DO_DELETE | skip_sync=$SKIP_SYNC | with_vanilla=${WITH_VANILLA:-0} | only=${ONLY_VARIANT:-none} ==="
+echo "=== PIPELINE START $(date -u) | mode=$([ "${TEST_BUILD:-0}" = 1 ] && echo 'TEST PRE-RELEASE' || echo 'STABLE RELEASE') | tag=${TAG_SPEC} (auto=build completion date) | branch=$BRANCH ==="
+echo "=== restore=${DO_RESTORE:-1} | backup=$DO_BACKUP | auto_delete=$DO_DELETE | skip_sync=$SKIP_SYNC | prerelease=${PRERELEASE:-0} | no_ota=${NO_OTA:-0} | with_vanilla=${WITH_VANILLA:-0} | only=${ONLY_VARIANT:-none} ==="
 echo "============================================================"
 
 # Stage 0: Auto-restore latest Drive backup if /mnt/build/src/.repo is absent
@@ -3481,7 +3578,10 @@ fi
 git -C /mnt/build/manifest fetch -q origin "$BRANCH" &&
   git -C /mnt/build/manifest checkout -q -B "$BRANCH" FETCH_HEAD || fail "manifest git pull failed"
 echo ">>> manifest: $(git -C /mnt/build/manifest log -1 --format='%h %s')"
-if [ "${WITH_VANILLA:-0}" = 1 ] || [ "${ONLY_VARIANT:-}" = vanilla ]; then
+if [ "$BRANCH" = "mainline" ]; then
+  VARIANTS=(mainline)
+  TOTAL_STAGES=4
+elif [ "${WITH_VANILLA:-0}" = 1 ] || [ "${ONLY_VARIANT:-}" = vanilla ]; then
   VARIANTS=(debloat vanilla)
   TOTAL_STAGES=5
 else
@@ -3516,6 +3616,7 @@ run_variant_stage() {
 idx=1
 for ch in "${VARIANTS[@]}"; do
   case $ch in
+    mainline) run_variant_stage "$idx" mainline 1 "$SKIP_SYNC" SKIP_DEBLOAT "boot*.img" ;;
     debloat)  run_variant_stage "$idx" debloat  1 "$SKIP_SYNC" SKIP_DEBLOAT "crDroid-doha-*-debloat.zip" ;;
     vanilla)  run_variant_stage "$idx" vanilla  0 1            SKIP_VANILLA "crDroid-doha-*-vanilla.zip" ;;
   esac
@@ -3536,7 +3637,14 @@ if [ -z "${TAG_SPEC:-}" ] || [ "${TAG_SPEC}" = "auto" ]; then
     TAG=$(tr -d '\n[:space:]' < "$HOME/pipeline.tag")
   else
     _done_date=$(date -u +%Y%m%d)
-    TAG=$([ "${BRANCH:-erofs}" = "erofs" ] && echo "crdroid-${_done_date}-erofs" || echo "crdroid-${_done_date}")
+    case "${BRANCH:-erofs}" in
+      erofs)    TAG="crdroid-${_done_date}-erofs" ;;
+      mainline) TAG="crdroid-${_done_date}-mainline" ;;
+      *)        TAG="crdroid-${_done_date}" ;;
+    esac
+    if [ "${TEST_BUILD:-0}" = 1 ] || [ "${PRERELEASE:-0}" = 1 ]; then
+      TAG="${TAG}-test"
+    fi
   fi
 else
   TAG="$TAG_SPEC"
@@ -3667,13 +3775,17 @@ REL_STAMP="$HOME/stage.release.${TAG}.done"
 if [ "${RESUME_MODE:-0}" = 1 ] && [ -f "$REL_STAMP" ]; then
   echo ">>> [$idx/$TOTAL_STAGES] Resuming — Release & OTA already published ($TAG)"
 else
-  echo ">>> [$idx/$TOTAL_STAGES] Publishing GitHub Release ($TAG) + OTA feeds (${VARIANTS[*]})..."
-  token; run release 1 "$TAG" "$GHR" || { [ -n "$BACKUP_PID" ] && kill "$BACKUP_PID" 2>/dev/null || true; fail "GitHub Release upload failed"; }
-  for ch in "${VARIANTS[@]}"; do
-    token; run ota 1 "$TAG" "$OTAR" "" "$GHR" "$ch" "$OTAB" || { [ -n "$BACKUP_PID" ] && kill "$BACKUP_PID" 2>/dev/null || true; fail "$ch OTA update failed"; }
-  done
+  echo ">>> [$idx/$TOTAL_STAGES] Publishing GitHub $([ "${PRERELEASE:-0}" = 1 ] && echo 'Pre-Release' || echo 'Release') ($TAG)..."
+  token; run release 1 "$TAG" "$GHR" "${PRERELEASE:-0}" || { [ -n "$BACKUP_PID" ] && kill "$BACKUP_PID" 2>/dev/null || true; fail "GitHub Release upload failed"; }
+  if [ "${NO_OTA:-0}" = 1 ] || [ "${PRERELEASE:-0}" = 1 ] || [ "$BRANCH" = "mainline" ]; then
+    echo ">>> Skipping stable OTA feeds (TEST_BUILD=${TEST_BUILD:-0}, PRERELEASE=${PRERELEASE:-0}, NO_OTA=${NO_OTA:-0}, branch=$BRANCH)."
+  else
+    for ch in "${VARIANTS[@]}"; do
+      token; run ota 1 "$TAG" "$OTAR" "" "$GHR" "$ch" "$OTAB" || { [ -n "$BACKUP_PID" ] && kill "$BACKUP_PID" 2>/dev/null || true; fail "$ch OTA update failed"; }
+    done
+  fi
   touch "$REL_STAMP"
-  echo ">>> Release & OTA feeds (${VARIANTS[*]}) published under $TAG!"
+  echo ">>> Published $TAG (prerelease=${PRERELEASE:-0})!"
 fi
 shred -u "$HOME/.gh_token_master" 2>/dev/null || rm -f "$HOME/.gh_token_master"
 rm -f "$HOME/.gh_token"

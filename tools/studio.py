@@ -17,7 +17,7 @@ _EMBEDDED_UTILS = {
     '--logfmt': '#!/usr/bin/env python3\n"""Format the incremental tail of the remote build log for `tools/cloud.sh logs`.\n\nThe caller fetches bytes in chunks. This helper keeps the incomplete last line\nin --pending, so a line split by a network chunk is still printed once. It\norganizes output into clean phase sections, collapses repetitive bursts (obsolete\ntree cleanups, kernel `git am` patch floods, Cargo crate builds), strips upstream\nAOSP/Kbuild/git-advice chatter, caps repetitive compiler error floods, and renders\nninja progress bars while keeping `tools/cloud.sh logs --full` completely raw.\n"""\nfrom __future__ import annotations\n\nimport argparse\nimport json\nimport os\nimport re\nimport shutil\nimport sys\nsys.dont_write_bytecode = True\nimport textwrap\n\nRESET = "\\033[0m"\nBOLD = "\\033[1m"\nDIM = "\\033[2m"\nRED = "\\033[1;31m"\nYELLOW = "\\033[1;33m"\nGREEN = "\\033[1;32m"\nCYAN = "\\033[1;36m"\nBLUE = "\\033[1;34m"\nMAGENTA = "\\033[1;35m"\n\nANSI_RE = re.compile(r"\\x1b\\[[0-9;?]*[A-Za-z]")\nPROGRESS_RE = re.compile(\n    r"^\\s*\\[\\s*(\\d{1,3})%\\s*(?:(\\d+)\\s*/\\s*(\\d+))?\\s*\\]\\s*(.*)$"\n)\nEXIT_RE = re.compile(r"build\\.sh exited\\s+(\\d+)")\nSUCCESS_RE = re.compile(\n    r"(?i)(build completed successfully|Build Succeeded|"\n    r"#### build completed|install ok:|Successfully installed|"\n    r"repo sync has finished successfully|PIPELINE SUCCEEDED|"\n    r"^\\s*ok:\\s+|^\\s*Installed package\\s+)"\n)\nERROR_RE = re.compile(\n    r"(?i)(^\\s*(?:error|fatal)(?:\\[E\\d+\\])?\\s*:|\\berror(?:\\[E\\d+\\])?:\\s|"\n    r"^\\s*FAILED\\b|ninja:\\s*error:|ninja:\\s*build stopped|"\n    r"kati failed|failed to build|\\*\\*\\*.*(?:error|Error)|"\n    r"undefined reference|No rule to make target|\\bexception\\b|"\n    r"Permission denied|avc:\\s*denied|SELinux.*denied)"\n)\nCRITICAL_ERR_RE = re.compile(\n    r"(?i)(^\\s*FAILED\\b|ninja:\\s*(?:error:|build stopped)|"\n    r"make(?:\\[\\d+\\])?:\\s*\\*\\*\\*|build\\.sh exited|fatal:|kati failed)"\n)\nWARN_RE = re.compile(\n    r"(?i)(^\\s*(?:warning|warn)\\s*:|\\bwarning:\\s|No such file or directory|"\n    r"deprecated|Trying dependencies-only|did not apply cleanly)"\n)\nPHASE_RE = re.compile(\n    r"(?i)^\\s*(repo (?:init|sync)|applying patches|applied |already applied |"\n    r"patched |unchanged |breakfast|mka |starting |building (?:dtbs|kernel|policy|ast|mesa)|"\n    r"installing kernel modules|running |generating |target |soong|kati|bootstrap|"\n    r">>> \\[|toolchain:|build\\.sh:|Cloning into |note:|dynamic partitions total:)"\n)\n\nCLEANUP_414_RE = re.compile(r"^\\s*cleanup:\\s+removed obsolete 4\\.14 tree\\s+(.+)$")\nAPPLYING_PATCH_RE = re.compile(r"^\\s*Applying:\\s+(.+)$")\nCARGO_CRATE_RE = re.compile(\n    r"^\\s*(?:Downloading crates|Downloaded\\s+\\S+\\s+v\\d|Compiling\\s+\\S+\\s+v\\d|"\n    r"Updating crates\\.io|Locking \\d+ packages|Adding \\S+ v\\d|Fresh \\S+ v\\d|Checking \\S+ v\\d)"\n)\nKBUILD_STEP_RE = re.compile(\n    r"^\\s+(?:CC|AS|AR|LD|DTC|GZIP|HOSTCC|HOSTLD|HOSTCXX|MODPOST|OBJCOPY|RUSTC|BINDGEN)\\s+\\S+"\n)\n\nINC_START_RE = re.compile(r\'^#include (?:"\\.\\.\\."|<\\.\\.\\.>) search starts here:\\s*$\')\nINC_END_RE = re.compile(r"^End of search list\\.\\s*$")\nDETACHED_START_RE = re.compile(r"^You are in \'detached HEAD\' state\\.")\nDETACHED_END_RE = re.compile(r"^Turn off this advice by setting config variable advice\\.detachedHead")\n\nNOISE_RE = re.compile(\n    r"(?:"\n    r"^\\s*(?:ninja:\\s*(?:no work to do|entering directory|SISO|ignore|$)|"\n    r"TARGET_BUILD_VARIANT|TARGET_ARCH|TARGET_CPU|HOST_OS|HOST_CROSS_OS|"\n    r"BUILD_ID|OUT_DIR|PRODUCT_SOONG_NAMESPACES|SOONG_|PLATFORM_VERSION|"\n    r"SISO_EXPERIMENTS|============================================)|"\n    r"trace_sys_linux|memory stall|Adding CUSTOM_LOCALES|"\n    r"out/soong/release-config/.*was modified|"\n    r"^warning:\\s+Changing --git-lfs settings will only affect|"\n    r"^\\s*Existing projects will require manual updates\\.|"\n    r"^repo:\\s+reusing existing repo client checkout|"\n    r"^repo has been initialized in |"\n    r"^Finalizing sync state\\.\\.\\.|"\n    r"^Note:\\s+switching to \'[0-9a-f]+\'|"\n    r"^Updating files:\\s+\\d+%|"\n    r"^HEAD is now at |"\n    r"Could not read [0-9a-f]{40}|Failed to traverse parents of commit|"\n    r"^Changelog generation is already running\\.|"\n    r":\\d+:\\d+:\\s*(?:warning|note):|"\n    r":\\d+:\\s*warning:.*\\(ErrorWhenNew\\)|"\n    r"^\\s*\\d*\\s*\\||"\n    r"^\\s*-->\\s+\\S+:\\d+:\\d+|"\n    r"^\\s*=\\s*(?:note|help):|"\n    r"^\\s*\\^+[~^]*\\s*$|"\n    r"^\\s*\\d+\\s+warnings?\\s+(?:generated|emitted)\\.?$|"\n    r"^\\s*warning:\\s+\\d+\\s+warnings?\\s+emitted|"\n    r"^For more information about (?:this|an) error, try `rustc --explain|"\n    r"^Some errors have detailed explanations:|"\n    r"^error:\\s+aborting due to \\d+ previous errors|"\n    r"^In file included from |"\n    r"warning:\\s+unknown and unstable feature specified for.*-Ctarget-feature|"\n    r"Warning:\\s+An API level of \\d+ is not supported by this compiler|"\n    r"See https://youtrack\\.jetbrains\\.com/issue/KT-|"\n    r"-Xannotation-default-target=param-property|"\n    r"use the \'@param:\' annotation target|"\n    r"^WARNING:\\s+\\S+\\.aidl:\\d+|"\n    r"^Warning in \\.?/?out/soong/\\.intermediates/.*\\.jar:|"\n    r"^Type \\S+ is defined by both the program:|"\n    r"^(?:Warning:\\s+)?Missing class \\S+ \\(referenced from:|"\n    r"^warn:\\s+removing resource .* without required default value|"\n    r"^Android \\([^)]+\\) clang version |"\n    r"^(?:Target|Thread model|InstalledDir):\\s+|"\n    r"^\\s*\\(in-process\\)\\s*$|"\n    r\'^\\s*"?prebuilts/clang/.*clang(?:\\+\\+)?-real"?\\s+-cc1\\b|\'\n    r"^clang -cc1 version |"\n    r"^ignoring nonexistent directory |"\n    r"^Parsing out/soong/\\.intermediates/.*\\.cil|"\n    r"^(?:Destroying Parse Tree|Resolving AST|Qualifying Names|Compile post process)$|"\n    r"^\\s*(?:stdout|stderr):\\s*$|"\n    r"^make(?:\\[\\d+\\])?: (?:Entering|Leaving) directory |"\n    r"^scripts/kconfig/conf\\s+|^#\\s*$|^# configuration written to \\.config|"\n    r"^\\s+(?:GEN|CHK|UPD|CC|AS|AR|LD|DTC|GZIP|HOSTCC|HOSTLD|HOSTCXX|CALL|MODPOST|"\n    r"KSYM|SORTEX|SYSMAP|OBJCOPY|CAT|DEPMOD|INSTALL|RUSTC|BINDGEN|WRAP|SHIPPED)\\s+|"\n    r"^\\s+Using /mnt/build/(?:src/kernel|mainline-work)/|"\n    r":\\d+:\\s*warning:\\s*(?:ignoring type redefinition of|override: reassigning to symbol)|"\n    r"^config:\\s+warning:\\s+CONFIG_\\S+ is not known|"\n    r"gcc-version\\.sh: line \\d+: aarch64-linux-gnu-gcc: command not found|"\n    r"^depmod: WARNING: could not open modules\\.(?:order|builtin)|"\n    r"^WARNING: drivers/input/fingerprint/fpc_fps_mmi/fpc1020_mmi: \'FPS_(?:un)?register_notifier\' exported twice|"\n    r"^Duplicate key \'(?:BoardPlatform|ProductModel)\' with identical values found\\.|"\n    r"^Multiple same specifications for vendor\\.qti\\.ims\\.|"\n    r"EventLogTags\\.logtags:\\d+: warning: tag .* duplicated|"\n    r"^mkfs\\.erofs |^(?:Processing / \\.\\.\\.|Build completed\\.|------+|Filesystem (?:UUID|total ))|"\n    r"^Warning: \'avbtool add_hashtree_footer\' executed without an explicit|"\n    r"^--hash_algorithm option\\. Defaulting to sha1|"\n    r"^Please use \'--hash_algorithm sha256\'\\."\n    r")"\n)\n\nSECTION_RULES: list[tuple[str, re.Pattern]] = [\n    ("RESULT", EXIT_RE),\n    ("SYNC & CLEANUP", re.compile(r"(?i)(?:cleanup:|repo (?:init|sync)|SYNC_ONLY)")),\n    ("CRDROID PATCHES", re.compile(r"(?i)(?:crDroid patch|applying patches)")),\n    ("KERNEL SOURCES & PATCHES", re.compile(r"(?i)(?:doha-mainline|linux-7\\.4|Applying:)")),\n    ("KERNEL TOOLCHAIN & CONFIG", re.compile(r"(?i)(?:toolchain:|kernel toolchain|bindgen|defconfig|olddefconfig|merge_config|camera sensor headers)")),\n    ("KERNEL BUILD", re.compile(r"(?i)(?:building (?:kernel|dtbs)|installing kernel modules|mainline kernel \\+|local-only sensor modules|camera modules skipped|rust/kernel\\.o|bindings::|arch/arm64/boot|__kbuild__)")),\n    ("MESA & DAEMONS", re.compile(r"(?i)(?:qcom-open-daemons|\\bmesa\\b|freedreno|meson\\s+(?:setup|compile)|radio-hal)")),\n    ("STAGING & PACKAGING", re.compile(r"(?i)(?:staged |wired NikGapps|vendor/doha-mainline|dynamic partitions total:|target files:|mainline images ready)")),\n    ("ANDROID BUILD", re.compile(r"(?i)(?:breakfast|mka\\s|soong|kati|^\\s*\\[\\s*\\d{1,3}%)")),\n]\n\nERR_FLOOD_LIMIT = 15\n\n\ndef paint(on: bool, code: str) -> str:\n    return code if on else ""\n\n\ndef terminal_width() -> int:\n    return max(60, min(160, shutil.get_terminal_size((110, 24)).columns))\n\n\ndef gutter(on: bool) -> str:\n    return f"{paint(on, DIM)}│{paint(on, RESET)} "\n\n\ndef detect_section(clean: str, current: str) -> str:\n    for name, rx in SECTION_RULES:\n        if rx.search(clean):\n            return name\n    return current\n\n\ndef write_section_header(out, on: bool, width: int, title: str, first: bool) -> None:\n    if not first:\n        out.write("\\n")\n    label = f" {title} "\n    fill = max(6, width - len(label) - 3)\n    bar = "─" * fill\n    out.write(\n        f"{paint(on, DIM)}╭─{paint(on, RESET)}"\n        f"{paint(on, BOLD + MAGENTA)}{label}{paint(on, RESET)}"\n        f"{paint(on, DIM)}{bar}{paint(on, RESET)}\\n"\n    )\n\n\ndef write_block(out, on: bool, width: int, icon: str, icon_color: str, text_color: str, value: str) -> None:\n    available = max(20, width - 4)\n    parts = textwrap.wrap(\n        value.strip().expandtabs(4),\n        width=available,\n        break_long_words=True,\n        break_on_hyphens=False,\n    ) or [""]\n    for index, part in enumerate(parts):\n        if index == 0:\n            lead = (\n                f"{paint(on, DIM)}│{paint(on, RESET)} "\n                f"{paint(on, icon_color)}{icon}{paint(on, RESET)} "\n            )\n        else:\n            lead = f"{paint(on, DIM)}│{paint(on, RESET)}   "\n        out.write(f"{lead}{paint(on, text_color)}{part}{paint(on, RESET)}\\n")\n\n\ndef default_state() -> dict:\n    return {\n        "pct": None,\n        "in_inc": False,\n        "in_detached": False,\n        "section": "",\n        "batch_kind": "",\n        "batch_count": 0,\n        "batch_last": "",\n        "err_shown": 0,\n        "err_suppressed": 0,\n        "wrote": False,\n    }\n\n\ndef load_state(path: str) -> dict:\n    st = default_state()\n    if not path:\n        return st\n    try:\n        raw = open(path, "r", encoding="utf-8").read().strip()\n        if not raw:\n            return st\n        if raw.startswith("{"):\n            obj = json.loads(raw)\n            if isinstance(obj, dict):\n                st.update({k: obj[k] for k in st if k in obj})\n                if st["pct"] is not None:\n                    st["pct"] = int(st["pct"])\n                return st\n        st["pct"] = int(raw)\n    except (FileNotFoundError, ValueError, json.JSONDecodeError):\n        pass\n    return st\n\n\ndef save_state(path: str, st: dict) -> None:\n    if not path:\n        return\n    with open(path, "w", encoding="utf-8") as f:\n        json.dump(st, f)\n\n\ndef flush_batch(out, on: bool, width: int, st: dict) -> bool:\n    kind = st.get("batch_kind", "")\n    count = int(st.get("batch_count", 0))\n    last = st.get("batch_last", "")\n    if not kind or count <= 0:\n        st["batch_kind"] = ""\n        st["batch_count"] = 0\n        st["batch_last"] = ""\n        return False\n\n    if kind == "cleanup":\n        noun = "tree" if count == 1 else "trees"\n        write_block(out, on, width, "✔", GREEN, GREEN, f"Removed {count} obsolete 4.14 {noun}")\n    elif kind == "apply":\n        noun = "patch" if count == 1 else "patches"\n        tail = f" (last: {last[:68]}{\'…\' if len(last) > 68 else \'\'})" if last else ""\n        write_block(out, on, width, "✔", GREEN, GREEN, f"Applied {count} kernel {noun}{tail}")\n    elif kind == "cargo":\n        noun = "step" if count == 1 else "steps"\n        write_block(out, on, width, "·", DIM, DIM, f"Cargo build: {count} crate {noun} completed")\n    elif kind == "kbuild":\n        if count >= 2:\n            write_block(out, on, width, "·", DIM, DIM, f"Compiled {count} kernel objects")\n\n    st["batch_kind"] = ""\n    st["batch_count"] = 0\n    st["batch_last"] = ""\n    st["wrote"] = True\n    return True\n\n\ndef flush_err_suppressed(out, on: bool, width: int, st: dict) -> bool:\n    sup = int(st.get("err_suppressed", 0))\n    if sup <= 0:\n        return False\n    write_block(\n        out, on, width, "▲", YELLOW, YELLOW,\n        f"(+{sup} more error line(s) collapsed in Clean view — switch to Full Raw for every line)",\n    )\n    st["err_suppressed"] = 0\n    st["wrote"] = True\n    return True\n\n\ndef ensure_section(out, on: bool, width: int, st: dict, clean: str) -> None:\n    target = detect_section(clean, st["section"])\n    if target and target != st["section"]:\n        flush_batch(out, on, width, st)\n        if target == "RESULT":\n            flush_err_suppressed(out, on, width, st)\n        write_section_header(out, on, width, target, first=not st["wrote"])\n        st["section"] = target\n        st["wrote"] = True\n\n\ndef classify(text: str, st: dict):\n    if "\\r" in text:\n        parts = [seg for seg in text.split("\\r") if seg.strip()]\n        text = parts[-1] if parts else ""\n    clean = ANSI_RE.sub("", text).rstrip()\n    if not clean.strip():\n        return "blank", clean\n\n    if INC_START_RE.match(clean):\n        st["in_inc"] = True\n        return "noise", clean\n    if st["in_inc"]:\n        if INC_END_RE.match(clean):\n            st["in_inc"] = False\n        return "noise", clean\n    if INC_END_RE.match(clean):\n        return "noise", clean\n\n    if DETACHED_START_RE.match(clean):\n        st["in_detached"] = True\n        return "noise", clean\n    if st["in_detached"]:\n        if DETACHED_END_RE.match(clean):\n            st["in_detached"] = False\n        return "noise", clean\n\n    m_clean = CLEANUP_414_RE.match(clean)\n    if m_clean:\n        return "batch_cleanup", m_clean.group(1).strip()\n\n    m_apply = APPLYING_PATCH_RE.match(clean)\n    if m_apply:\n        return "batch_apply", m_apply.group(1).strip()\n\n    if CARGO_CRATE_RE.match(clean):\n        return "batch_cargo", clean.strip()\n\n    if KBUILD_STEP_RE.match(clean):\n        return "batch_kbuild", clean.strip()\n\n    exit_match = EXIT_RE.search(clean)\n    if exit_match:\n        return ("exit_ok", clean) if exit_match.group(1) == "0" else ("exit_fail", clean)\n\n    if SUCCESS_RE.search(clean):\n        return "success", clean\n\n    progress = PROGRESS_RE.match(clean)\n    if progress:\n        if progress.group(4).lstrip().startswith("including "):\n            return "noise", clean\n        return "progress", progress\n\n    if NOISE_RE.search(clean):\n        return "noise", clean\n\n    if ERROR_RE.search(clean):\n        return "error", clean\n\n    if WARN_RE.search(clean):\n        return "warning", clean\n\n    if PHASE_RE.search(clean):\n        return "phase", clean\n\n    return "info", clean\n\n\ndef dedupe_key(kind: str, value) -> str | None:\n    if kind not in ("warning", "info", "phase", "success"):\n        return None\n    key = re.sub(r"^\\d{2}:\\d{2}:\\d{2}\\s+", "", str(value))\n    key = re.sub(r"\\s+", " ", key.strip())\n    return key or None\n\n\ndef emit(out, on: bool, width: int, kind: str, value, st: dict) -> bool:\n    if kind in ("blank", "noise"):\n        return False\n\n    if kind.startswith("batch_"):\n        bkind = kind[6:]\n        probe_map = {\n            "cleanup": "cleanup:",\n            "apply": "Applying:",\n            "cargo": "bindgen",\n            "kbuild": "__kbuild__",\n        }\n        ensure_section(out, on, width, st, probe_map.get(bkind, ""))\n        if st["batch_kind"] and st["batch_kind"] != bkind:\n            flush_batch(out, on, width, st)\n        st["batch_kind"] = bkind\n        st["batch_count"] += 1\n        st["batch_last"] = str(value)\n        if bkind == "apply" and st["batch_count"] in (1, 50, 100, 150, 200, 250, 300):\n            if st["batch_count"] == 1:\n                write_block(out, on, width, "·", DIM, DIM, "Applying Linux 7.4 patch series…")\n            else:\n                write_block(out, on, width, "·", DIM, DIM, f"… {st[\'batch_count\']} kernel patches applied")\n            st["wrote"] = True\n            return True\n        if bkind == "cargo" and st["batch_count"] == 1:\n            write_block(out, on, width, "·", DIM, DIM, "Building Rust host tool crates (bindgen-cli)…")\n            st["wrote"] = True\n            return True\n        if bkind == "kbuild" and st["batch_count"] in (1, 250, 500, 1000, 1500, 2000, 3000):\n            if st["batch_count"] == 1:\n                write_block(out, on, width, "·", DIM, DIM, "Compiling Linux 7.4 kernel & modules…")\n            else:\n                write_block(out, on, width, "·", DIM, DIM, f"… {st[\'batch_count\']} kernel objects compiled")\n            st["wrote"] = True\n            return True\n        return False\n\n    flushed = flush_batch(out, on, width, st)\n\n    if kind == "progress":\n        ensure_section(out, on, width, st, "[ 0% 0/1]")\n        match = value\n        pct = int(match.group(1))\n        done = int(match.group(2) or 0)\n        total = int(match.group(3) or 0)\n        target = match.group(4).strip()\n        if st["pct"] is not None and pct == st["pct"] and pct < 100:\n            return flushed\n        st["pct"] = pct\n        bar_width = min(18, max(8, width - 62))\n        filled = min(bar_width, max(0, round(pct * bar_width / 100)))\n        bar = "▰" * filled + "▱" * (bar_width - filled)\n        bracket = f"[{pct:3d}% {done}/{total}]" if total else f"[{pct:3d}%]"\n        room = max(12, width - bar_width - len(bracket) - 8)\n        if len(target) > room:\n            target = target[: room - 1] + "…"\n        out.write(\n            f"{gutter(on)}{paint(on, BLUE)}{bar}{paint(on, RESET)} "\n            f"{paint(on, BOLD)}{bracket}{paint(on, RESET)} {target}\\n"\n        )\n        st["wrote"] = True\n        return True\n\n    clean_str = str(value).strip()\n    ensure_section(out, on, width, st, clean_str)\n\n    if kind == "exit_ok":\n        flush_err_suppressed(out, on, width, st)\n        write_block(out, on, width, "✔", GREEN, GREEN, clean_str)\n        st["wrote"] = True\n        return True\n\n    if kind == "exit_fail":\n        flush_err_suppressed(out, on, width, st)\n        write_block(out, on, width, "✖", RED, RED, clean_str)\n        st["wrote"] = True\n        return True\n\n    if kind == "error":\n        is_crit = bool(CRITICAL_ERR_RE.search(clean_str))\n        if not is_crit and st["err_shown"] >= ERR_FLOOD_LIMIT:\n            st["err_suppressed"] += 1\n            return flushed\n        if is_crit:\n            flush_err_suppressed(out, on, width, st)\n        else:\n            st["err_shown"] += 1\n        write_block(out, on, width, "✖", RED, RED, clean_str)\n        st["wrote"] = True\n        return True\n\n    if kind in ("success", "phase"):\n        flush_err_suppressed(out, on, width, st)\n        st["err_shown"] = 0\n\n    if kind == "phase":\n        write_block(out, on, width, "▸", CYAN, CYAN, clean_str)\n        st["wrote"] = True\n        return True\n    if kind == "success":\n        write_block(out, on, width, "✔", GREEN, GREEN, clean_str)\n        st["wrote"] = True\n        return True\n    if kind == "warning":\n        write_block(out, on, width, "▲", YELLOW, YELLOW, clean_str)\n        st["wrote"] = True\n        return True\n\n    write_block(out, on, width, "·", DIM, "", clean_str)\n    st["wrote"] = True\n    return True\n\n\ndef main() -> int:\n    parser = argparse.ArgumentParser()\n    parser.add_argument("chunk", nargs="?")\n    parser.add_argument("--pending", default="")\n    parser.add_argument("--state", default="")\n    parser.add_argument("--seen", default="")\n    parser.add_argument("--skip-first", action="store_true")\n    parser.add_argument("--flush", action="store_true")\n    parser.add_argument("--color", choices=("auto", "always", "never"), default="auto")\n    args = parser.parse_args()\n\n    if args.color == "always":\n        on = True\n    elif args.color == "never":\n        on = False\n    else:\n        on = bool(sys.stdout.isatty()) and not os.environ.get("NO_COLOR")\n    if os.environ.get("FORCE_COLOR", "").lower() in ("1", "true", "yes", "always"):\n        on = True\n\n    pending = ""\n    if args.pending:\n        try:\n            with open(args.pending, "r", encoding="utf-8", errors="replace") as f:\n                pending = f.read()\n        except FileNotFoundError:\n            pass\n\n    seen = set()\n    if args.seen:\n        try:\n            with open(args.seen, "r", encoding="utf-8", errors="replace") as f:\n                seen = {line.rstrip("\\n") for line in f if line.strip()}\n        except FileNotFoundError:\n            pass\n\n    st = load_state(args.state)\n    width = terminal_width()\n    tail = pending\n\n    def _process_line(line: str) -> None:\n        kind, value = classify(line, st)\n        key = dedupe_key(kind, value)\n        if key is not None:\n            if key in seen:\n                return\n            seen.add(key)\n        if emit(sys.stdout, on, width, kind, value, st):\n            sys.stdout.flush()\n\n    if args.chunk and args.chunk != "-":\n        with open(args.chunk, "r", encoding="utf-8", errors="replace") as f:\n            data = pending + f.read()\n        if data and data.endswith("\\n"):\n            body, tail = data, ""\n        else:\n            cut = data.rfind("\\n")\n            body, tail = (data[: cut + 1], data[cut + 1:]) if cut >= 0 else ("", data)\n        lines = body.splitlines()\n        if args.skip_first and lines:\n            lines = lines[1:]\n        for line in lines:\n            _process_line(line)\n    elif not args.flush:\n        if hasattr(sys.stdin, "reconfigure"):\n            sys.stdin.reconfigure(encoding="utf-8", errors="replace")\n        skipped = False\n        for raw in sys.stdin:\n            line = tail + raw\n            tail = ""\n            if not line.endswith("\\n"):\n                tail = line\n                continue\n            line = line.rstrip("\\r\\n")\n            if args.skip_first and not skipped:\n                skipped = True\n                continue\n            _process_line(line)\n\n    if args.flush:\n        if tail:\n            _process_line(tail)\n            tail = ""\n        flushed = flush_batch(sys.stdout, on, width, st)\n        flushed = flush_err_suppressed(sys.stdout, on, width, st) or flushed\n        if flushed:\n            sys.stdout.flush()\n\n    if args.pending:\n        with open(args.pending, "w", encoding="utf-8") as f:\n            f.write(tail)\n    save_state(args.state, st)\n    if args.seen:\n        with open(args.seen, "w", encoding="utf-8") as f:\n            for key in list(seen)[-400:]:\n                f.write(key + "\\n")\n\n    sys.stdout.flush()\n    return 0\n\n\nif __name__ == "__main__":\n    raise SystemExit(main())\n',
     '--bugreport': '#!/usr/bin/env python3\n"""Deep, section-aware Android 17 / doha bugreport scanner.\n\nUsage:\n    python3 tools/studio.py --bugreport <bugreport.zip | bugreport.txt>\n    python3 tools/studio.py --bugreport --area selinux <bugreport.zip>\n    python3 tools/studio.py --bugreport --max 10 <bugreport.zip>\n\nScans both the main bugreport text and (when given a .zip) embedded\nFS/data/tombstones/* and FS/data/anr/* files. Uses dumpstate section headers\nto skip 500k+ lines of non-bug checkin/flags dumps while catching:\n  - CRITICAL: kernel panics/BUG/WARNING/OOM/SSR (KERNEL LOG + LAST KMSG),\n    Java crashes (with exception + frame), native tombstones (signal + abort +\n    backtrace), ANRs, watchdogs, LAST LOGCAT pre-reboot crashes, Dropbox crashes\n  - HIGH: SELinux avc: denied (aggregated by rule + allow hint), dead HALs,\n    Binder failed transactions (with PID->process resolution), init service\n    crash-loops, LMKD/am_kill/PSI memory pressure, storage/EROFS/ext4/f2fs errors\n  - MEDIUM: telephony/IMS/modem, connectivity/Wi-Fi/BT/NFC/IPA, audio/video/\n    camera/Dolby, DRM L1/L3, thermal/power/suspend, permissions/resources\n  - INFO: device/build/RAM/ZRAM/PSI/storage snapshot + dumpstate diagnostics\n"""\nfrom __future__ import annotations\n\nimport argparse\nimport collections\nimport io\nimport os\nimport re\nimport sys\nimport zipfile\n\nsys.dont_write_bytecode = True\n\n# Color helpers (auto-enabled on TTY or FORCE_COLOR=1, e.g. TUI inline streamer)\n_COLOR = (\n    os.environ.get("FORCE_COLOR", "").lower() in ("1", "true", "yes", "always")\n    or (sys.stdout.isatty() and not os.environ.get("NO_COLOR"))\n)\nRST = "\\033[0m" if _COLOR else ""\nBLD = "\\033[1m" if _COLOR else ""\nDIM = "\\033[2m" if _COLOR else ""\nRED = "\\033[1;31m" if _COLOR else ""\nYEL = "\\033[1;33m" if _COLOR else ""\nGRN = "\\033[1;32m" if _COLOR else ""\nCYN = "\\033[1;36m" if _COLOR else ""\nMAG = "\\033[1;35m" if _COLOR else ""\n\n# Section header: ------ SECTION NAME (cmd) ------\nSEC_HDR = re.compile(r"^------\\s+(.+?)\\s+------$")\nSEC_DUR = re.compile(r"^([0-9.]+)s was the duration of \'([^\']+)\'$")\n\n# Sections whose bulk payload is huge non-error data (CSV/JSON/stack dumps)\nSKIP_SECTIONS = (\n    "CHECKIN BATTERYSTATS",\n    "CHECKIN PROCSTATS",\n    "CHECKIN USAGESTATS",\n    "CHECKIN PACKAGE",\n    "CHECKIN NETSTATS",\n    "SYSTEM BUILD-TIME RELEASE FLAGS",\n    "SYSTEM_EXT BUILD-TIME RELEASE FLAGS",\n    "PRODUCT BUILD-TIME RELEASE FLAGS",\n    "VENDOR BUILD-TIME RELEASE FLAGS",\n    "VM TRACES JUST NOW",\n    "VMALLOC INFO",\n    "BINDER TRANSACTIONS",\n    "BINDER STATE",\n    "BINDER STATS",\n    "BINDER TRANSACTION LOG",\n    "APP SERVICES PLATFORM",\n    "APP SERVICES NON-PLATFORM",\n    "APP PROVIDERS PLATFORM",\n    "APP PROVIDERS NON-PLATFORM",\n    "STATSDSTATS",\n)\n\n# Android 17 threadtime+uid logcat: uid can be numeric OR name (root/system/radio/u0_a123)\nLOGCAT_RE = re.compile(\n    r"^(\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d+)\\s+(\\S+)\\s+(\\d+)\\s+(\\d+)\\s+([FEWI])\\s+([^:]*):\\s?(.*)$"\n)\nNOISE_TAGS = re.compile(\n    r"dumpstate|lshal|^binder$|ProcStatsManager|TraceableOnGlobalLayout|"\n    r"SELinux$|^audit|WindowManagerShell|StatsCompanionService|^statsd$|"\n    r"^perfetto|core-|^CORE|DebugLogger|^knrq$|^keystore2$"\n)\n\n# Kernel / Panic / SSR / Service crash-loop patterns\nKERNEL_CRIT_RE = re.compile(\n    r"Kernel panic|(?-i:\\bBUG:)|(?-i:\\bOops:)|Unable to handle kernel|Internal error:|"\n    r"SError Interrupt|WARNING:\\s*CPU:|Out of memory:\\s*Killed process|"\n    r"Fatal error on \\w+|subsystem_restart_dev\\(\\)|Watchdog bark|Watchdog bite|"\n    r"EXT4-fs error|F2FS-fs error|erofs:.*(?:error|corrupt|failed)|"\n    r"blk_update_request:\\s*I/O error|mmc\\d+:.*error",\n    re.I,\n)\nINIT_CRASH_RE = re.compile(\n    r"init:\\s*(?:Service \'([^\']+)\' .*exited with status ([1-9]\\d*)|"\n    r"Critical process \'([^\']+)\' exited|"\n    r"Service \'([^\']+)\' .*restarting)",\n    re.I,\n)\n\n# SELinux AVC parser\nAVC_RE = re.compile(\n    r"avc:\\s*denied\\s*\\{\\s*([^}]+?)\\s*\\}.*?"\n    r"scontext=u:r:([^:]+):.*?"\n    r"tcontext=u:[^:]+:([^:]+):.*?"\n    r"tclass=(\\S+)"\n)\n\n# Crash & ANR signatures\nJAVA_CRASH_RE = re.compile(r"FATAL EXCEPTION(?:\\s+IN SYSTEM PROCESS)?")\nNATIVE_FATAL_RE = re.compile(r"Fatal signal (\\d+)\\s*\\(([^)]+)\\).*?\\bin tid (\\d+) \\(([^)]*)\\)")\nNATIVE_PID_RE = re.compile(r"\\bpid (\\d+) \\(([^)]*)\\)")\nANR_RE = re.compile(r"\\bANR in\\s+([^\\s(]+)(?:\\s*\\(([^)]+)\\))?")\nWATCHDOG_RE = re.compile(r"WATCHDOG KILLING SYSTEM PROCESS")\nPROC_RE = re.compile(r"\\bProcess:\\s*([A-Za-z0-9_.]+(?::[A-Za-z0-9_.]+)*)")\nEXC_RE = re.compile(r"([A-Za-z0-9_.$]+(?:Exception|Error))(?::\\s*(.*))?")\n\n# Binder failed transaction log\nBINDER_FAIL_RE = re.compile(\n    r"from\\s+(\\d+):\\d+\\s+to\\s+(\\d+):\\d+\\s+context\\s+(\\S+).*?ret\\s+\\d+/(-?\\d+)"\n)\nBINDER_ERR_NAMES = {\n    "-28": "ENOSPC (binder buffer full)",\n    "-1": "EPERM / failed reply",\n    "-29189": "DEAD_OBJECT",\n    "-29201": "BR_FAILED_REPLY",\n    "-12": "ENOMEM",\n    "-11": "EAGAIN",\n}\n\n# Event log am_kill / am_anr / am_crash\nAM_KILL_RE = re.compile(r"am_kill\\s*:\\s*\\[(\\d+),(\\d+),([^,]+),(-?\\d+),([^\\]]+)\\]")\nAM_ANR_RE = re.compile(r"am_anr\\s*:\\s*\\[(\\d+),(\\d+),([^,]+),[^,]+,([^\\]]+)\\]")\nAM_CRASH_RE = re.compile(r"am_crash\\s*:\\s*\\[(\\d+),(\\d+),([^,]+),[^,]+,([^,]+),([^,\\]]*)")\n\n# ps -A line: USER PID PPID ... NAME\nPS_LINE_RE = re.compile(r"^\\S+\\s+\\S+\\s+(\\d+)\\s+\\d+\\s+\\d+\\s+.*?\\s(\\S+)$")\n\n# Area regex groups (logcat + targeted dumpsys lines)\nLOG_AREAS: dict[str, list[tuple[str, re.Pattern]]] = {\n    "telephony": [\n        ("IMS / VoLTE / Modem / RIL", re.compile(\n            r"\\b(ImsRegistration|ImsPhoneCallTracker|VoLTE|modem|no sim|"\n            r"SIM.*(error|absent)|data call|RILJ.*error|RilRequest.*fail|QtiTelephony)\\b", re.I)),\n    ],\n    "connectivity": [\n        ("Wi-Fi / Tethering / IPA / BT / NFC", re.compile(\n            r"wifirtt|WifiService.*fail|wpa_supplicant.*fail|hostapd|OffloadHal|"\n            r"ipacm|bluetooth.*fail|bt_btif.*err|NxpNfc|nfc.*ENOTCONN", re.I)),\n    ],\n    "audio-video": [\n        ("Audio / Dolby / Camera / Codec", re.compile(\n            r"audio_hw.*(?:err|fail)|AudioFlinger.*(?:err|fail|underrun)|"\n            r"dms@2\\.0|DaxUI|QC2V4l2|OMX-VDEC|CameraService.*(?:err|fail)|CamX.*ERR", re.I)),\n    ],\n    "drm": [\n        ("Widevine / OEMCrypto / L1-L3", re.compile(\n            r"WVCdm|IsSecurityLevelSupported|security_level|liboemcrypto|"\n            r"oemcrypto_adapter|Falling back to L3|L3 Initialized|"\n            r"(?:CANNOT LINK EXECUTABLE|linker).*(?:drm|widevine|oemcrypto)", re.I)),\n    ],\n    "storage": [\n        ("Storage / FS / SQLite errors", re.compile(\n            r"ENOSPC|No space left|EXT4-fs error|F2FS-fs error|erofs:.*err|"\n            r"SQLite(?:DiskIO|Full|CantOpen|Corrupt)?Exception|I/O error", re.I)),\n    ],\n    "thermal-power": [\n        ("Thermal throttling", re.compile(\n            r"Thermal Status:\\s*[2-6]|mName=skin,\\s*mStatus=[2-6]|"\n            r"thermal.*(?:throttl|trip)|overheat|shutdown.*temp", re.I)),\n        ("Suspend / Wakelock / ICNSS", re.compile(\n            r"pm_suspend_noirq|dpm_run_callback|failed to suspend|"\n            r"Some devices failed to suspend|icnss.*(?:err|fail|Invalid HDD)|"\n            r"FW[- ]down|critical event\\(s\\) in flight", re.I)),\n    ],\n    "permissions": [\n        ("Privapp / Permissions / Security", re.compile(\n            r"privapp|not whitelisted|Missing permission|Permission Denial|"\n            r"SecurityException|Do not have permissions to set \'", re.I)),\n        ("Missing Resources (0x7f real vs dump)", re.compile(\n            r"NotFoundException|No package ID|Invalid resource ID")),\n    ],\n    "binder-hal": [\n        ("Service / HAL / Binder errors", re.compile(\n            r"ServiceNotFoundException|Unable to start service|"\n            r"Failed to get .*service|DeadObjectException|Binder died|"\n            r"Waiting for service .*timed out|HwBinder.*fail", re.I)),\n    ],\n}\n\nALL_AREAS = [\n    "panics", "crashes", "selinux", "binder-hal", "memory-lmkd",\n    "storage", "telephony", "connectivity", "audio-video",\n    "drm", "thermal-power", "permissions", "diagnostics",\n]\n\n\ndef _scan_zip_extras(zf: zipfile.ZipFile) -> tuple[list[dict], list[dict]]:\n    """Parse FS/data/tombstones/* and FS/data/anr/* inside a bugreport .zip."""\n    tombstones: list[dict] = []\n    anr_files: list[dict] = []\n    for name in sorted(zf.namelist()):\n        if "/tombstones/tombstone_" in name and not name.endswith(".pb"):\n            try:\n                txt = zf.read(name).decode("utf-8", errors="replace")\n            except Exception:\n                continue\n            info = {"file": os.path.basename(name), "cmd": "?", "sig": "?", "abort": "", "frames": []}\n            in_bt = False\n            for ln in txt.splitlines()[:200]:\n                if ln.startswith("Cmdline:"):\n                    info["cmd"] = ln.split(":", 1)[1].strip()\n                elif ln.startswith("signal "):\n                    info["sig"] = ln.strip()\n                elif ln.startswith("Abort message:"):\n                    info["abort"] = ln.split(":", 1)[1].strip()[:140]\n                elif ln.strip() == "backtrace:":\n                    in_bt = True\n                elif in_bt:\n                    s = ln.strip()\n                    if s.startswith("#0"):\n                        info["frames"].append(s[:120])\n                        if len(info["frames"]) >= 3:\n                            in_bt = False\n                    elif not s:\n                        in_bt = False\n            tombstones.append(info)\n        elif "/anr/anr_" in name:\n            try:\n                head = zf.read(name)[:4096].decode("utf-8", errors="replace")\n            except Exception:\n                continue\n            cmd = subj = ""\n            for ln in head.splitlines()[:30]:\n                if ln.startswith("Cmd line:"):\n                    cmd = ln.split(":", 1)[1].strip()\n                elif ln.startswith("Subject:"):\n                    subj = ln.split(":", 1)[1].strip()[:140]\n            anr_files.append({"file": os.path.basename(name), "cmd": cmd or "?", "subject": subj})\n    return tombstones, anr_files\n\n\ndef open_bugreport(path: str):\n    if path.endswith(".zip"):\n        zf = zipfile.ZipFile(path)\n        tombstones, anr_files = _scan_zip_extras(zf)\n        candidates = [n for n in zf.namelist() if n.endswith(".txt") and "bugreport" in n.lower()]\n        if not candidates:\n            candidates = [n for n in zf.namelist() if n.endswith(".txt")]\n        if not candidates:\n            raise FileNotFoundError(f"No bugreport .txt found inside {path}")\n        # Pick largest .txt (main dumpstate output)\n        main_txt = max(candidates, key=lambda n: zf.getinfo(n).file_size)\n        return io.TextIOWrapper(zf.open(main_txt), encoding="utf-8", errors="replace"), zf, tombstones, anr_files\n    return open(path, encoding="utf-8", errors="replace"), None, [], []\n\n\ndef main() -> int:\n    ap = argparse.ArgumentParser(description="Deep Android 17 / doha bugreport scanner")\n    ap.add_argument("path", help="Path to bugreport .zip or .txt")\n    ap.add_argument("--area", choices=ALL_AREAS, help="Show only one specific area")\n    ap.add_argument("--max", type=int, default=8, help="Max sample lines per group (default: 8)")\n    a = ap.parse_args()\n\n    try:\n        fh, zf, zip_tombstones, zip_anrs = open_bugreport(a.path)\n    except Exception as exc:\n        print(f"{RED}ERROR: Cannot open bugreport: {exc}{RST}", file=sys.stderr)\n        return 1\n\n    # Collected telemetry\n    meta: dict[str, str] = {}\n    meminfo: dict[str, int] = {}\n    psi_mem: list[str] = []\n    df_alerts: list[str] = []\n    erofs_mounts: list[str] = []\n    pid_map: dict[str, str] = {}\n\n    # Critical findings\n    panics: list[tuple[str, str]] = []          # (source_section, line)\n    panic_seen: set[str] = set()\n    init_restarts: collections.Counter = collections.Counter()\n    java_crashes: collections.Counter = collections.Counter()\n    native_crashes: collections.Counter = collections.Counter()\n    anrs: collections.Counter = collections.Counter()\n    watchdogs: collections.Counter = collections.Counter()\n    last_logcat_crits: list[str] = []\n    dropbox_counts: collections.Counter = collections.Counter()\n\n    # High findings\n    avc_sys: collections.Counter = collections.Counter()\n    avc_app: collections.Counter = collections.Counter()\n    avc_sample: dict[tuple, str] = {}\n    binder_fails: collections.Counter = collections.Counter()\n    dead_hals: list[str] = []\n    am_kills: collections.Counter = collections.Counter()\n    am_low_mem: int = 0\n    lmkd_kills: collections.Counter = collections.Counter()\n\n    # Medium / Area findings\n    area_counts: dict[str, collections.Counter] = {k: collections.Counter() for k in LOG_AREAS}\n    area_samples: dict[str, dict[str, list[str]]] = {\n        k: collections.defaultdict(list) for k in LOG_AREAS\n    }\n    area_seen: set[tuple[str, str, str]] = set()\n    real_res_bugs: list[str] = []\n    dump_res_noise: int = 0\n\n    # Diagnostics & Error tags\n    error_tags: collections.Counter = collections.Counter()\n    error_tag_sample: dict[str, str] = {}\n    slow_sections: list[tuple[float, str]] = []\n    dumpstate_errs: collections.Counter = collections.Counter()\n    power_summary: list[str] = []\n\n    # Streaming state\n    section = "HEADER"\n    skip_section = False\n    in_dropbox_svc = False\n    in_bstats_summary = False\n    java_ctx: dict | None = None    # active Java crash capture window\n    native_ctx: dict | None = None  # active F DEBUG tombstone capture window\n    calltrace_left = 0\n\n    with fh:\n        for raw in fh:\n            line = raw.rstrip("\\r\\n")\n\n            # 1. Track dumpstate section boundaries\n            if line.startswith("------ "):\n                java_ctx = None\n                native_ctx = None\n                calltrace_left = 0\n                in_dropbox_svc = False\n                in_bstats_summary = False\n                m_sec = SEC_HDR.match(line)\n                if m_sec:\n                    title = m_sec.group(1)\n                    m_dur = SEC_DUR.match(title)\n                    if m_dur:\n                        dur_s = float(m_dur.group(1))\n                        if dur_s >= 10.0:\n                            slow_sections.append((dur_s, m_dur.group(2)))\n                        continue\n                    section = title\n                    skip_section = any(title.startswith(sk) for sk in SKIP_SECTIONS)\n                continue\n\n            if skip_section:\n                continue\n\n            # 2. Header metadata (before first ------ section)\n            if section == "HEADER":\n                for k in ("Build:", "Build fingerprint:", "Bootloader:", "Radio:",\n                          "Android SDK version:", "Kernel:", "Uptime:"):\n                    if line.startswith(k):\n                        meta[k[:-1]] = line.split(":", 1)[1].strip()[:120]\n                if "androidboot.bootreason=" in line:\n                    mb = re.search(r"androidboot\\.bootreason=(\\S+)", line)\n                    if mb:\n                        meta["Bootreason"] = mb.group(1)\n                if "could not kill command" in line:\n                    dumpstate_errs["pidfd/SIGKILL kill failure"] += 1\n                continue\n\n            # 3. Structured non-logcat sections\n            if section.startswith("PSI memory"):\n                if line.startswith(("some ", "full ")):\n                    psi_mem.append(line.strip())\n                continue\n\n            if section.startswith("MEMORY INFO"):\n                parts = line.split()\n                if len(parts) >= 2 and parts[0].endswith(":"):\n                    try:\n                        meminfo[parts[0][:-1]] = int(parts[1])\n                    except ValueError:\n                        pass\n                continue\n\n            if section.startswith("FILESYSTEMS & FREE SPACE"):\n                parts = line.split()\n                if len(parts) >= 6 and parts[4].endswith("%"):\n                    try:\n                        pct = int(parts[4][:-1])\n                    except ValueError:\n                        pct = 0\n                    mnt = parts[5]\n                    if pct >= 85 and mnt != "/" and not mnt.startswith(("/apex", "/system", "/vendor", "/product", "/odm")):\n                        df_alerts.append(f"{mnt}: {parts[4]} used ({parts[2]}/{parts[1]} 1K-blocks)")\n                continue\n\n            if section.startswith("SYSTEM PROPERTIES"):\n                if "[ro.boot.selinux]" in line or "[ro.build.type]" in line or "[ro.crdroid.version]" in line:\n                    mp = re.match(r"^\\[([^\\]]+)\\]:\\s*\\[([^\\]]*)\\]", line)\n                    if mp:\n                        meta[mp.group(1)] = mp.group(2)\n                continue\n\n            if section.startswith("PROCESSES AND THREADS"):\n                mps = PS_LINE_RE.match(line)\n                if mps and mps.group(1) not in pid_map:\n                    pid_map[mps.group(1)] = mps.group(2)\n                continue\n\n            if section.startswith("HARDWARE HALS"):\n                if any(k in line.lower() for k in ("dead", "unreachable", "exited", "crashed")):\n                    if not line.startswith(("VINTF", "Interface", "---", "DM")):\n                        dead_hals.append(line.strip()[:140])\n                continue\n\n            if section.startswith("BINDER FAILED TRANSACTION LOG"):\n                mbf = BINDER_FAIL_RE.search(line)\n                if mbf:\n                    fpid, tpid, ctx, ret = mbf.groups()\n                    binder_fails[(fpid, tpid, ctx, ret)] += 1\n                continue\n\n            if section.startswith("ANR FILES"):\n                if "anr_" in line and not line.startswith("total"):\n                    anrs[f"ANR file: {line.strip()[:100]}"] += 1\n                continue\n\n            if section.startswith("VM TRACES AT LAST ANR"):\n                if line.startswith(("Cmd line:", "Subject:")):\n                    meta.setdefault("Last ANR", "")\n                    meta["Last ANR"] = (meta["Last ANR"] + " | " + line.strip()).strip(" | ")[:140]\n                continue\n\n            # 4. DUMPSYS targeted sub-services (dropbox + batterystats summary)\n            if section.startswith("DUMPSYS"):\n                if line.startswith("DUMP OF SERVICE "):\n                    svc = line[16:].strip()\n                    in_dropbox_svc = (svc == "dropbox")\n                    in_bstats_summary = (svc == "batterystats")\n                    continue\n                if in_dropbox_svc:\n                    # Lines like: 2026-12-11 22:14:01 system_app_crash (text, 1234 bytes)\n                    md = re.match(r"^\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\s+(\\S+)\\s+\\(", line)\n                    if md:\n                        tag = md.group(1)\n                        if any(k in tag for k in ("crash", "anr", "tombstone", "wtf", "kmsg", "watchdog", "restart", "lowmem")):\n                            dropbox_counts[tag] += 1\n                    continue\n                if in_bstats_summary:\n                    if re.match(r"^\\s*(?:Time on battery:|Screen on:|Discharge:|Estimated battery capacity:|Total partial wakelock time:)", line):\n                        if len(power_summary) < 8:\n                            power_summary.append(line.strip()[:130])\n                    continue\n                # Also catch thermal status inside dumpsys thermalservice\n                if "Thermal Status:" in line or "mName=skin," in line:\n                    for lbl, rx in LOG_AREAS["thermal-power"]:\n                        if rx.search(line):\n                            key = ("thermal-power", lbl, line.strip()[:120])\n                            if key not in area_seen:\n                                area_seen.add(key)\n                                area_counts["thermal-power"][lbl] += 1\n                                if len(area_samples["thermal-power"][lbl]) < a.max:\n                                    area_samples["thermal-power"][lbl].append(line.strip()[:160])\n                continue\n\n            # 5. Dumpstate self-errors anywhere in log sections\n            if "could not kill command" in line:\n                dumpstate_errs["pidfd/SIGKILL kill failure"] += 1\n            elif "*** command \'" in line and "Error after" in line:\n                dumpstate_errs["dumpstate subcommand error"] += 1\n\n            # 6. SELinux AVC check across KERNEL LOG, LAST KMSG, SYSTEM LOG, LAST LOGCAT\n            if "avc:" in line and "denied" in line:\n                ma = AVC_RE.search(line)\n                if ma:\n                    perms, scon, tcon, tcls = ma.group(1).strip(), ma.group(2), ma.group(3), ma.group(4)\n                    rule = (scon, tcon, tcls, perms)\n                    if scon.startswith(("untrusted_app", "isolated_app", "dumpstate")):\n                        avc_app[rule] += 1\n                    else:\n                        avc_sys[rule] += 1\n                    avc_sample.setdefault(rule, line.strip()[:160])\n\n            # 7. KERNEL LOG & LAST KMSG deep panic / warning / OOM / SSR / init-restart check\n            is_ksec = section.startswith(("KERNEL LOG", "LAST KMSG"))\n            if is_ksec:\n                if calltrace_left > 0:\n                    s = line.strip()\n                    if s and len(panics) < 80:\n                        panics.append((section.split("(")[0].strip(), "  " + s[:150]))\n                    calltrace_left -= 1\n                if KERNEL_CRIT_RE.search(line) and "ramoops: attached" not in line:\n                    norm = re.sub(r"^\\[\\s*[0-9.]+\\]\\s*|^\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d+\\s+\\S+\\s+\\d+\\s+\\d+\\s+\\w\\s+[^:]*:\\s*", "", line).strip()\n                    if norm not in panic_seen:\n                        panic_seen.add(norm)\n                        panics.append((section.split("(")[0].strip(), line.strip()[:170]))\n                        if "WARNING: CPU:" in line or "Call trace:" in line or "Kernel panic" in line or "BUG:" in line:\n                            calltrace_left = 4\n                mi = INIT_CRASH_RE.search(line)\n                if mi:\n                    svc_name = mi.group(1) or mi.group(3) or mi.group(4) or "?"\n                    st_code = mi.group(2)\n                    lbl = f"{svc_name} (exit {st_code})" if st_code else f"{svc_name} (restarting)"\n                    init_restarts[lbl] += 1\n                # Also check kernel suspend/thermal/storage hits\n                if any(k in line.lower() for k in ("suspend", "icnss", "fw-down", "thermal", "ext4-fs", "f2fs-fs", "erofs")):\n                    for area_name in ("thermal-power", "storage"):\n                        for lbl, rx in LOG_AREAS[area_name]:\n                            if rx.search(line):\n                                key = (area_name, lbl, line.strip()[:140])\n                                if key not in area_seen:\n                                    area_seen.add(key)\n                                    area_counts[area_name][lbl] += 1\n                                    if len(area_samples[area_name][lbl]) < a.max:\n                                        area_samples[area_name][lbl].append(line.strip()[:170])\n                continue\n\n            # 8. EVENT LOG (am_kill, am_anr, am_crash, am_low_memory)\n            if section.startswith("EVENT LOG"):\n                if "am_kill" in line:\n                    mk = AM_KILL_RE.search(line)\n                    if mk:\n                        am_kills[(mk.group(3), mk.group(5).strip())] += 1\n                elif "am_low_memory" in line:\n                    am_low_mem += 1\n                elif "am_anr" in line:\n                    ma = AM_ANR_RE.search(line)\n                    if ma:\n                        anrs[f"{ma.group(3)} ({ma.group(4)[:80]})"] += 1\n                elif "am_crash" in line:\n                    mc = AM_CRASH_RE.search(line)\n                    if mc:\n                        java_crashes[f"{mc.group(3)} :: {mc.group(4)}: {mc.group(5)[:70]}"] += 1\n                continue\n\n            # 9. SYSTEM LOG / RADIO LOG / LAST LOGCAT\n            is_last_log = section.startswith("LAST LOGCAT")\n            m = LOGCAT_RE.match(line)\n            if not m:\n                continue\n            ts, _uid, _pid, _tid, lvl, tag, msg = m.groups()\n            tag = tag.strip()\n\n            # Capture Java crash context (Process + Exception + top frame)\n            if JAVA_CRASH_RE.search(msg):\n                java_ctx = {"hdr": msg[:60], "proc": "?", "exc": "", "left": 8}\n                continue\n            if java_ctx is not None:\n                if tag == "AndroidRuntime" and lvl in ("E", "F"):\n                    mp = PROC_RE.search(msg)\n                    if mp and java_ctx["proc"] == "?":\n                        java_ctx["proc"] = mp.group(1)\n                    elif not java_ctx["exc"] and ("Exception" in msg or "Error" in msg):\n                        me = EXC_RE.search(msg)\n                        if me:\n                            java_ctx["exc"] = f"{me.group(1)}: {(me.group(2) or \'\')[:70]}".rstrip(": ")\n                    java_ctx["left"] -= 1\n                    if java_ctx["left"] <= 0 or (java_ctx["proc"] != "?" and java_ctx["exc"]):\n                        sig = f"{java_ctx[\'proc\']} :: {java_ctx[\'exc\'] or java_ctx[\'hdr\']}"\n                        java_crashes[sig] += 1\n                        if is_last_log and len(last_logcat_crits) < 10:\n                            last_logcat_crits.append(f"{ts} [JAVA] {sig}")\n                        java_ctx = None\n                else:\n                    sig = f"{java_ctx[\'proc\']} :: {java_ctx[\'exc\'] or java_ctx[\'hdr\']}"\n                    java_crashes[sig] += 1\n                    java_ctx = None\n\n            # Capture Native crash + F DEBUG tombstone block\n            mnf = NATIVE_FATAL_RE.search(msg)\n            if mnf:\n                sig_num, sig_name, _t, thr = mnf.groups()\n                mpid = NATIVE_PID_RE.search(msg)\n                proc_s = mpid.group(2) if mpid else thr\n                native_crashes[f"SIG{sig_num} ({sig_name}) in {proc_s} [{thr}]"] += 1\n                if is_last_log and len(last_logcat_crits) < 10:\n                    last_logcat_crits.append(f"{ts} [NATIVE] {msg[:130]}")\n            elif tag == "DEBUG" and lvl == "F":\n                if "Cmdline:" in msg:\n                    native_ctx = {"cmd": msg.split("Cmdline:", 1)[1].strip(), "abort": "", "frame": ""}\n                elif native_ctx is not None:\n                    if "Abort message:" in msg:\n                        native_ctx["abort"] = msg.split("Abort message:", 1)[1].strip()[:90]\n                    elif "#00 pc " in msg and not native_ctx["frame"]:\n                        native_ctx["frame"] = msg.strip()[:100]\n                        lbl = f"Tombstone {native_ctx[\'cmd\']}"\n                        if native_ctx["abort"]:\n                            lbl += f" — {native_ctx[\'abort\']}"\n                        elif native_ctx["frame"]:\n                            lbl += f" @ {native_ctx[\'frame\']}"\n                        native_crashes[lbl] += 1\n                        native_ctx = None\n\n            # ANR / Watchdog in logcat\n            manr = ANR_RE.search(msg)\n            if manr:\n                anrs[f"{manr.group(1)} ({manr.group(2) or \'ANR\'})"] += 1\n            if WATCHDOG_RE.search(msg):\n                watchdogs[msg[:120]] += 1\n\n            # LMKD kills in logcat\n            if tag == "lowmemorykiller" and "Kill \'" in msg:\n                ml = re.search(r"Kill \'([^\']+)\'", msg)\n                if ml:\n                    lmkd_kills[ml.group(1)] += 1\n\n            # Only scan E/F/W for area patterns & error tags\n            if lvl not in ("E", "F", "W"):\n                continue\n\n            if lvl in ("E", "F") and not NOISE_TAGS.search(tag):\n                error_tags[tag] += 1\n                error_tag_sample.setdefault(tag, msg[:140])\n\n            # Resource NotFound separation (real 0x7f... vs dumpstate 0x00000003)\n            if "Invalid resource ID 0x00000003" in msg:\n                dump_res_noise += 1\n                continue\n            if "NotFoundException" in msg and "0x7f" in msg:\n                if len(real_res_bugs) < a.max:\n                    real_res_bugs.append(f"{ts} {tag}: {msg[:150]}")\n\n            # Area matchers\n            shown = f"{ts} {lvl}/{tag}: {msg[:160]}"\n            for area_name, groups in LOG_AREAS.items():\n                for lbl, rx in groups:\n                    if rx.search(line):\n                        key = (area_name, lbl, f"{tag}:{msg[:90]}")\n                        if key not in area_seen:\n                            area_seen.add(key)\n                            area_counts[area_name][lbl] += 1\n                            if len(area_samples[area_name][lbl]) < a.max:\n                                area_samples[area_name][lbl].append(shown)\n\n    if zf is not None:\n        zf.close()\n\n    # ── SEVERITY COUNTS ───────────────────────────────────────────────────\n    n_crit = (\n        len(panics) + len(java_crashes) + len(native_crashes)\n        + len(zip_tombstones) + len(anrs) + len(zip_anrs) + len(watchdogs)\n    )\n    n_high = (\n        len(avc_sys) + len(dead_hals) + len(binder_fails) + len(init_restarts)\n        + len(df_alerts) + sum(area_counts["storage"].values()) + len(real_res_bugs)\n    )\n    n_med = sum(\n        sum(area_counts[k].values())\n        for k in ("telephony", "connectivity", "audio-video", "drm", "thermal-power", "permissions", "binder-hal")\n    )\n\n    def show_area(name: str) -> bool:\n        return a.area is None or a.area == name\n\n    # ── 1. HEADER & DEVICE HEALTH SNAPSHOT ────────────────────────────────\n    print(f"{BLD}{CYN}══ DOHA BUGREPORT DEEP SCAN ══{RST}")\n    print(f"  File       : {os.path.basename(a.path)}")\n    if meta:\n        b_str = meta.get("Build", "?")\n        sdk = meta.get("Android SDK version", "?")\n        btype = meta.get("ro.build.type", "")\n        print(f"  Build      : {b_str} (SDK {sdk}{\', \' + btype if btype else \'\'})")\n        if "Kernel" in meta:\n            print(f"  Kernel     : {meta[\'Kernel\'][:95]}")\n        if "Uptime" in meta or "Bootreason" in meta:\n            print(f"  Uptime     : {meta.get(\'Uptime\', \'?\')}  |  Bootreason: {meta.get(\'Bootreason\', \'?\')}")\n    if meminfo:\n        mt = meminfo.get("MemTotal", 0) // 1024\n        ma = meminfo.get("MemAvailable", 0) // 1024\n        st = meminfo.get("SwapTotal", 0) // 1024\n        sf = meminfo.get("SwapFree", 0) // 1024\n        su = max(0, st - sf)\n        print(f"  RAM / ZRAM : {ma} MB avail / {mt} MB total  |  ZRAM used: {su}/{st} MB")\n    if psi_mem:\n        print(f"  PSI Memory : {\'  |  \'.join(psi_mem)}")\n    print(\n        f"  Triage     : {RED if n_crit else GRN}CRITICAL {n_crit}{RST}  ·  "\n        f"{YEL if n_high else GRN}HIGH {n_high}{RST}  ·  "\n        f"{CYN}MEDIUM {n_med}{RST}"\n    )\n\n    # ── 2. CRITICAL: PANICS / KERNEL / SSR / INIT CRASH-LOOPS ─────────────\n    if show_area("panics"):\n        print(f"\\n{RED}== [CRITICAL] Kernel Panics / Warnings / SSR / Init Restarts =={RST}")\n        if not panics and not init_restarts:\n            print(f"  {GRN}none{RST}")\n        for sec, ln in panics[: a.max * 2]:\n            print(f"  [{sec}] {ln}")\n        if init_restarts:\n            print("  Init service restarts:")\n            for svc, n in init_restarts.most_common(a.max):\n                print(f"    {n:3d}x {svc}")\n\n    # ── 3. CRITICAL: CRASHES / TOMBSTONES / ANRS / DROPBOX ────────────────\n    if show_area("crashes"):\n        print(f"\\n{RED}== [CRITICAL] Crashes / Tombstones / ANRs / Watchdogs =={RST}")\n        any_c = False\n        if watchdogs:\n            any_c = True\n            print("  [Watchdogs]")\n            for k, n in watchdogs.most_common(a.max):\n                print(f"    {n:3d}x {k}")\n        if java_crashes:\n            any_c = True\n            print("  [Java Crashes]")\n            for k, n in java_crashes.most_common(a.max):\n                print(f"    {n:3d}x {k}")\n        if native_crashes:\n            any_c = True\n            print("  [Native Crashes / Logcat Tombstones]")\n            for k, n in native_crashes.most_common(a.max):\n                print(f"    {n:3d}x {k}")\n        if zip_tombstones:\n            any_c = True\n            print(f"  [Embedded ZIP Tombstones ({len(zip_tombstones)})]")\n            for t in zip_tombstones[: a.max]:\n                print(f"    {t[\'file\']}: {t[\'cmd\']} — {t[\'sig\']}")\n                if t["abort"]:\n                    print(f"      Abort: {t[\'abort\']}")\n                for fr in t["frames"][:2]:\n                    print(f"      {fr}")\n        if anrs or zip_anrs or meta.get("Last ANR"):\n            any_c = True\n            print("  [ANRs]")\n            if meta.get("Last ANR"):\n                print(f"    Last ANR trace: {meta[\'Last ANR\']}")\n            for k, n in anrs.most_common(a.max):\n                print(f"    {n:3d}x {k}")\n            for za in zip_anrs[: a.max]:\n                print(f"    {za[\'file\']}: {za[\'cmd\']} — {za[\'subject\']}")\n        if last_logcat_crits:\n            any_c = True\n            print("  [Previous Boot (LAST LOGCAT)]")\n            for ln in last_logcat_crits[: a.max]:\n                print(f"    {ln}")\n        if dropbox_counts:\n            any_c = True\n            print("  [Dropbox Crash/ANR/WTF Entries]")\n            for k, n in dropbox_counts.most_common(a.max):\n                print(f"    {n:3d}x {k}")\n        if not any_c:\n            print(f"  {GRN}none{RST}")\n\n    # ── 4. HIGH: SELINUX AVC DENIALS ──────────────────────────────────────\n    if show_area("selinux"):\n        tot_sys = sum(avc_sys.values())\n        tot_app = sum(avc_app.values())\n        print(f"\\n{YEL}== [HIGH] SELinux AVC Denials ({len(avc_sys)} system/vendor rules [{tot_sys} hits], {len(avc_app)} app/dumpstate [{tot_app} hits]) =={RST}")\n        if not avc_sys and not avc_app:\n            print(f"  {GRN}none{RST}")\n        if avc_sys:\n            print("  [Actionable system/vendor/init denials]")\n            for (scon, tcon, tcls, perms), n in avc_sys.most_common(a.max):\n                print(f"    {n:4d}x allow {scon} {tcon}:{tcls} {{ {perms} }};")\n        if avc_app:\n            print("  [Untrusted app / dumpstate denials (usually benign)]")\n            for (scon, tcon, tcls, perms), n in avc_app.most_common(min(5, a.max)):\n                print(f"    {n:4d}x {scon} -> {tcon}:{tcls} {{{perms}}}")\n\n    # ── 5. HIGH: BINDER & HAL HEALTH ──────────────────────────────────────\n    if show_area("binder-hal"):\n        print(f"\\n{YEL}== [HIGH] Binder & HAL Health =={RST}")\n        any_bh = False\n        if dead_hals:\n            any_bh = True\n            print(f"  [Dead / N/A HALs ({len(dead_hals)})]")\n            for h in dead_hals[: a.max]:\n                print(f"    {h}")\n        if binder_fails:\n            any_bh = True\n            print("  [Binder Failed Transactions]")\n            for (fpid, tpid, ctx, ret), n in binder_fails.most_common(a.max):\n                fn = pid_map.get(fpid, "?")\n                tn = pid_map.get(tpid, "?")\n                rtxt = BINDER_ERR_NAMES.get(ret, f"err {ret}")\n                print(f"    {n:4d}x {fpid}({fn}) -> {tpid}({tn}) [{ctx}] {rtxt}")\n        if sum(area_counts["binder-hal"].values()):\n            any_bh = True\n            for lbl, _rx in LOG_AREAS["binder-hal"]:\n                cnt = area_counts["binder-hal"][lbl]\n                if cnt:\n                    print(f"  [{lbl}] {cnt} unique")\n                    for s in area_samples["binder-hal"][lbl][: a.max]:\n                        print(f"    {s}")\n        if not any_bh:\n            print(f"  {GRN}none{RST}")\n\n    # ── 6. HIGH: MEMORY / LMKD / AM_KILL ──────────────────────────────────\n    if show_area("memory-lmkd"):\n        print(f"\\n{YEL}== [HIGH] Memory Pressure / LMKD / am_kill =={RST}")\n        if not am_kills and not lmkd_kills and not am_low_mem:\n            print(f"  {GRN}none{RST}")\n        else:\n            if am_low_mem:\n                print(f"  am_low_memory events: {am_low_mem}")\n            if lmkd_kills:\n                print("  [LMKD Kills]")\n                for proc, n in lmkd_kills.most_common(a.max):\n                    print(f"    {n:3d}x {proc}")\n            if am_kills:\n                print(f"  [EventLog am_kill ({sum(am_kills.values())} total)]")\n                for (proc, reason), n in am_kills.most_common(a.max):\n                    print(f"    {n:3d}x {proc} — {reason[:70]}")\n\n    # ── 7. SUBSYSTEM AREAS ────────────────────────────────────────────────\n    for area_name in ("storage", "telephony", "connectivity", "audio-video", "drm", "thermal-power", "permissions"):\n        if not show_area(area_name):\n            continue\n        tot = sum(area_counts[area_name].values())\n        extra = (area_name == "storage" and bool(df_alerts)) or (area_name == "permissions" and bool(real_res_bugs)) or (area_name == "thermal-power" and bool(power_summary))\n        if not tot and not extra and a.area is None:\n            continue\n        col = YEL if area_name == "storage" else CYN\n        print(f"\\n{col}== {area_name.upper()} ({tot} unique matches) =={RST}")\n        if area_name == "storage" and df_alerts:\n            print("  [Partitions >= 85% full]")\n            for d in df_alerts:\n                print(f"    {d}")\n        if area_name == "permissions" and real_res_bugs:\n            print(f"  [Real 0x7f Resource NotFound ({len(real_res_bugs)})]")\n            for r in real_res_bugs:\n                print(f"    {r}")\n        if area_name == "thermal-power" and power_summary:\n            print("  [BatteryStats Summary]")\n            for ps in power_summary:\n                print(f"    {ps}")\n        for lbl, _rx in LOG_AREAS[area_name]:\n            cnt = area_counts[area_name][lbl]\n            if cnt:\n                print(f"  [{lbl}] {cnt} unique")\n                for s in area_samples[area_name][lbl][: a.max]:\n                    print(f"    {s}")\n\n    # ── 8. DIAGNOSTICS & TOP ERROR TAGS ───────────────────────────────────\n    if show_area("diagnostics"):\n        print(f"\\n{MAG}== [INFO] Diagnostics & Top Real Error Tags =={RST}")\n        if dumpstate_errs:\n            for k, n in dumpstate_errs.most_common():\n                print(f"  {n:3d}x {k}")\n        if dump_res_noise:\n            print(f"  Filtered dumpstate artifact: {dump_res_noise}x Invalid resource ID 0x00000003")\n        if slow_sections:\n            slow_sections.sort(reverse=True)\n            print("  [Slow dumpstate sections (>= 10s)]")\n            for dur, name in slow_sections[:6]:\n                print(f"    {dur:6.1f}s  {name}")\n        if error_tags:\n            print("  [Top Logcat E/F Tags (noise filtered)]")\n            for tag, n in error_tags.most_common(15):\n                print(f"    {n:5d}  {tag:30s} {error_tag_sample[tag][:90]}")\n\n    return 0\n\n\nif __name__ == "__main__":\n    raise SystemExit(main())\n',
     '--extract-nikgapps': '#!/usr/bin/env python3\n"""Download, verify, and convert the latest official crDroid NikGapps (Android 17)\ninto a Soong + Make vendor tree (vendor/nikgapps/) for baking into EROFS builds.\n\nUsage:\n    python3 tools/studio.py --extract-nikgapps <output_vendor_dir> [--cache-dir <dir>] [--zip <path>]\n"""\nfrom __future__ import annotations\n\nimport argparse\nimport hashlib\nimport html\nimport io\nimport os\nimport re\nimport shutil\nimport struct\nimport subprocess\nimport sys\nimport xml.etree.ElementTree as ET\nimport zipfile\nfrom pathlib import Path\n\nNIKGAPPS_RSS_URL = "https://sourceforge.net/projects/crdroid/rss?path=/gapps"\nNIKGAPPS_PREFIX = os.environ.get("NIKGAPPS_PREFIX", "NikGapps-crdroid-official-arm64-17-")\nNIKGAPPS_RE = re.compile(rf"({re.escape(NIKGAPPS_PREFIX)}\\d{{8}}\\.zip)$")\nUSER_AGENT = (\n    "Mozilla/5.0 (compatible; Google-Agent; "\n    "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"\n)\n\nPARTITION_COPY_OUT = {\n    "system": "$(TARGET_COPY_OUT_SYSTEM)",\n    "product": "$(TARGET_COPY_OUT_PRODUCT)",\n    "system_ext": "$(TARGET_COPY_OUT_SYSTEM_EXT)",\n    "vendor": "$(TARGET_COPY_OUT_VENDOR)",\n}\n\nPARTITION_SOONG_PROP = {\n    "product": "product_specific: true,",\n    "system_ext": "system_ext_specific: true,",\n    "vendor": "soc_specific: true,",\n    "system": "",\n}\n\nPARTITION_MAKE_OUT = {\n    "system": "$(TARGET_OUT)",\n    "product": "$(TARGET_OUT_PRODUCT)",\n    "system_ext": "$(TARGET_OUT_SYSTEM_EXT)",\n    "vendor": "$(TARGET_OUT_VENDOR)",\n}\n\nPARTITION_MAKE_FLAG = {\n    "product": "LOCAL_PRODUCT_MODULE := true",\n    "system_ext": "LOCAL_SYSTEM_EXT_MODULE := true",\n    "vendor": "LOCAL_VENDOR_MODULE := true",\n    "system": "",\n}\n\n\ndef hash_file(path: Path, algo: str = "sha256") -> str:\n    h = hashlib.new(algo)\n    with path.open("rb") as f:\n        for chunk in iter(lambda: f.read(1024 * 1024), b""):\n            h.update(chunk)\n    return h.hexdigest()\n\n\ndef resolve_latest_nikgapps(cache_dir: Path) -> tuple[str, str, str | None]:\n    """Return (filename, download_url, expected_md5) for the newest Android 17 NikGapps."""\n    try:\n        res = subprocess.run(\n            ["curl", "-fL", "-sS", "--max-time", "20", "-A", USER_AGENT, NIKGAPPS_RSS_URL],\n            capture_output=True,\n            text=True,\n            check=True,\n        )\n        root = ET.fromstring(res.stdout)\n        matches: list[tuple[str, str, str | None]] = []\n        for item in root.findall("./channel/item"):\n            title = (item.findtext("title") or "").strip()\n            m = NIKGAPPS_RE.search(os.path.basename(title))\n            if not m:\n                continue\n            fname = m.group(1)\n            link = (item.findtext("link") or "").strip() or (\n                f"https://sourceforge.net/projects/crdroid/files/gapps/{fname}/download"\n            )\n            md5_val: str | None = None\n            for elem in item.iter():\n                if elem.tag.endswith("}hash") and elem.attrib.get("algo", "").lower() == "md5":\n                    md5_val = (elem.text or "").strip().lower() or None\n            matches.append((fname, link, md5_val))\n        if matches:\n            matches.sort(key=lambda x: x[0])\n            return matches[-1]\n    except Exception as exc:\n        print(f"extract-nikgapps: RSS lookup failed ({exc}), checking local cache...", file=sys.stderr)\n\n    if cache_dir.is_dir():\n        cached = sorted(p for p in cache_dir.iterdir() if p.is_file() and NIKGAPPS_RE.match(p.name))\n        if cached:\n            latest = cached[-1]\n            print(f"extract-nikgapps: using cached fallback {latest.name}")\n            return latest.name, "", None\n    raise RuntimeError(f"Could not resolve latest {NIKGAPPS_PREFIX}*.zip from SourceForge or cache")\n\n\ndef download_nikgapps(dest: Path, url: str, expected_md5: str | None) -> None:\n    dest.parent.mkdir(parents=True, exist_ok=True)\n    if dest.is_file() and zipfile.is_zipfile(dest):\n        if not expected_md5 or hash_file(dest, "md5") == expected_md5:\n            print(f"extract-nikgapps: using cached {dest} (integrity OK)")\n            return\n        print(f"extract-nikgapps: cached {dest} md5 mismatch, re-downloading")\n        dest.unlink()\n\n    if not url:\n        raise RuntimeError(f"Missing download URL for {dest.name}")\n\n    tmp = dest.with_suffix(".zip.part")\n    print(f"extract-nikgapps: fetching {dest.name} from SourceForge...")\n    subprocess.run(\n        ["curl", "-fL", "-sS", "-A", USER_AGENT, "-o", str(tmp), url],\n        check=True,\n    )\n    if tmp.stat().st_size < 1_000_000:\n        page = tmp.read_text(errors="ignore")\n        m = re.search(\n            r\'(https://downloads\\.sourceforge\\.net/project/crdroid/gapps/\'\n            + re.escape(dest.name)\n            + r\'\\?ts=[^"\\\'\\s<>]+)\',\n            page,\n        )\n        if not m:\n            raise RuntimeError("SourceForge returned HTML without a direct download mirror URL")\n        dl_url = html.unescape(m.group(1))\n        subprocess.run(\n            ["curl", "-fL", "-sS", "-A", USER_AGENT, "-o", str(tmp), dl_url],\n            check=True,\n        )\n\n    if not zipfile.is_zipfile(tmp):\n        tmp.unlink(missing_ok=True)\n        raise RuntimeError(f"Downloaded {dest.name} is not a valid zip archive")\n    if expected_md5:\n        got_md5 = hash_file(tmp, "md5")\n        if got_md5 != expected_md5:\n            tmp.unlink(missing_ok=True)\n            raise RuntimeError(f"MD5 mismatch for {dest.name}: expected {expected_md5}, got {got_md5}")\n    tmp.replace(dest)\n    print(f"extract-nikgapps: downloaded & verified {dest} ({dest.stat().st_size // 1048576} MB)")\n\n\ndef sanitize_mod_name(raw: str) -> str:\n    return re.sub(r"[^A-Za-z0-9_]", "_", raw)\n\n\ndef resolve_target_path(entry: str, default_partition: str) -> tuple[str, str]:\n    rel = entry[3:].replace("___", "/")\n    first, _, rest = rel.partition("/")\n    if first in ("system", "product", "system_ext", "vendor"):\n        return first, rest\n    if first == "overlay":\n        return "product", rel\n    base = os.path.basename(rel)\n    if rel.startswith("etc/permissions/NikGapps-privapp-permissions-google"):\n        if base == "NikGapps-privapp-permissions-google.xml":\n            return "system", rel\n        if base == "NikGapps-privapp-permissions-google-p.xml":\n            return "product", rel\n        if base == "NikGapps-privapp-permissions-google-se.xml":\n            return "system_ext", rel\n    return default_partition, rel\n\n\ndef apk_needs_skip_preprocessed_checks(\n    apk_path: Path, is_priv: bool, zipalign_bin: str | None = None\n) -> bool:\n    if zipalign_bin:\n        if subprocess.run([zipalign_bin, "-c", "-p", "4", str(apk_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n            return True\n    with zipfile.ZipFile(apk_path) as azf:\n        if not zipalign_bin:\n            with apk_path.open("rb") as raw_f:\n                for info in azf.infolist():\n                    if info.compress_type != zipfile.ZIP_STORED:\n                        continue\n                    raw_f.seek(info.header_offset + 26)\n                    fn_len, ex_len = struct.unpack("<HH", raw_f.read(4))\n                    data_off = info.header_offset + 30 + fn_len + ex_len\n                    if data_off % (4096 if info.filename.endswith(".so") else 4) != 0:\n                        return True\n        for info in azf.infolist():\n            if info.filename.startswith("lib/") and info.filename.endswith(".so") and info.compress_type != zipfile.ZIP_STORED:\n                return True\n            if is_priv and info.filename.endswith(".dex") and info.compress_type != zipfile.ZIP_STORED:\n                return True\n    return False\n\n\ndef extract_and_generate(zip_path: Path, out_dir: Path) -> None:\n    zip_sha = hash_file(zip_path, "sha256")\n    stamp = out_dir / ".nikgapps_sha256"\n    core_mode = "core" if os.environ.get("NIKGAPPS_CORE_ONLY", "1") != "0" else "full"\n    gen_src = globals().get("_EMBEDDED_CODE")\n    gen_hash = (\n        hashlib.sha256(gen_src.encode("utf-8")).hexdigest()[:12]\n        if isinstance(gen_src, str)\n        else hash_file(Path(__file__), "sha256")[:12]\n    )\n    expected_stamp = f"{zip_sha}:{gen_hash}:{core_mode}"\n    if (\n        stamp.is_file()\n        and stamp.read_text().strip() == expected_stamp\n        and (out_dir / "Android.bp").is_file()\n        and (out_dir / "nikgapps.mk").is_file()\n    ):\n        print(f"extract-nikgapps: {out_dir} already up to date ({zip_path.name} / {zip_sha[:12]})")\n        return\n\n    if out_dir.exists():\n        shutil.rmtree(out_dir)\n    prop_dir = out_dir / "proprietary"\n    prop_dir.mkdir(parents=True, exist_ok=True)\n    host_za = out_dir.parent.parent / "out/host/linux-x86/bin/zipalign"\n    zipalign_bin = str(host_za) if host_za.is_file() else shutil.which("zipalign")\n\n    bp_blocks: list[str] = [\n        "// Auto-generated by tools/studio.py --extract-nikgapps from",\n        f"// {zip_path.name} (sha256: {zip_sha})",\n        "// Do not edit manually.",\n        "",\n        "soong_namespace {}",\n        "",\n    ]\n    packages: list[str] = []\n    copy_files: list[str] = []\n    mk_prebuilt_blocks: list[str] = ["LOCAL_PATH := $(call my-dir)", ""]\n    shared_libs: dict[tuple[str, str], dict[str, str]] = {}\n    used_mod_names: set[str] = set()\n\n    def unique_name(base: str) -> str:\n        name = sanitize_mod_name(base)\n        if name not in used_mod_names:\n            used_mod_names.add(name)\n            return name\n        i = 2\n        while f"{name}_{i}" in used_mod_names:\n            i += 1\n        final = f"{name}_{i}"\n        used_mod_names.add(final)\n        return final\n\n    with zipfile.ZipFile(zip_path) as zf:\n        core_only = os.environ.get("NIKGAPPS_CORE_ONLY", "1") != "0"\n        appset_prefix = "AppSet/Core/" if core_only else "AppSet/"\n        appsets = sorted(\n            n for n in zf.namelist() if n.startswith(appset_prefix) and n.endswith(".zip")\n        )\n        mode_lbl = "core-only" if core_only else "full"\n        print(f"extract-nikgapps: mode={mode_lbl} ({len(appsets)} AppSet zips)")\n        for appset in appsets:\n            with zipfile.ZipFile(io.BytesIO(zf.read(appset))) as iz:\n                default_part = "product"\n                overrides: list[str] = []\n                for name in iz.namelist():\n                    if name.endswith("installer.sh"):\n                        txt = iz.read(name).decode("utf-8", errors="ignore")\n                        pm = re.search(r\'default_partition="([^"]+)"\', txt)\n                        if pm:\n                            default_part = pm.group(1)\n                        rm = re.search(r\'remove_aosp_apps_from_rom="([^"]*)"\', txt, re.S)\n                        if rm:\n                            overrides = [x.strip() for x in rm.group(1).splitlines() if x.strip()]\n\n                overrides_attached = False\n                for entry in sorted(iz.namelist()):\n                    if not entry.startswith("___") or entry.endswith("/"):\n                        continue\n                    part, rel = resolve_target_path(entry, default_part)\n                    dest_rel = Path("proprietary") / part / rel\n                    dest_abs = out_dir / dest_rel\n                    dest_abs.parent.mkdir(parents=True, exist_ok=True)\n                    dest_abs.write_bytes(iz.read(entry))\n                    part_prop = PARTITION_SOONG_PROP[part]\n\n                    if rel.endswith(".apk") and (rel.startswith("priv-app/") or rel.startswith("app/")):\n                        is_priv = rel.startswith("priv-app/")\n                        apk_file = os.path.basename(rel)\n                        stem = os.path.splitext(apk_file)[0]\n                        mod_name = unique_name(stem)\n                        lines = [\n                            "android_app_import {",\n                            f\'    name: "{mod_name}",\',\n                            f\'    apk: "{dest_rel.as_posix()}",\',\n                            f\'    filename: "{apk_file}",\',\n                            "    presigned: true,",\n                            "    preprocessed: true,",\n                            "    dex_preopt: {",\n                            "        enabled: false,",\n                            "    },",\n                        ]\n                        if apk_needs_skip_preprocessed_checks(dest_abs, is_priv, zipalign_bin):\n                            lines.append("    skip_preprocessed_apk_checks: true,")\n                        if is_priv:\n                            lines.append("    privileged: true,")\n                        if part_prop:\n                            lines.append(f"    {part_prop}")\n                        if overrides and not overrides_attached:\n                            overrides_attached = True\n                            ov_str = ", ".join(f\'"{o}"\' for o in overrides)\n                            lines.append(f"    overrides: [{ov_str}],")\n                        lines.extend(["}", ""])\n                        bp_blocks.extend(lines)\n                        packages.append(mod_name)\n\n                    elif rel.endswith(".apk"):\n                        apk_file = os.path.basename(rel)\n                        stem = os.path.splitext(apk_file)[0]\n                        rel_dir = os.path.dirname(rel)\n                        mod_name = unique_name(f"NikGapps_prebuilt_{stem}")\n                        mk_out = PARTITION_MAKE_OUT[part]\n                        mk_flag = PARTITION_MAKE_FLAG[part]\n                        mk_prebuilt_blocks.extend([\n                            "include $(CLEAR_VARS)",\n                            f"LOCAL_MODULE := {mod_name}",\n                            "LOCAL_MODULE_CLASS := ETC",\n                            f"LOCAL_MODULE_PATH := {mk_out}/{rel_dir}",\n                            f"LOCAL_SRC_FILES := {dest_rel.as_posix()}",\n                            f"LOCAL_MODULE_STEM := {apk_file}",\n                        ])\n                        if mk_flag:\n                            mk_prebuilt_blocks.append(mk_flag)\n                        mk_prebuilt_blocks.extend(["include $(BUILD_PREBUILT)", ""])\n                        packages.append(mod_name)\n\n                    elif rel.endswith(".jar") and rel.startswith("framework/"):\n                        jar_file = os.path.basename(rel)\n                        stem = os.path.splitext(jar_file)[0]\n                        mod_name = stem if stem not in used_mod_names else unique_name(f"NikGapps_fw_{stem}")\n                        used_mod_names.add(mod_name)\n                        lines = [\n                            "dex_import {",\n                            f\'    name: "{mod_name}",\',\n                            f\'    jars: ["{dest_rel.as_posix()}"],\',\n                        ]\n                        if part_prop:\n                            lines.append(f"    {part_prop}")\n                        lines.extend(["}", ""])\n                        bp_blocks.extend(lines)\n                        packages.append(mod_name)\n\n                    elif rel.endswith(".so"):\n                        so_file = os.path.basename(rel)\n                        stem = os.path.splitext(so_file)[0]\n                        if stem in ("libjni_latinimegoogle",):\n                            continue\n                        is_64 = rel.startswith("lib64/") or rel.startswith("lib/arm64/")\n                        arch_key = "lib64" if is_64 else "lib32"\n                        shared_libs.setdefault((part, stem), {})[arch_key] = dest_rel.as_posix()\n\n                    else:\n                        copy_out = PARTITION_COPY_OUT[part]\n                        copy_files.append(f"vendor/nikgapps/{dest_rel.as_posix()}:{copy_out}/{rel}")\n\n    for (part, stem), arch_map in sorted(shared_libs.items()):\n        mod_name = unique_name(f"NikGapps_lib_{stem}")\n        part_prop = PARTITION_SOONG_PROP[part]\n        has_32 = "lib32" in arch_map\n        has_64 = "lib64" in arch_map\n        multilib_mode = "both" if (has_32 and has_64) else ("64" if has_64 else "32")\n        lines = [\n            "cc_prebuilt_library_shared {",\n            f\'    name: "{mod_name}",\',\n            f\'    stem: "{stem}",\',\n            f\'    compile_multilib: "{multilib_mode}",\',\n            "    check_elf_files: false,",\n            "    strip: {",\n            "        none: true,",\n            "    },",\n            "    multilib: {",\n        ]\n        if has_32:\n            lines.extend(["        lib32: {", f\'            srcs: ["{arch_map["lib32"]}"],\', "        },"])\n        if has_64:\n            lines.extend(["        lib64: {", f\'            srcs: ["{arch_map["lib64"]}"],\', "        },"])\n        lines.append("    },")\n        if part_prop:\n            lines.append(f"    {part_prop}")\n        lines.extend(["}", ""])\n        bp_blocks.extend(lines)\n        packages.append(mod_name)\n\n    (out_dir / "Android.bp").write_text("\\n".join(bp_blocks) + "\\n")\n    if len(mk_prebuilt_blocks) > 2:\n        (out_dir / "Android.mk").write_text("\\n".join(mk_prebuilt_blocks) + "\\n")\n\n    mk_lines = [\n        f"# Auto-generated by tools/studio.py --extract-nikgapps from {zip_path.name}",\n        "",\n        "PRODUCT_GMS_CLIENTID_BASE := android-google",\n        "",\n        "PRODUCT_PACKAGES += \\\\",\n    ]\n    for i, pkg in enumerate(packages):\n        suffix = " \\\\" if i < len(packages) - 1 else ""\n        mk_lines.append(f"    {pkg}{suffix}")\n    mk_lines.append("")\n    mk_lines.append("PRODUCT_COPY_FILES += \\\\")\n    for i, cf in enumerate(sorted(copy_files)):\n        suffix = " \\\\" if i < len(copy_files) - 1 else ""\n        mk_lines.append(f"    {cf}{suffix}")\n    mk_lines.append("")\n    (out_dir / "nikgapps.mk").write_text("\\n".join(mk_lines))\n\n    stamp.write_text(expected_stamp + "\\n")\n    print(\n        f"extract-nikgapps: generated {out_dir} from {zip_path.name} "\n        f"({len(packages)} Soong modules, {len(copy_files)} PRODUCT_COPY_FILES)"\n    )\n\n\ndef main() -> int:\n    ap = argparse.ArgumentParser()\n    ap.add_argument("out_dir", type=Path, help="Output directory (e.g. <src>/vendor/nikgapps)")\n    ap.add_argument(\n        "--cache-dir",\n        type=Path,\n        default=Path(os.environ.get("NIKGAPPS_CACHE_DIR", "/tmp/nikgapps-cache")),\n    )\n    ap.add_argument("--zip", type=Path, default=None, help="Use an existing local NikGapps zip")\n    args = ap.parse_args()\n\n    if args.zip:\n        zip_path = args.zip\n        if not zipfile.is_zipfile(zip_path):\n            raise RuntimeError(f"Not a valid zip archive: {zip_path}")\n    else:\n        fname, url, md5_val = resolve_latest_nikgapps(args.cache_dir)\n        zip_path = args.cache_dir / fname\n        download_nikgapps(zip_path, url, md5_val)\n\n    extract_and_generate(zip_path, args.out_dir)\n    return 0\n\n\nif __name__ == "__main__":\n    sys.exit(main())\n',
-    '--gh-fetch': '#!/usr/bin/env python3\n"""Fetch amogus_doha ROM releases from GitHub Releases and optionally one-click flash.\n\nUsage:\n  python3 tools/studio.py --gh-fetch [options]\n\nOptions:\n  --list              List all GitHub releases (tags, dates, variants, sizes) and exit\n  --tag TAG           Select a specific release tag (or \'latest\') without prompting\n  --variant V         Variant to download: debloat, vanilla, or all (default: prompt if multiple)\n  --out DIR           Base output directory (default: ./gcp-out)\n  --repo OWNER/REPO   GitHub repository (default: GH_REPO or ishwar-chandra/amogus_doha_custom_rom)\n  --flash             One-click flow: pick release -> download & verify -> tools/device.sh flash\n  --dry-run           Pass --dry-run to tools/device.sh flash\n  --sideload-only     Pass --sideload-only to tools/device.sh flash\n  --current-slot      Pass --current-slot to tools/device.sh flash\n  --yes               Pass --yes to tools/device.sh flash\n"""\nfrom __future__ import annotations\n\nimport argparse\nimport hashlib\nimport json\nimport os\nimport re\nimport shutil\nimport subprocess\nimport sys\nimport time\nimport urllib.error\nimport urllib.request\nfrom pathlib import Path\n\nsys.dont_write_bytecode = True\n\nROOT = Path(__file__).resolve().parent.parent\nDEFAULT_REPO = "ishwar-chandra/amogus_doha_custom_rom"\nUA = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"\n\nIS_TERMUX = bool(\n    os.environ.get("TERMUX_VERSION")\n    or os.environ.get("PREFIX", "").startswith("/data/data/com.termux")\n)\n\n_COLOR = (\n    os.environ.get("FORCE_COLOR", "").lower() in ("1", "true", "yes", "always")\n    or (sys.stdout.isatty() and not os.environ.get("NO_COLOR"))\n)\nRST = "\\033[0m" if _COLOR else ""\nBLD = "\\033[1m" if _COLOR else ""\nDIM = "\\033[2m" if _COLOR else ""\nRED = "\\033[1;31m" if _COLOR else ""\nYEL = "\\033[1;33m" if _COLOR else ""\nGRN = "\\033[1;32m" if _COLOR else ""\nCYN = "\\033[1;36m" if _COLOR else ""\nMAG = "\\033[1;35m" if _COLOR else ""\n\n\ndef fmt_bytes(n: int) -> str:\n    if n >= 1024 ** 3:\n        return f"{n / (1024 ** 3):.2f} GiB"\n    if n >= 1024 ** 2:\n        return f"{n / (1024 ** 2):.1f} MiB"\n    if n >= 1024:\n        return f"{n / 1024:.1f} KiB"\n    return f"{n} B"\n\n\ndef detect_repo(explicit: str | None) -> str:\n    if explicit:\n        return explicit\n    env_repo = os.environ.get("GH_REPO", "").strip()\n    if env_repo:\n        return env_repo\n    try:\n        url = subprocess.check_output(\n            ["git", "-C", str(ROOT), "remote", "get-url", "origin"],\n            stderr=subprocess.DEVNULL,\n            text=True,\n        ).strip()\n        m = re.search(r"github\\.com[:/]([^/]+/[^/.]+?)(?:\\.git)?$", url)\n        if m:\n            return m.group(1)\n    except Exception:\n        pass\n    return DEFAULT_REPO\n\n\ndef read_gh_token() -> str:\n    tok = os.environ.get("GH_TOKEN", "").strip()\n    if tok:\n        return tok\n    for cand in (os.environ.get("TOKEN_FILE", ""), str(Path.home() / ".config/crdroid-gh-token"), str(Path.home() / ".doha-gh-token")):\n        if not cand:\n            continue\n        tf = Path(cand)\n        if tf.is_file():\n            try:\n                return tf.read_text(encoding="utf-8").strip()\n            except OSError:\n                pass\n    return ""\n\n\ndef api_get_json(url: str, token: str = "") -> list | dict:\n    headers = {\n        "Accept": "application/vnd.github+json",\n        "User-Agent": UA,\n        "X-GitHub-Api-Version": "2022-11-28",\n    }\n    if token:\n        headers["Authorization"] = f"Bearer {token}"\n    req = urllib.request.Request(url, headers=headers)\n    try:\n        with urllib.request.urlopen(req, timeout=12) as resp:\n            return json.loads(resp.read().decode("utf-8"))\n    except urllib.error.HTTPError as exc:\n        body = exc.read().decode("utf-8", errors="replace")[:200]\n        raise RuntimeError(f"GitHub API HTTP {exc.code}: {body}") from exc\n    except urllib.error.URLError as exc:\n        raise RuntimeError(f"Network error contacting GitHub: {exc.reason}") from exc\n\n\ndef fetch_releases(repo: str, token: str = "") -> list[dict]:\n    releases: list[dict] = []\n    page = 1\n    while page <= 5:\n        url = f"https://api.github.com/repos/{repo}/releases?per_page=30&page={page}"\n        batch = api_get_json(url, token)\n        if not isinstance(batch, list) or not batch:\n            break\n        releases.extend(r for r in batch if not r.get("draft"))\n        if len(batch) < 30:\n            break\n        page += 1\n    return releases\n\n\ndef classify_zip(name: str) -> str:\n    low = name.lower()\n    if "vanilla" in low:\n        return "vanilla"\n    if "debloat" in low or "gapps" in low:\n        return "debloat"\n    return "standard"\n\n\ndef release_variants(rel: dict) -> list[str]:\n    zips = [a["name"] for a in rel.get("assets", []) if a["name"].endswith(".zip")]\n    seen: list[str] = []\n    for z in zips:\n        v = classify_zip(z)\n        if v not in seen:\n            seen.append(v)\n    return seen\n\n\ndef filter_assets_for_variant(assets: list[dict], variant: str) -> list[dict]:\n    if variant == "all":\n        return assets\n    zips = [a for a in assets if a["name"].endswith(".zip")]\n    matching_zips = [a for a in zips if classify_zip(a["name"]) == variant]\n    if not matching_zips:\n        return assets\n    stems = [a["name"][:-4] for a in matching_zips]\n    picked: list[dict] = []\n    for a in assets:\n        n = a["name"]\n        if any(n.startswith(st) for st in stems):\n            picked.append(a)\n        elif n in ("boot.img", "dtbo.img", "vbmeta.img", "recovery.img", "SHA256SUMS", "sha256sum.txt"):\n            picked.append(a)\n    return picked or assets\n\n\ndef local_release_ready(out_dir: Path) -> bool:\n    if not out_dir.is_dir():\n        return False\n    zips = list(out_dir.glob("*.zip"))\n    sums = list(out_dir.glob("*.sha256sum"))\n    return bool(zips and sums)\n\n\ndef local_variant_ready(out_dir: Path, variant: str) -> bool:\n    if not out_dir.is_dir():\n        return False\n    sums = sorted(out_dir.glob("*.sha256sum"))\n    if not sums:\n        return False\n    matched = []\n    for sf in sums:\n        if not variant or variant == "all":\n            matched.append(sf)\n        elif classify_zip(sf.name) == variant:\n            matched.append(sf)\n    if not matched and len(sums) == 1:\n        matched = sums\n    if not matched:\n        return False\n    for sf in matched:\n        entries = 0\n        for raw in sf.read_text(encoding="utf-8", errors="replace").splitlines():\n            parts = raw.strip().split()\n            if len(parts) < 2:\n                continue\n            fname = parts[-1].lstrip("*")\n            target = out_dir / fname\n            if not target.is_file() or target.stat().st_size == 0:\n                return False\n            entries += 1\n        if entries == 0:\n            return False\n    return True\n\n\ndef discover_local_releases(base_out: Path) -> list[dict]:\n    """Scan base_out for complete local builds so flashing works 100% offline."""\n    found: list[tuple[float, dict]] = []\n    if not base_out.is_dir():\n        return []\n    candidates: list[tuple[str, Path]] = []\n    if local_release_ready(base_out):\n        candidates.append((base_out.name, base_out))\n    for sub in sorted(base_out.iterdir()):\n        if sub.is_dir() and local_release_ready(sub):\n            candidates.append((sub.name, sub))\n    for tag, d in candidates:\n        files = [f for f in sorted(d.iterdir()) if f.is_file() and not f.name.endswith(".part")]\n        zips = [f for f in files if f.name.endswith(".zip")]\n        if not zips:\n            continue\n        newest_mtime = max(f.stat().st_mtime for f in zips)\n        date_str = time.strftime("%Y-%m-%d", time.localtime(newest_mtime))\n        assets = [{"name": f.name, "size": f.stat().st_size, "browser_download_url": ""} for f in files]\n        found.append((newest_mtime, {\n            "tag_name": tag,\n            "published_at": date_str,\n            "assets": assets,\n            "_local_only": True,\n            "_local_dir": str(d),\n        }))\n    found.sort(key=lambda x: x[0], reverse=True)\n    return [r for _, r in found]\n\n\ndef download_file(url: str, dest: Path, expected_size: int, token: str = "") -> None:\n    dest.parent.mkdir(parents=True, exist_ok=True)\n    if dest.is_file() and expected_size > 0 and dest.stat().st_size == expected_size:\n        print(f"  {GRN}✔{RST} {dest.name} {DIM}(already downloaded, {fmt_bytes(expected_size)}){RST}")\n        return\n\n    part = dest.with_name(dest.name + ".part")\n    resume_from = part.stat().st_size if part.is_file() else 0\n    if expected_size > 0 and resume_from > expected_size:\n        part.unlink(missing_ok=True)\n        resume_from = 0\n\n    headers = {"User-Agent": UA}\n    if token:\n        headers["Authorization"] = f"Bearer {token}"\n    if resume_from > 0:\n        headers["Range"] = f"bytes={resume_from}-"\n\n    req = urllib.request.Request(url, headers=headers)\n    with urllib.request.urlopen(req, timeout=60) as resp:\n        status = getattr(resp, "status", 200)\n        if resume_from > 0 and status != 206:\n            resume_from = 0\n        cl = resp.headers.get("Content-Length")\n        total = (resume_from + int(cl)) if cl and cl.isdigit() else expected_size\n        mode = "ab" if resume_from > 0 else "wb"\n        done = resume_from\n        t0 = time.monotonic()\n        last_draw = 0.0\n        with open(part, mode) as fh:\n            while True:\n                chunk = resp.read(256 * 1024)\n                if not chunk:\n                    break\n                fh.write(chunk)\n                done += len(chunk)\n                now = time.monotonic()\n                if now - last_draw >= 0.12 or (total and done >= total):\n                    last_draw = now\n                    elapsed = max(0.05, now - t0)\n                    speed = (done - resume_from) / elapsed\n                    if total and total > 0:\n                        pct = min(100.0, done * 100.0 / total)\n                        bar_w = 22\n                        filled = int(bar_w * pct / 100.0)\n                        bar = "▰" * filled + "▱" * (bar_w - filled)\n                        line = (\n                            f"\\r  {CYN}{bar}{RST} {BLD}{pct:5.1f}%{RST}  "\n                            f"{fmt_bytes(done)} / {fmt_bytes(total)}  "\n                            f"{DIM}({fmt_bytes(int(speed))}/s){RST}  {dest.name[:32]}"\n                        )\n                    else:\n                        line = f"\\r  {fmt_bytes(done)}  {DIM}({fmt_bytes(int(speed))}/s){RST}  {dest.name[:36]}"\n                    sys.stdout.write(line + "   ")\n                    sys.stdout.flush()\n        sys.stdout.write("\\r" + " " * 96 + "\\r")\n        sys.stdout.flush()\n\n    if expected_size > 0 and part.stat().st_size != expected_size:\n        raise RuntimeError(\n            f"Incomplete download for {dest.name}: got {part.stat().st_size} bytes, expected {expected_size}"\n        )\n    part.replace(dest)\n    print(f"  {GRN}✔{RST} {dest.name} {DIM}({fmt_bytes(dest.stat().st_size)}){RST}")\n\n\ndef sha256_file(path: Path) -> str:\n    h = hashlib.sha256()\n    with open(path, "rb") as fh:\n        while True:\n            buf = fh.read(1024 * 1024)\n            if not buf:\n                break\n            h.update(buf)\n    return h.hexdigest()\n\n\ndef verify_checksums(out_dir: Path) -> bool:\n    sum_files = sorted(out_dir.glob("*.sha256sum"))\n    if not sum_files:\n        print(f"  {YEL}▲{RST} No .sha256sum file in {out_dir}; skipped hash verification.")\n        return True\n    ok = True\n    checked = 0\n    for sf in sum_files:\n        for raw in sf.read_text(encoding="utf-8", errors="replace").splitlines():\n            line = raw.strip()\n            if not line:\n                continue\n            parts = line.split()\n            if len(parts) < 2:\n                continue\n            expected = parts[0].lower()\n            fname = parts[-1].lstrip("*")\n            target = out_dir / fname\n            if not target.is_file():\n                continue\n            actual = sha256_file(target)\n            checked += 1\n            if actual == expected:\n                print(f"  {GRN}✔{RST} SHA-256 OK: {fname}")\n            else:\n                print(f"  {RED}✖{RST} SHA-256 MISMATCH: {fname}")\n                print(f"      expected: {expected}")\n                print(f"      actual:   {actual}")\n                target.unlink(missing_ok=True)\n                ok = False\n    if checked == 0:\n        print(f"  {YEL}▲{RST} No downloaded files matched entries in .sha256sum.")\n    return ok\n\n\ndef print_releases_table(releases: list[dict], base_out: Path) -> None:\n    print(f"\\n{BLD}{CYN}GitHub Releases{RST}  {DIM}({len(releases)} available){RST}")\n    print(f"{DIM}{\'─\' * 78}{RST}")\n    print(f"  {BLD}{\'#\':>2}  {\'TAG\':<26} {\'DATE\':<12} {\'VARIANTS\':<18} {\'SIZE\':>10}  STATUS{RST}")\n    print(f"{DIM}{\'─\' * 78}{RST}")\n    for idx, rel in enumerate(releases, 1):\n        tag = rel.get("tag_name", "?")\n        pub = (rel.get("published_at") or rel.get("created_at") or "")[:10]\n        assets = rel.get("assets", [])\n        total_sz = sum(int(a.get("size", 0)) for a in assets)\n        vlist = release_variants(rel)\n        vstr = "/".join(vlist) if vlist else f"{len(assets)} files"\n        badge = f"{GRN}[LOCAL]{RST}" if local_release_ready(base_out / tag) else f"{DIM}remote{RST}"\n        latest = f" {MAG}★{RST}" if idx == 1 else ""\n        print(\n            f"  {BLD}{idx:>2}{RST}  {tag:<26} {pub:<12} {vstr:<18} {fmt_bytes(total_sz):>10}  {badge}{latest}"\n        )\n    print(f"{DIM}{\'─\' * 78}{RST}")\n\n\ndef main() -> int:\n    ap = argparse.ArgumentParser(description="Fetch amogus_doha releases from GitHub Releases")\n    ap.add_argument("--list", action="store_true", help="List all GitHub releases and exit")\n    ap.add_argument("--json", action="store_true", help="Output JSON (with --list)")\n    ap.add_argument("--tag", default="", help="Release tag to download (or \'latest\')")\n    ap.add_argument("--variant", choices=("debloat", "vanilla", "all"), default="", help="ROM variant to download")\n    ap.add_argument("--out", default=str(ROOT / "gcp-out"), help="Base output directory (default: ./gcp-out)")\n    ap.add_argument("--repo", default="", help="GitHub repo owner/name")\n    ap.add_argument("--flash", action="store_true", help="One-click download, verify, and flash via tools/device.sh")\n    ap.add_argument("--dry-run", action="store_true", help="Pass --dry-run to tools/device.sh flash")\n    ap.add_argument("--sideload-only", action="store_true", help="Pass --sideload-only to tools/device.sh flash")\n    ap.add_argument("--current-slot", action="store_true", help="Pass --current-slot to tools/device.sh flash")\n    ap.add_argument("--yes", action="store_true", help="Pass --yes to tools/device.sh flash")\n    ap.add_argument("--refresh", action="store_true", help="Always query GitHub even if local release files exist")\n    args = ap.parse_args()\n\n    if args.flash and IS_TERMUX:\n        print(f"{RED}✖ USB flashing is not supported in Termux.{RST}", file=sys.stderr)\n        print(\n            "  Android fastboot/ADB USB flashing requires a desktop OS (Linux, macOS, or Windows).\\n"\n            "  On Termux you can still browse or download releases without --flash:\\n"\n            "    python3 tools/studio.py --gh-fetch",\n            file=sys.stderr,\n        )\n        return 2\n\n    repo = detect_repo(args.repo or None)\n    token = read_gh_token()\n    base_out = Path(args.out).resolve()\n\n    # Fast-path: if a concrete --tag already exists locally with all files intact,\n    # skip querying GitHub Releases and skip re-downloading (unless --refresh).\n    if args.tag and args.tag.lower() != "latest" and not args.list and not args.refresh:\n        local_dir = base_out / args.tag\n        if local_variant_ready(local_dir, args.variant):\n            disp_local = ("./" + os.path.relpath(local_dir, ROOT)) if str(local_dir).startswith(str(ROOT)) else str(local_dir)\n            print(f"{GRN}✔{RST} Local build already present in {BLD}{disp_local}{RST} — skipping download.")\n            if args.flash:\n                device_sh = ROOT / "tools" / "device.sh"\n                if not device_sh.is_file():\n                    print(f"{RED}✖ Missing {device_sh}{RST}", file=sys.stderr)\n                    return 1\n                cmd = [str(device_sh), "flash", str(local_dir)]\n                if args.variant and args.variant != "all":\n                    cmd.extend(["--variant", args.variant])\n                if args.dry_run:\n                    cmd.append("--dry-run")\n                if args.sideload_only:\n                    cmd.append("--sideload-only")\n                if args.current_slot:\n                    cmd.append("--current-slot")\n                if args.yes:\n                    cmd.append("--yes")\n                print(f"\\n{CYN}▸{RST} Handing off to one-click flasher: {BLD}{\' \'.join(cmd)}{RST}\\n", flush=True)\n                return subprocess.call(cmd, cwd=str(ROOT))\n            print(f"\\n{CYN}▸{RST} Verifying local SHA-256 checksums...", flush=True)\n            if verify_checksums(local_dir):\n                print(f"\\n{GRN}✔ Local release {args.tag} verified in:{RST} {local_dir}")\n                return 0\n            print(f"{YEL}▲ Local checksum mismatch; falling back to GitHub download...{RST}", flush=True)\n\n    offline_mode = False\n    if not args.json:\n        print(f"{CYN}▸{RST} Querying GitHub Releases for {BLD}{repo}{RST}...", flush=True)\n    try:\n        releases = fetch_releases(repo, token)\n    except Exception as exc:\n        local_rels = discover_local_releases(base_out)\n        if local_rels:\n            offline_mode = True\n            releases = local_rels\n            if not args.json:\n                print(f"{YEL}▲ Offline / GitHub unreachable — using {len(local_rels)} local build(s) in {base_out}.{RST}", flush=True)\n        else:\n            print(f"{RED}✖ {exc}{RST}", file=sys.stderr)\n            return 1\n\n    # Merge any local-only build folders not listed on GitHub (e.g. VM-fetched or custom local builds)\n    if not offline_mode:\n        known_tags = {r.get("tag_name") for r in releases}\n        for lr in discover_local_releases(base_out):\n            if lr["tag_name"] not in known_tags:\n                releases.insert(0, lr)\n                known_tags.add(lr["tag_name"])\n\n    if not releases:\n        print(f"{YEL}▲ No published or local releases found for {repo}.{RST}", file=sys.stderr)\n        return 1\n\n    if args.list and args.json:\n        payload = []\n        for rel in releases:\n            tag = rel.get("tag_name", "?")\n            pub = (rel.get("published_at") or rel.get("created_at") or "")[:10]\n            assets = rel.get("assets", [])\n            loc_dir = Path(rel["_local_dir"]) if rel.get("_local_dir") else (base_out / tag)\n            payload.append({\n                "tag": tag,\n                "date": pub,\n                "variants": release_variants(rel),\n                "total_size": sum(int(a.get("size", 0)) for a in assets),\n                "size_str": fmt_bytes(sum(int(a.get("size", 0)) for a in assets)),\n                "local": bool(rel.get("_local_only")) or local_release_ready(loc_dir),\n                "offline": offline_mode,\n                "assets_count": len(assets),\n            })\n        print(json.dumps(payload))\n        return 0\n    print_releases_table(releases, base_out)\n    if args.list:\n        return 0\n\n    chosen: dict | None = None\n    if args.tag:\n        if args.tag.lower() == "latest":\n            chosen = releases[0]\n        else:\n            for r in releases:\n                if r.get("tag_name") == args.tag:\n                    chosen = r\n                    break\n            if chosen is None:\n                print(f"{RED}✖ Release tag not found: {args.tag}{RST}", file=sys.stderr)\n                return 1\n    else:\n        if not sys.stdin.isatty():\n            chosen = releases[0]\n            print(f"{DIM}Non-interactive stdin: defaulting to latest release {chosen[\'tag_name\']}{RST}")\n        else:\n            while chosen is None:\n                try:\n                    raw = input(f"\\n{BLD}Select release [1-{len(releases)}, default 1, q to quit]:{RST} ").strip()\n                except (KeyboardInterrupt, EOFError):\n                    print("\\nCancelled.")\n                    return 0\n                if raw.lower() in ("q", "quit", "exit"):\n                    return 0\n                if raw == "":\n                    chosen = releases[0]\n                elif raw.isdigit() and 1 <= int(raw) <= len(releases):\n                    chosen = releases[int(raw) - 1]\n                else:\n                    # Allow typing a tag name directly\n                    for r in releases:\n                        if r.get("tag_name") == raw:\n                            chosen = r\n                            break\n                    if chosen is None:\n                        print(f"{YEL}Invalid selection: {raw}{RST}")\n\n    tag = chosen["tag_name"]\n    assets = chosen.get("assets", [])\n    if not assets:\n        print(f"{RED}✖ Release {tag} has no downloadable assets.{RST}", file=sys.stderr)\n        return 1\n\n    variants = release_variants(chosen)\n    variant = args.variant\n    if not variant:\n        if len(variants) > 1 and sys.stdin.isatty():\n            print(f"\\n{BLD}Available variants in {tag}:{RST}")\n            opts = variants + ["all"]\n            for i, v in enumerate(opts, 1):\n                print(f"  [{i}] {v}")\n            try:\n                vraw = input(f"{BLD}Choose variant [1-{len(opts)}, default 1 ({opts[0]})]:{RST} ").strip()\n            except (KeyboardInterrupt, EOFError):\n                print("\\nCancelled.")\n                return 0\n            if vraw == "":\n                variant = opts[0]\n            elif vraw.isdigit() and 1 <= int(vraw) <= len(opts):\n                variant = opts[int(vraw) - 1]\n            elif vraw in opts:\n                variant = vraw\n            else:\n                variant = opts[0]\n        else:\n            variant = "all" if len(variants) <= 1 else variants[0]\n\n    to_fetch = filter_assets_for_variant(assets, variant)\n    out_dir = Path(chosen["_local_dir"]) if chosen.get("_local_dir") else (base_out / tag)\n    out_dir.mkdir(parents=True, exist_ok=True)\n\n    if (offline_mode or chosen.get("_local_only")) and local_variant_ready(out_dir, variant):\n        disp_out = ("./" + os.path.relpath(out_dir, ROOT)) if str(out_dir).startswith(str(ROOT)) else str(out_dir)\n        print(f"\\n{GRN}✔{RST} Using local build in {BLD}{disp_out}{RST} (offline — skipping download).", flush=True)\n        if not args.flash:\n            print(f"\\n{CYN}▸{RST} Verifying SHA-256 checksums...", flush=True)\n            if not verify_checksums(out_dir):\n                print(f"{RED}✖ Checksum verification failed.{RST}", file=sys.stderr)\n                return 1\n            print(f"\\n{GRN}✔ Local release {tag} verified in:{RST} {out_dir}")\n    else:\n        disp_out = ("./" + os.path.relpath(out_dir, ROOT)) if str(out_dir).startswith(str(ROOT)) else str(out_dir)\n        print(f"\\n{CYN}▸{RST} Downloading {BLD}{tag}{RST} ({variant}, {len(to_fetch)} file(s)) → {disp_out}", flush=True)\n        for a in to_fetch:\n            url = a.get("browser_download_url", "")\n            if not url:\n                continue\n            dest = out_dir / a["name"]\n            try:\n                download_file(url, dest, int(a.get("size", 0)), token)\n            except Exception as exc:\n                print(f"\\n{RED}✖ Download failed for {a[\'name\']}: {exc}{RST}", file=sys.stderr)\n                return 1\n\n        print(f"\\n{CYN}▸{RST} Verifying SHA-256 checksums...", flush=True)\n        if not verify_checksums(out_dir):\n            print(f"{RED}✖ Checksum verification failed; corrupted file(s) removed. Re-run to retry.{RST}", file=sys.stderr)\n            return 1\n\n        print(f"\\n{GRN}✔ Release {tag} ready in:{RST} {out_dir}")\n\n    if args.flash:\n        device_sh = ROOT / "tools" / "device.sh"\n        if not device_sh.is_file():\n            print(f"{RED}✖ Missing {device_sh}{RST}", file=sys.stderr)\n            return 1\n        cmd = [str(device_sh), "flash", str(out_dir)]\n        if variant and variant != "all":\n            cmd.extend(["--variant", variant])\n        if args.dry_run:\n            cmd.append("--dry-run")\n        if args.sideload_only:\n            cmd.append("--sideload-only")\n        if args.current_slot:\n            cmd.append("--current-slot")\n        if args.yes:\n            cmd.append("--yes")\n        print(f"\\n{CYN}▸{RST} Handing off to one-click flasher: {BLD}{\' \'.join(cmd)}{RST}\\n", flush=True)\n        return subprocess.call(cmd, cwd=str(ROOT))\n\n    return 0\n\n\nif __name__ == "__main__":\n    raise SystemExit(main())\n',
+    '--gh-fetch': '#!/usr/bin/env python3\n"""Fetch amogus_doha ROM releases from GitHub Releases and optionally one-click flash.\n\nUsage:\n  python3 tools/studio.py --gh-fetch [options]\n\nOptions:\n  --list              List all GitHub releases (tags, dates, variants, sizes) and exit\n  --tag TAG           Select a specific release tag (or \'latest\') without prompting\n  --variant V         Variant to download: debloat, vanilla, or all (default: prompt if multiple)\n  --out DIR           Base output directory (default: ./gcp-out)\n  --repo OWNER/REPO   GitHub repository (default: GH_REPO or ishwar-chandra/amogus_doha_custom_rom)\n  --flash             One-click flow: pick release -> download & verify -> tools/device.sh flash\n  --dry-run           Pass --dry-run to tools/device.sh flash\n  --sideload-only     Pass --sideload-only to tools/device.sh flash\n  --current-slot      Pass --current-slot to tools/device.sh flash\n  --yes               Pass --yes to tools/device.sh flash\n"""\nfrom __future__ import annotations\n\nimport argparse\nimport hashlib\nimport json\nimport os\nimport re\nimport shutil\nimport subprocess\nimport sys\nimport time\nimport urllib.error\nimport urllib.request\nfrom pathlib import Path\n\nsys.dont_write_bytecode = True\n\nROOT = Path(__file__).resolve().parent.parent\nDEFAULT_REPO = "ishwar-chandra/amogus_doha_custom_rom"\nUA = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"\n\nIS_TERMUX = bool(\n    os.environ.get("TERMUX_VERSION")\n    or os.environ.get("PREFIX", "").startswith("/data/data/com.termux")\n)\n\n_COLOR = (\n    os.environ.get("FORCE_COLOR", "").lower() in ("1", "true", "yes", "always")\n    or (sys.stdout.isatty() and not os.environ.get("NO_COLOR"))\n)\nRST = "\\033[0m" if _COLOR else ""\nBLD = "\\033[1m" if _COLOR else ""\nDIM = "\\033[2m" if _COLOR else ""\nRED = "\\033[1;31m" if _COLOR else ""\nYEL = "\\033[1;33m" if _COLOR else ""\nGRN = "\\033[1;32m" if _COLOR else ""\nCYN = "\\033[1;36m" if _COLOR else ""\nMAG = "\\033[1;35m" if _COLOR else ""\n\n\ndef fmt_bytes(n: int) -> str:\n    if n >= 1024 ** 3:\n        return f"{n / (1024 ** 3):.2f} GiB"\n    if n >= 1024 ** 2:\n        return f"{n / (1024 ** 2):.1f} MiB"\n    if n >= 1024:\n        return f"{n / 1024:.1f} KiB"\n    return f"{n} B"\n\n\ndef detect_repo(explicit: str | None) -> str:\n    if explicit:\n        return explicit\n    env_repo = os.environ.get("GH_REPO", "").strip()\n    if env_repo:\n        return env_repo\n    try:\n        url = subprocess.check_output(\n            ["git", "-C", str(ROOT), "remote", "get-url", "origin"],\n            stderr=subprocess.DEVNULL,\n            text=True,\n        ).strip()\n        m = re.search(r"github\\.com[:/]([^/]+/[^/.]+?)(?:\\.git)?$", url)\n        if m:\n            return m.group(1)\n    except Exception:\n        pass\n    return DEFAULT_REPO\n\n\ndef read_gh_token() -> str:\n    tok = os.environ.get("GH_TOKEN", "").strip()\n    if tok:\n        return tok\n    for cand in (os.environ.get("TOKEN_FILE", ""), str(Path.home() / ".config/crdroid-gh-token"), str(Path.home() / ".doha-gh-token")):\n        if not cand:\n            continue\n        tf = Path(cand)\n        if tf.is_file():\n            try:\n                return tf.read_text(encoding="utf-8").strip()\n            except OSError:\n                pass\n    return ""\n\n\ndef api_get_json(url: str, token: str = "") -> list | dict:\n    headers = {\n        "Accept": "application/vnd.github+json",\n        "User-Agent": UA,\n        "X-GitHub-Api-Version": "2022-11-28",\n    }\n    if token:\n        headers["Authorization"] = f"Bearer {token}"\n    req = urllib.request.Request(url, headers=headers)\n    try:\n        with urllib.request.urlopen(req, timeout=12) as resp:\n            return json.loads(resp.read().decode("utf-8"))\n    except urllib.error.HTTPError as exc:\n        body = exc.read().decode("utf-8", errors="replace")[:200]\n        raise RuntimeError(f"GitHub API HTTP {exc.code}: {body}") from exc\n    except urllib.error.URLError as exc:\n        raise RuntimeError(f"Network error contacting GitHub: {exc.reason}") from exc\n\n\ndef fetch_releases(repo: str, token: str = "") -> list[dict]:\n    releases: list[dict] = []\n    page = 1\n    while page <= 5:\n        url = f"https://api.github.com/repos/{repo}/releases?per_page=30&page={page}"\n        batch = api_get_json(url, token)\n        if not isinstance(batch, list) or not batch:\n            break\n        releases.extend(r for r in batch if not r.get("draft"))\n        if len(batch) < 30:\n            break\n        page += 1\n    return releases\n\n\ndef classify_zip(name: str) -> str:\n    low = name.lower()\n    if "vanilla" in low:\n        return "vanilla"\n    if "debloat" in low or "gapps" in low:\n        return "debloat"\n    return "standard"\n\n\ndef release_variants(rel: dict) -> list[str]:\n    zips = [a["name"] for a in rel.get("assets", []) if a["name"].endswith(".zip")]\n    seen: list[str] = []\n    for z in zips:\n        v = classify_zip(z)\n        if v not in seen:\n            seen.append(v)\n    return seen\n\n\ndef filter_assets_for_variant(assets: list[dict], variant: str) -> list[dict]:\n    if variant == "all":\n        return assets\n    zips = [a for a in assets if a["name"].endswith(".zip")]\n    matching_zips = [a for a in zips if classify_zip(a["name"]) == variant]\n    if not matching_zips:\n        return assets\n    stems = [a["name"][:-4] for a in matching_zips]\n    picked: list[dict] = []\n    for a in assets:\n        n = a["name"]\n        if any(n.startswith(st) for st in stems):\n            picked.append(a)\n        elif n in ("boot.img", "dtbo.img", "vbmeta.img", "recovery.img", "SHA256SUMS", "sha256sum.txt"):\n            picked.append(a)\n    return picked or assets\n\n\ndef local_release_ready(out_dir: Path) -> bool:\n    if not out_dir.is_dir():\n        return False\n    zips = list(out_dir.glob("*.zip"))\n    sums = list(out_dir.glob("*.sha256sum"))\n    return bool(zips and sums)\n\n\ndef local_variant_ready(out_dir: Path, variant: str) -> bool:\n    if not out_dir.is_dir():\n        return False\n    sums = sorted(out_dir.glob("*.sha256sum"))\n    if not sums:\n        return False\n    matched = []\n    for sf in sums:\n        if not variant or variant == "all":\n            matched.append(sf)\n        elif classify_zip(sf.name) == variant:\n            matched.append(sf)\n    if not matched and len(sums) == 1:\n        matched = sums\n    if not matched:\n        return False\n    for sf in matched:\n        entries = 0\n        for raw in sf.read_text(encoding="utf-8", errors="replace").splitlines():\n            parts = raw.strip().split()\n            if len(parts) < 2:\n                continue\n            fname = parts[-1].lstrip("*")\n            target = out_dir / fname\n            if not target.is_file() or target.stat().st_size == 0:\n                return False\n            entries += 1\n        if entries == 0:\n            return False\n    return True\n\n\ndef discover_local_releases(base_out: Path) -> list[dict]:\n    """Scan base_out for complete local builds so flashing works 100% offline."""\n    found: list[tuple[float, dict]] = []\n    if not base_out.is_dir():\n        return []\n    candidates: list[tuple[str, Path]] = []\n    if local_release_ready(base_out):\n        candidates.append((base_out.name, base_out))\n    for sub in sorted(base_out.iterdir()):\n        if sub.is_dir() and local_release_ready(sub):\n            candidates.append((sub.name, sub))\n    for tag, d in candidates:\n        files = [f for f in sorted(d.iterdir()) if f.is_file() and not f.name.endswith(".part")]\n        zips = [f for f in files if f.name.endswith(".zip")]\n        if not zips:\n            continue\n        newest_mtime = max(f.stat().st_mtime for f in zips)\n        date_str = time.strftime("%Y-%m-%d", time.localtime(newest_mtime))\n        assets = [{"name": f.name, "size": f.stat().st_size, "browser_download_url": ""} for f in files]\n        found.append((newest_mtime, {\n            "tag_name": tag,\n            "published_at": date_str,\n            "assets": assets,\n            "_local_only": True,\n            "_local_dir": str(d),\n        }))\n    found.sort(key=lambda x: x[0], reverse=True)\n    return [r for _, r in found]\n\n\ndef download_file(url: str, dest: Path, expected_size: int, token: str = "") -> None:\n    dest.parent.mkdir(parents=True, exist_ok=True)\n    if dest.is_file() and expected_size > 0 and dest.stat().st_size == expected_size:\n        print(f"  {GRN}✔{RST} {dest.name} {DIM}(already downloaded, {fmt_bytes(expected_size)}){RST}")\n        return\n\n    part = dest.with_name(dest.name + ".part")\n    resume_from = part.stat().st_size if part.is_file() else 0\n    if expected_size > 0 and resume_from > expected_size:\n        part.unlink(missing_ok=True)\n        resume_from = 0\n\n    headers = {"User-Agent": UA}\n    if token:\n        headers["Authorization"] = f"Bearer {token}"\n    if resume_from > 0:\n        headers["Range"] = f"bytes={resume_from}-"\n\n    req = urllib.request.Request(url, headers=headers)\n    with urllib.request.urlopen(req, timeout=60) as resp:\n        status = getattr(resp, "status", 200)\n        if resume_from > 0 and status != 206:\n            resume_from = 0\n        cl = resp.headers.get("Content-Length")\n        total = (resume_from + int(cl)) if cl and cl.isdigit() else expected_size\n        mode = "ab" if resume_from > 0 else "wb"\n        done = resume_from\n        t0 = time.monotonic()\n        last_draw = 0.0\n        with open(part, mode) as fh:\n            while True:\n                chunk = resp.read(256 * 1024)\n                if not chunk:\n                    break\n                fh.write(chunk)\n                done += len(chunk)\n                now = time.monotonic()\n                if now - last_draw >= 0.12 or (total and done >= total):\n                    last_draw = now\n                    elapsed = max(0.05, now - t0)\n                    speed = (done - resume_from) / elapsed\n                    if total and total > 0:\n                        pct = min(100.0, done * 100.0 / total)\n                        bar_w = 22\n                        filled = int(bar_w * pct / 100.0)\n                        bar = "▰" * filled + "▱" * (bar_w - filled)\n                        line = (\n                            f"\\r  {CYN}{bar}{RST} {BLD}{pct:5.1f}%{RST}  "\n                            f"{fmt_bytes(done)} / {fmt_bytes(total)}  "\n                            f"{DIM}({fmt_bytes(int(speed))}/s){RST}  {dest.name[:32]}"\n                        )\n                    else:\n                        line = f"\\r  {fmt_bytes(done)}  {DIM}({fmt_bytes(int(speed))}/s){RST}  {dest.name[:36]}"\n                    sys.stdout.write(line + "   ")\n                    sys.stdout.flush()\n        sys.stdout.write("\\r" + " " * 96 + "\\r")\n        sys.stdout.flush()\n\n    if expected_size > 0 and part.stat().st_size != expected_size:\n        raise RuntimeError(\n            f"Incomplete download for {dest.name}: got {part.stat().st_size} bytes, expected {expected_size}"\n        )\n    part.replace(dest)\n    print(f"  {GRN}✔{RST} {dest.name} {DIM}({fmt_bytes(dest.stat().st_size)}){RST}")\n\n\ndef sha256_file(path: Path) -> str:\n    h = hashlib.sha256()\n    with open(path, "rb") as fh:\n        while True:\n            buf = fh.read(1024 * 1024)\n            if not buf:\n                break\n            h.update(buf)\n    return h.hexdigest()\n\n\ndef verify_checksums(out_dir: Path) -> bool:\n    sum_files = sorted(out_dir.glob("*.sha256sum"))\n    if not sum_files:\n        print(f"  {YEL}▲{RST} No .sha256sum file in {out_dir}; skipped hash verification.")\n        return True\n    ok = True\n    checked = 0\n    for sf in sum_files:\n        for raw in sf.read_text(encoding="utf-8", errors="replace").splitlines():\n            line = raw.strip()\n            if not line:\n                continue\n            parts = line.split()\n            if len(parts) < 2:\n                continue\n            expected = parts[0].lower()\n            fname = parts[-1].lstrip("*")\n            target = out_dir / fname\n            if not target.is_file():\n                continue\n            actual = sha256_file(target)\n            checked += 1\n            if actual == expected:\n                print(f"  {GRN}✔{RST} SHA-256 OK: {fname}")\n            else:\n                print(f"  {RED}✖{RST} SHA-256 MISMATCH: {fname}")\n                print(f"      expected: {expected}")\n                print(f"      actual:   {actual}")\n                target.unlink(missing_ok=True)\n                ok = False\n    if checked == 0:\n        print(f"  {YEL}▲{RST} No downloaded files matched entries in .sha256sum.")\n    return ok\n\n\ndef print_releases_table(releases: list[dict], base_out: Path) -> None:\n    print(f"\\n{BLD}{CYN}GitHub Releases{RST}  {DIM}({len(releases)} available){RST}")\n    print(f"{DIM}{\'─\' * 78}{RST}")\n    print(f"  {BLD}{\'#\':>2}  {\'TAG\':<26} {\'DATE\':<12} {\'VARIANTS\':<18} {\'SIZE\':>10}  STATUS{RST}")\n    print(f"{DIM}{\'─\' * 78}{RST}")\n    for idx, rel in enumerate(releases, 1):\n        tag = rel.get("tag_name", "?")\n        pub = (rel.get("published_at") or rel.get("created_at") or "")[:10]\n        assets = rel.get("assets", [])\n        total_sz = sum(int(a.get("size", 0)) for a in assets)\n        vlist = release_variants(rel)\n        vstr = "/".join(vlist) if vlist else f"{len(assets)} files"\n        badge = f"{GRN}[LOCAL]{RST}" if local_release_ready(base_out / tag) else f"{DIM}remote{RST}"\n        latest = f" {MAG}★{RST}" if idx == 1 else ""\n        print(\n            f"  {BLD}{idx:>2}{RST}  {tag:<26} {pub:<12} {vstr:<18} {fmt_bytes(total_sz):>10}  {badge}{latest}"\n        )\n    print(f"{DIM}{\'─\' * 78}{RST}")\n\n\ndef main() -> int:\n    ap = argparse.ArgumentParser(description="Fetch amogus_doha releases from GitHub Releases")\n    ap.add_argument("--list", action="store_true", help="List all GitHub releases and exit")\n    ap.add_argument("--json", action="store_true", help="Output JSON (with --list)")\n    ap.add_argument("--tag", default="", help="Release tag to download (or \'latest\')")\n    ap.add_argument("--variant", choices=("debloat", "vanilla", "all"), default="", help="ROM variant to download")\n    ap.add_argument("--out", default=str(ROOT / "gcp-out"), help="Base output directory (default: ./gcp-out)")\n    ap.add_argument("--repo", default="", help="GitHub repo owner/name")\n    ap.add_argument("--flash", action="store_true", help="One-click download, verify, and flash via tools/device.sh")\n    ap.add_argument("--dry-run", action="store_true", help="Pass --dry-run to tools/device.sh flash")\n    ap.add_argument("--sideload-only", action="store_true", help="Pass --sideload-only to tools/device.sh flash")\n    ap.add_argument("--current-slot", action="store_true", help="Pass --current-slot to tools/device.sh flash")\n    ap.add_argument("--yes", action="store_true", help="Pass --yes to tools/device.sh flash")\n    ap.add_argument("--refresh", action="store_true", help="Always query GitHub even if local release files exist")\n    args = ap.parse_args()\n\n    if args.flash and IS_TERMUX:\n        print(f"{RED}✖ USB flashing is not supported in Termux.{RST}", file=sys.stderr)\n        print(\n            "  Android fastboot/ADB USB flashing requires a desktop OS (Linux, macOS, or Windows).\\n"\n            "  On Termux you can still browse or download releases without --flash:\\n"\n            "    python3 tools/studio.py --gh-fetch",\n            file=sys.stderr,\n        )\n        return 2\n\n    repo = detect_repo(args.repo or None)\n    token = read_gh_token()\n    base_out = Path(args.out).resolve()\n\n    # Fast-path: if a concrete --tag already exists locally with all files intact,\n    # skip querying GitHub Releases and skip re-downloading (unless --refresh).\n    if args.tag and args.tag.lower() != "latest" and not args.list and not args.refresh:\n        local_dir = base_out / args.tag\n        if local_variant_ready(local_dir, args.variant):\n            disp_local = ("./" + os.path.relpath(local_dir, ROOT)) if str(local_dir).startswith(str(ROOT)) else str(local_dir)\n            print(f"{GRN}✔{RST} Local build already present in {BLD}{disp_local}{RST} — skipping download.")\n            if args.flash:\n                device_sh = ROOT / "tools" / "device.sh"\n                if not device_sh.is_file():\n                    print(f"{RED}✖ Missing {device_sh}{RST}", file=sys.stderr)\n                    return 1\n                cmd = [str(device_sh), "flash", str(local_dir)]\n                if args.variant and args.variant != "all":\n                    cmd.extend(["--variant", args.variant])\n                if args.dry_run:\n                    cmd.append("--dry-run")\n                if args.sideload_only:\n                    cmd.append("--sideload-only")\n                if args.current_slot:\n                    cmd.append("--current-slot")\n                if args.yes:\n                    cmd.append("--yes")\n                print(f"\\n{CYN}▸{RST} Handing off to one-click flasher: {BLD}{\' \'.join(cmd)}{RST}\\n", flush=True)\n                return subprocess.call(cmd, cwd=str(ROOT))\n            print(f"\\n{CYN}▸{RST} Verifying local SHA-256 checksums...", flush=True)\n            if verify_checksums(local_dir):\n                print(f"\\n{GRN}✔ Local release {args.tag} verified in:{RST} {local_dir}")\n                return 0\n            print(f"{YEL}▲ Local checksum mismatch; falling back to GitHub download...{RST}", flush=True)\n\n    offline_mode = False\n    if not args.json:\n        print(f"{CYN}▸{RST} Querying GitHub Releases for {BLD}{repo}{RST}...", flush=True)\n    try:\n        releases = fetch_releases(repo, token)\n    except Exception as exc:\n        local_rels = discover_local_releases(base_out)\n        if local_rels:\n            offline_mode = True\n            releases = local_rels\n            if not args.json:\n                print(f"{YEL}▲ Offline / GitHub unreachable — using {len(local_rels)} local build(s) in {base_out}.{RST}", flush=True)\n        else:\n            print(f"{RED}✖ {exc}{RST}", file=sys.stderr)\n            return 1\n\n    # Merge any local-only build folders not listed on GitHub (e.g. VM-fetched or custom local builds)\n    if not offline_mode:\n        known_tags = {r.get("tag_name") for r in releases}\n        for lr in discover_local_releases(base_out):\n            if lr["tag_name"] not in known_tags:\n                releases.insert(0, lr)\n                known_tags.add(lr["tag_name"])\n\n    if not releases:\n        print(f"{YEL}▲ No published or local releases found for {repo}.{RST}", file=sys.stderr)\n        return 1\n\n    if args.list and args.json:\n        payload = []\n        for rel in releases:\n            tag = rel.get("tag_name", "?")\n            pub = (rel.get("published_at") or rel.get("created_at") or "")[:10]\n            assets = rel.get("assets", [])\n            loc_dir = Path(rel["_local_dir"]) if rel.get("_local_dir") else (base_out / tag)\n            payload.append({\n                "tag": tag,\n                "date": pub,\n                "variants": release_variants(rel),\n                "total_size": sum(int(a.get("size", 0)) for a in assets),\n                "size_str": fmt_bytes(sum(int(a.get("size", 0)) for a in assets)),\n                "local": bool(rel.get("_local_only")) or local_release_ready(loc_dir),\n                "offline": offline_mode,\n                "assets_count": len(assets),\n                "prerelease": bool(rel.get("prerelease")),\n            })\n        print(json.dumps(payload))\n        return 0\n    print_releases_table(releases, base_out)\n    if args.list:\n        return 0\n\n    chosen: dict | None = None\n    if args.tag:\n        if args.tag.lower() == "latest":\n            chosen = releases[0]\n        else:\n            for r in releases:\n                if r.get("tag_name") == args.tag:\n                    chosen = r\n                    break\n            if chosen is None:\n                print(f"{RED}✖ Release tag not found: {args.tag}{RST}", file=sys.stderr)\n                return 1\n    else:\n        if not sys.stdin.isatty():\n            chosen = releases[0]\n            print(f"{DIM}Non-interactive stdin: defaulting to latest release {chosen[\'tag_name\']}{RST}")\n        else:\n            while chosen is None:\n                try:\n                    raw = input(f"\\n{BLD}Select release [1-{len(releases)}, default 1, q to quit]:{RST} ").strip()\n                except (KeyboardInterrupt, EOFError):\n                    print("\\nCancelled.")\n                    return 0\n                if raw.lower() in ("q", "quit", "exit"):\n                    return 0\n                if raw == "":\n                    chosen = releases[0]\n                elif raw.isdigit() and 1 <= int(raw) <= len(releases):\n                    chosen = releases[int(raw) - 1]\n                else:\n                    # Allow typing a tag name directly\n                    for r in releases:\n                        if r.get("tag_name") == raw:\n                            chosen = r\n                            break\n                    if chosen is None:\n                        print(f"{YEL}Invalid selection: {raw}{RST}")\n\n    tag = chosen["tag_name"]\n    assets = chosen.get("assets", [])\n    if not assets:\n        print(f"{RED}✖ Release {tag} has no downloadable assets.{RST}", file=sys.stderr)\n        return 1\n\n    variants = release_variants(chosen)\n    variant = args.variant\n    if not variant:\n        if len(variants) > 1 and sys.stdin.isatty():\n            print(f"\\n{BLD}Available variants in {tag}:{RST}")\n            opts = variants + ["all"]\n            for i, v in enumerate(opts, 1):\n                print(f"  [{i}] {v}")\n            try:\n                vraw = input(f"{BLD}Choose variant [1-{len(opts)}, default 1 ({opts[0]})]:{RST} ").strip()\n            except (KeyboardInterrupt, EOFError):\n                print("\\nCancelled.")\n                return 0\n            if vraw == "":\n                variant = opts[0]\n            elif vraw.isdigit() and 1 <= int(vraw) <= len(opts):\n                variant = opts[int(vraw) - 1]\n            elif vraw in opts:\n                variant = vraw\n            else:\n                variant = opts[0]\n        else:\n            variant = "all" if len(variants) <= 1 else variants[0]\n\n    to_fetch = filter_assets_for_variant(assets, variant)\n    out_dir = Path(chosen["_local_dir"]) if chosen.get("_local_dir") else (base_out / tag)\n    out_dir.mkdir(parents=True, exist_ok=True)\n\n    if (offline_mode or chosen.get("_local_only")) and local_variant_ready(out_dir, variant):\n        disp_out = ("./" + os.path.relpath(out_dir, ROOT)) if str(out_dir).startswith(str(ROOT)) else str(out_dir)\n        print(f"\\n{GRN}✔{RST} Using local build in {BLD}{disp_out}{RST} (offline — skipping download).", flush=True)\n        if not args.flash:\n            print(f"\\n{CYN}▸{RST} Verifying SHA-256 checksums...", flush=True)\n            if not verify_checksums(out_dir):\n                print(f"{RED}✖ Checksum verification failed.{RST}", file=sys.stderr)\n                return 1\n            print(f"\\n{GRN}✔ Local release {tag} verified in:{RST} {out_dir}")\n    else:\n        disp_out = ("./" + os.path.relpath(out_dir, ROOT)) if str(out_dir).startswith(str(ROOT)) else str(out_dir)\n        print(f"\\n{CYN}▸{RST} Downloading {BLD}{tag}{RST} ({variant}, {len(to_fetch)} file(s)) → {disp_out}", flush=True)\n        for a in to_fetch:\n            url = a.get("browser_download_url", "")\n            if not url:\n                continue\n            dest = out_dir / a["name"]\n            try:\n                download_file(url, dest, int(a.get("size", 0)), token)\n            except Exception as exc:\n                print(f"\\n{RED}✖ Download failed for {a[\'name\']}: {exc}{RST}", file=sys.stderr)\n                return 1\n\n        print(f"\\n{CYN}▸{RST} Verifying SHA-256 checksums...", flush=True)\n        if not verify_checksums(out_dir):\n            print(f"{RED}✖ Checksum verification failed; corrupted file(s) removed. Re-run to retry.{RST}", file=sys.stderr)\n            return 1\n\n        print(f"\\n{GRN}✔ Release {tag} ready in:{RST} {out_dir}")\n\n    if args.flash:\n        device_sh = ROOT / "tools" / "device.sh"\n        if not device_sh.is_file():\n            print(f"{RED}✖ Missing {device_sh}{RST}", file=sys.stderr)\n            return 1\n        cmd = [str(device_sh), "flash", str(out_dir)]\n        if variant and variant != "all":\n            cmd.extend(["--variant", variant])\n        if args.dry_run:\n            cmd.append("--dry-run")\n        if args.sideload_only:\n            cmd.append("--sideload-only")\n        if args.current_slot:\n            cmd.append("--current-slot")\n        if args.yes:\n            cmd.append("--yes")\n        print(f"\\n{CYN}▸{RST} Handing off to one-click flasher: {BLD}{\' \'.join(cmd)}{RST}\\n", flush=True)\n        return subprocess.call(cmd, cwd=str(ROOT))\n\n    return 0\n\n\nif __name__ == "__main__":\n    raise SystemExit(main())\n',
     '--stock-fw': '#!/usr/bin/env python3\n"""Auto-detect Motorola Moto G8 Plus (doha) country/carrier, fetch stock firmware from Lolinet,\nand optionally perform a full fresh fastboot flash (flashfile.xml) + chain into crDroid EROFS.\n\nUsage:\n  python3 tools/studio.py --stock-fw [options]\n\nOptions:\n  --list-channels     List all official Lolinet carrier channels for doha and exit\n  --channel CH        Override auto-detected carrier channel (e.g. RETIN, RETBR, RETEU)\n  --list              List available stock firmware zips in the selected channel and exit\n  --download-only     Download the stock firmware zip without flashing\n  --dry-run           Parse flashfile.xml and print fastboot commands without flashing\n  --out DIR           Base download directory (default: ./stock-firmware)\n  --no-chain          Do not prompt to flash crDroid EROFS after stock flash completes\n"""\nfrom __future__ import annotations\n\nimport argparse\nimport hashlib\nimport html\nimport os\nimport re\nimport shutil\nimport subprocess\nimport sys\nimport time\nimport urllib.error\nimport urllib.parse\nimport urllib.request\nimport xml.etree.ElementTree as ET\nimport zipfile\nfrom pathlib import Path\n\nsys.dont_write_bytecode = True\n\nROOT = Path(__file__).resolve().parent.parent\nLOLINET_BASE = "https://mirrors-obs-2.lolinet.com/firmware/lenomola/2019/doha/official/"\nUA = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"\n\nIS_TERMUX = bool(\n    os.environ.get("TERMUX_VERSION")\n    or os.environ.get("PREFIX", "").startswith("/data/data/com.termux")\n)\n\n_COLOR = (\n    os.environ.get("FORCE_COLOR", "").lower() in ("1", "true", "yes", "always")\n    or (sys.stdout.isatty() and not os.environ.get("NO_COLOR"))\n)\nRST = "\\033[0m" if _COLOR else ""\nBLD = "\\033[1m" if _COLOR else ""\nDIM = "\\033[2m" if _COLOR else ""\nRED = "\\033[1;31m" if _COLOR else ""\nYEL = "\\033[1;33m" if _COLOR else ""\nGRN = "\\033[1;32m" if _COLOR else ""\nCYN = "\\033[1;36m" if _COLOR else ""\nMAG = "\\033[1;35m" if _COLOR else ""\n\nCARRIER_REGIONS = {\n    "RETIN": "India (Retail)",\n    "RETBR": "Brazil (Retail)",\n    "RETEU": "Europe (Retail)",\n    "RETEU_RS": "Europe / Serbia (Retail)",\n    "RETGB": "United Kingdom (Retail)",\n    "RETLA": "Latin America (Retail)",\n    "RETAR": "Argentina (Retail)",\n    "RETAPAC": "Asia-Pacific (Retail)",\n    "RETMEA": "Middle East & Africa (Retail)",\n    "RETRU": "Russia (Retail)",\n    "RETAIL": "Global (Retail)",\n    "AMXBR": "Brazil (Claro / AMX)",\n    "AMXCL": "Chile (Claro / AMX)",\n    "AMXLA": "Latin America (Claro / AMX)",\n    "AMXMX": "Mexico (Telcel / AMX)",\n    "AMXPE": "Peru (Claro / AMX)",\n    "ATTMX": "Mexico (AT&T)",\n    "EEGB": "United Kingdom (EE)",\n    "OPENCL": "Chile (Open)",\n    "OPENLA": "Latin America (Open)",\n    "OPENMX": "Mexico (Open)",\n    "ORAEU": "Europe (Orange)",\n    "PLUSPL": "Poland (Plus)",\n    "TEFBR": "Brazil (Vivo / Telefónica)",\n    "TEFMX": "Mexico (Movistar / Telefónica)",\n    "TIGCA": "Central America (Tigo)",\n    "TIMBR": "Brazil (TIM)",\n    "WINDIT": "Italy (WindTre)",\n}\n\n\ndef fmt_bytes(n: int) -> str:\n    if n >= 1024 ** 3:\n        return f"{n / (1024 ** 3):.2f} GiB"\n    if n >= 1024 ** 2:\n        return f"{n / (1024 ** 2):.1f} MiB"\n    if n >= 1024:\n        return f"{n / 1024:.1f} KiB"\n    return f"{n} B"\n\n\ndef run_capture(cmd: list[str], timeout: int = 8) -> tuple[int, str, str]:\n    try:\n        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)\n        return p.returncode, p.stdout.strip(), p.stderr.strip()\n    except Exception as exc:\n        return 1, "", str(exc)\n\n\ndef detect_connected_device() -> dict[str, str]:\n    """Probe ADB or Fastboot for device codename, SKU, and carrier channel."""\n    info: dict[str, str] = {"mode": "", "product": "", "sku": "", "carrier": "", "model": ""}\n\n    if shutil.which("adb"):\n        rc, out, _ = run_capture(["adb", "devices"])\n        if rc == 0:\n            lines = [ln for ln in out.splitlines()[1:] if ln.strip() and "\\tdevice" in ln or "\\trecovery" in ln]\n            if lines:\n                info["mode"] = "adb"\n                props = {\n                    "product": ["ro.product.device", "ro.boot.device", "ro.build.product"],\n                    "sku": ["ro.boot.hardware.sku"],\n                    "carrier": ["ro.carrier", "ro.boot.carrier"],\n                    "model": ["ro.product.model"],\n                }\n                for key, names in props.items():\n                    for prop in names:\n                        r2, val, _ = run_capture(["adb", "shell", "getprop", prop], timeout=5)\n                        if r2 == 0 and val:\n                            info[key] = val.strip()\n                            break\n                return info\n\n    if shutil.which("fastboot"):\n        rc, out, _ = run_capture(["fastboot", "devices"])\n        if rc == 0 and out.strip():\n            info["mode"] = "fastboot"\n            for key, var in (("product", "product"), ("sku", "sku"), ("carrier", "ro.carrier")):\n                r2, o2, e2 = run_capture(["fastboot", "getvar", var], timeout=6)\n                combined = o2 + "\\n" + e2\n                m = re.search(rf"{re.escape(var)}:\\s*(\\S+)", combined, re.I)\n                if m:\n                    info[key] = m.group(1).strip()\n            return info\n\n    return info\n\n\ndef fetch_html_links(url: str) -> list[str]:\n    req = urllib.request.Request(url, headers={"User-Agent": UA})\n    try:\n        with urllib.request.urlopen(req, timeout=25) as resp:\n            body = resp.read().decode("utf-8", errors="replace")\n    except urllib.error.HTTPError as exc:\n        raise RuntimeError(f"Lolinet HTTP {exc.code} for {url}") from exc\n    except urllib.error.URLError as exc:\n        raise RuntimeError(f"Network error contacting Lolinet: {exc.reason}") from exc\n\n    base_path = urllib.parse.urlparse(url).path\n    if not base_path.endswith("/"):\n        base_path += "/"\n    hrefs = re.findall(r\'href="([^"]+)"\', body, re.I)\n    cleaned: list[str] = []\n    for h in hrefs:\n        h = html.unescape(h)\n        if h.startswith(("?", "#", "http://", "https://", "//")) or h in ("..", "../", ".", "./"):\n            continue\n        if h.startswith("/"):\n            if h.startswith(base_path) and len(h) > len(base_path):\n                rel = h[len(base_path):]\n                if "/" not in rel.rstrip("/"):\n                    cleaned.append(rel)\n            continue\n        cleaned.append(h)\n    return cleaned\n\n\ndef fetch_channels() -> list[str]:\n    links = fetch_html_links(LOLINET_BASE)\n    chans = sorted({h.rstrip("/") for h in links if h.endswith("/")})\n    return chans\n\n\ndef fetch_channel_zips(channel: str) -> list[str]:\n    url = urllib.parse.urljoin(LOLINET_BASE, f"{channel}/")\n    links = fetch_html_links(url)\n    zips = [urllib.parse.unquote(h) for h in links if h.lower().endswith(".zip")]\n\n    # Sort Android 10 (QPIS30 / _10_) ahead of Android 9 (PPIS29 / _9.0_), newest revision first\n    def _sort_key(name: str):\n        ver = 10 if ("_10_" in name or "QPIS" in name.upper()) else (9 if ("_9.0_" in name or "PPIS" in name.upper()) else 0)\n        nums = [int(x) for x in re.findall(r"\\d+", name)]\n        return (ver, nums, name)\n\n    return sorted(set(zips), key=_sort_key, reverse=True)\n\n\ndef parse_zip_meta(name: str) -> tuple[str, str]:\n    android = "Android 10" if ("_10_" in name or "QPIS" in name.upper()) else ("Android 9" if ("_9.0_" in name or "PPIS" in name.upper()) else "Stock")\n    m = re.search(r"((?:Q|P)[A-Z0-9]+\\.\\d+-[A-Z0-9-]+)", name)\n    build_id = m.group(1) if m else name[:32]\n    return android, build_id\n\n\ndef download_file(url: str, dest: Path) -> None:\n    dest.parent.mkdir(parents=True, exist_ok=True)\n    # Probe remote size via HEAD first so we can skip already-complete files\n    remote_size = 0\n    try:\n        hreq = urllib.request.Request(url, method="HEAD", headers={"User-Agent": UA})\n        with urllib.request.urlopen(hreq, timeout=20) as hresp:\n            cl = hresp.headers.get("Content-Length")\n            if cl and cl.isdigit():\n                remote_size = int(cl)\n    except Exception:\n        pass\n\n    if dest.is_file() and remote_size > 0 and dest.stat().st_size == remote_size:\n        print(f"  {GRN}✔{RST} {dest.name} {DIM}(already downloaded, {fmt_bytes(remote_size)}){RST}")\n        return\n\n    part = dest.with_name(dest.name + ".part")\n    resume_from = part.stat().st_size if part.is_file() else 0\n    if remote_size > 0 and resume_from > remote_size:\n        part.unlink(missing_ok=True)\n        resume_from = 0\n\n    headers = {"User-Agent": UA}\n    if resume_from > 0:\n        headers["Range"] = f"bytes={resume_from}-"\n\n    req = urllib.request.Request(url, headers=headers)\n    with urllib.request.urlopen(req, timeout=60) as resp:\n        status = getattr(resp, "status", 200)\n        if resume_from > 0 and status != 206:\n            resume_from = 0\n        cl = resp.headers.get("Content-Length")\n        total = (resume_from + int(cl)) if cl and cl.isdigit() else remote_size\n        mode = "ab" if resume_from > 0 else "wb"\n        done = resume_from\n        t0 = time.monotonic()\n        last_draw = 0.0\n        with open(part, mode) as fh:\n            while True:\n                chunk = resp.read(256 * 1024)\n                if not chunk:\n                    break\n                fh.write(chunk)\n                done += len(chunk)\n                now = time.monotonic()\n                if now - last_draw >= 0.12 or (total and done >= total):\n                    last_draw = now\n                    elapsed = max(0.05, now - t0)\n                    speed = (done - resume_from) / elapsed\n                    if total and total > 0:\n                        pct = min(100.0, done * 100.0 / total)\n                        bar_w = 22\n                        filled = int(bar_w * pct / 100.0)\n                        bar = "▰" * filled + "▱" * (bar_w - filled)\n                        line = (\n                            f"\\r  {CYN}{bar}{RST} {BLD}{pct:5.1f}%{RST}  "\n                            f"{fmt_bytes(done)} / {fmt_bytes(total)}  "\n                            f"{DIM}({fmt_bytes(int(speed))}/s){RST}"\n                        )\n                    else:\n                        line = f"\\r  {fmt_bytes(done)}  {DIM}({fmt_bytes(int(speed))}/s){RST}"\n                    sys.stdout.write(line + "   ")\n                    sys.stdout.flush()\n        sys.stdout.write("\\r" + " " * 90 + "\\r")\n        sys.stdout.flush()\n\n    if remote_size > 0 and part.stat().st_size != remote_size:\n        raise RuntimeError(f"Incomplete download: got {part.stat().st_size}, expected {remote_size}")\n    part.replace(dest)\n    print(f"  {GRN}✔{RST} Downloaded {dest.name} {DIM}({fmt_bytes(dest.stat().st_size)}){RST}")\n\n\ndef md5_file(path: Path) -> str:\n    h = hashlib.md5()\n    with open(path, "rb") as fh:\n        while True:\n            buf = fh.read(1024 * 1024)\n            if not buf:\n                break\n            h.update(buf)\n    return h.hexdigest()\n\n\ndef parse_flashfile_xml(xml_path: Path) -> list[dict[str, str]]:\n    tree = ET.parse(xml_path)\n    root = tree.getroot()\n    steps: list[dict[str, str]] = []\n    for elem in root.findall(".//step"):\n        op = (elem.attrib.get("operation") or "").strip().lower()\n        if not op:\n            continue\n        # Never relock bootloader during a fresh custom-ROM prep flash!\n        var = (elem.attrib.get("var") or "").strip()\n        if op == "oem" and "lock" in var.lower():\n            continue\n        steps.append({\n            "operation": op,\n            "partition": (elem.attrib.get("partition") or "").strip(),\n            "filename": (elem.attrib.get("filename") or "").strip(),\n            "var": var,\n            "md5": (elem.attrib.get("MD5") or elem.attrib.get("md5") or "").strip().lower(),\n        })\n    return steps\n\n\ndef build_fastboot_cmd(step: dict[str, str], work_dir: Path) -> list[str] | None:\n    op = step["operation"]\n    if op == "getvar":\n        return ["fastboot", "getvar", step["var"]] if step["var"] else None\n    if op == "oem":\n        return ["fastboot", "oem"] + step["var"].split() if step["var"] else None\n    if op == "flash":\n        if not step["partition"] or not step["filename"]:\n            return None\n        return ["fastboot", "flash", step["partition"], str(work_dir / step["filename"])]\n    if op == "erase":\n        return ["fastboot", "erase", step["partition"]] if step["partition"] else None\n    return None\n\n\ndef flash_stock_zip(zip_path: Path, dry_run: bool = False, auto_yes: bool = False) -> bool:\n    if not dry_run and not shutil.which("fastboot"):\n        print(f"{RED}✖ \'fastboot\' not found in PATH. Install android-tools first.{RST}", file=sys.stderr)\n        return False\n\n    extract_dir = zip_path.parent / "_extracted" / zip_path.stem\n    xml_candidates = list(extract_dir.rglob("flashfile.xml")) if extract_dir.is_dir() else []\n    if not xml_candidates:\n        print(f"\\n{CYN}▸{RST} Extracting {zip_path.name} → {extract_dir} ...")\n        extract_dir.mkdir(parents=True, exist_ok=True)\n        with zipfile.ZipFile(zip_path, "r") as zf:\n            zf.extractall(extract_dir)\n        xml_candidates = list(extract_dir.rglob("flashfile.xml"))\n\n    if not xml_candidates:\n        print(f"{RED}✖ flashfile.xml not found inside {zip_path.name}{RST}", file=sys.stderr)\n        return False\n\n    xml_path = xml_candidates[0]\n    work_dir = xml_path.parent\n    steps = parse_flashfile_xml(xml_path)\n    if not steps:\n        print(f"{RED}✖ No flash steps parsed from {xml_path}{RST}", file=sys.stderr)\n        return False\n\n    print(f"{CYN}▸{RST} Verifying stock image MD5 checksums ({len(steps)} steps in {xml_path.name})...")\n    for s in steps:\n        if s["operation"] == "flash" and s["filename"]:\n            fp = work_dir / s["filename"]\n            if not fp.is_file():\n                print(f"{RED}✖ Missing image referenced by flashfile.xml: {s[\'filename\']}{RST}", file=sys.stderr)\n                return False\n            if s["md5"]:\n                got = md5_file(fp)\n                if got != s["md5"]:\n                    print(f"{RED}✖ MD5 mismatch on {s[\'filename\']} (expected {s[\'md5\']}, got {got}){RST}", file=sys.stderr)\n                    return False\n    print(f"  {GRN}✔{RST} All stock firmware images verified.")\n\n    cmds: list[list[str]] = []\n    for s in steps:\n        c = build_fastboot_cmd(s, work_dir)\n        if c:\n            cmds.append(c)\n\n    if dry_run:\n        print(f"\\n{BLD}{YEL}Dry-run — {len(cmds)} fastboot command(s) would execute:{RST}")\n        for i, c in enumerate(cmds, 1):\n            print(f"  [{i:02d}/{len(cmds):02d}] {\' \'.join(c)}")\n        return True\n\n    # Ensure device is in fastboot mode\n    rc, fb_out, _ = run_capture(["fastboot", "devices"])\n    if rc != 0 or not fb_out.strip():\n        if shutil.which("adb"):\n            r_adb, adb_out, _ = run_capture(["adb", "devices"])\n            if r_adb == 0 and any("\\tdevice" in ln or "\\trecovery" in ln for ln in adb_out.splitlines()[1:]):\n                print(f"\\n{CYN}▸{RST} Rebooting connected ADB device into bootloader...")\n                subprocess.run(["adb", "reboot", "bootloader"], check=False)\n                for _ in range(30):\n                    time.sleep(1)\n                    r_fb, f_out, _ = run_capture(["fastboot", "devices"])\n                    if r_fb == 0 and f_out.strip():\n                        fb_out = f_out\n                        break\n\n    if not fb_out.strip():\n        print(f"\\n{YEL}▲ Put Moto G8 Plus into Fastboot mode (Power + Vol Down) and connect USB.{RST}")\n        print("  Waiting up to 60s for fastboot device...")\n        for _ in range(60):\n            time.sleep(1)\n            r_fb, f_out, _ = run_capture(["fastboot", "devices"])\n            if r_fb == 0 and f_out.strip():\n                fb_out = f_out\n                break\n        if not fb_out.strip():\n            print(f"{RED}✖ Timed out waiting for fastboot device.{RST}", file=sys.stderr)\n            return False\n\n    print(f"\\n{RED}{BLD}⚠ WARNING: FULL FRESH STOCK FIRMWARE FLASH{RST}")\n    print("  This will WIPE ALL USER DATA and reflash stock partitions (gpt, bootloader, modem, system, vendor).")\n    print(f"  Firmware: {BLD}{zip_path.name}{RST}")\n    print(f"  Steps:    {len(cmds)} fastboot commands (bootloader stays UNLOCKED)")\n    if not auto_yes:\n        try:\n            confirm = input(f"\\n{BLD}Type YES to flash stock firmware now:{RST} ").strip()\n        except (KeyboardInterrupt, EOFError):\n            print("\\nCancelled.")\n            return False\n        if confirm != "YES":\n            print("Cancelled.")\n            return False\n\n    for i, cmd in enumerate(cmds, 1):\n        shown = " ".join(Path(x).name if idx == 3 else x for idx, x in enumerate(cmd))\n        print(f"\\n{CYN}[{i:02d}/{len(cmds):02d}]{RST} {BLD}{shown}{RST}")\n        rc = subprocess.call(cmd)\n        if rc != 0:\n            # getvar max-sparse-size can occasionally return non-zero on older fastboot builds; keep strict for flash/erase\n            if cmd[1] == "getvar":\n                print(f"  {YEL}▲ getvar returned {rc}; continuing...{RST}")\n                continue\n            print(f"{RED}✖ Fastboot step failed (exit {rc}). Stopping to protect device.{RST}", file=sys.stderr)\n            return False\n\n    print(f"\\n{GRN}{BLD}✔ Stock firmware flash complete!{RST}")\n    return True\n\n\ndef main() -> int:\n    ap = argparse.ArgumentParser(description="Auto-detect & fetch Motorola doha stock firmware from Lolinet")\n    ap.add_argument("--list-channels", action="store_true", help="List Lolinet carrier channels for doha and exit")\n    ap.add_argument("--channel", default="", help="Override carrier channel (e.g. RETIN, RETBR, RETEU)")\n    ap.add_argument("--list", action="store_true", help="List available stock zips in the selected channel and exit")\n    ap.add_argument("--download-only", action="store_true", help="Download stock zip only (skip fastboot flash)")\n    ap.add_argument("--dry-run", action="store_true", help="Print flashfile.xml fastboot steps without flashing")\n    ap.add_argument("--out", default=str(ROOT / "stock-firmware"), help="Download directory (default: ./stock-firmware)")\n    ap.add_argument("--no-chain", action="store_true", help="Skip prompt to flash crDroid EROFS after stock flash")\n    ap.add_argument("--detect-json", action="store_true", help="Output JSON with detected device + Lolinet channels")\n    ap.add_argument("--list-json", action="store_true", help="Output JSON with builds for --channel")\n    ap.add_argument("--zip", default="", help="Select a specific stock zip filename")\n    ap.add_argument("--yes", action="store_true", help="Skip interactive YES confirmation (already confirmed in TUI)")\n    args = ap.parse_args()\n\n    if IS_TERMUX and not (args.list_channels or args.list or args.detect_json or args.list_json or args.download_only or args.dry_run):\n        print(f"{YEL}▲ Termux detected: USB fastboot flashing is not supported on Termux.{RST}")\n        print("  Switching to download/browse mode only (use a desktop Linux/macOS/Windows PC to flash).\\n")\n        args.download_only = True\n\n    if not (args.detect_json or args.list_json):\n        print(f"{CYN}▸{RST} Fetching official doha carrier channels from Lolinet...")\n    try:\n        channels = fetch_channels()\n    except Exception as exc:\n        print(f"{RED}✖ {exc}{RST}", file=sys.stderr)\n        return 1\n\n    if args.detect_json:\n        import json as _json\n        dev = detect_connected_device() if not IS_TERMUX else {"mode": "", "product": "", "sku": "", "carrier": "", "model": ""}\n        det_ch = dev.get("carrier", "").upper()\n        if det_ch not in channels:\n            det_ch = ""\n        ch_rows = [{"id": ch, "region": CARRIER_REGIONS.get(ch, "Official"), "detected": (ch == det_ch)} for ch in channels]\n        ch_rows.sort(key=lambda r: (0 if r["detected"] else 1, r["id"]))\n        print(_json.dumps({"device": dev, "detected_channel": det_ch, "channels": ch_rows}))\n        return 0\n\n    if args.list_channels:\n        print(f"\\n{BLD}{CYN}Official Lolinet Channels for doha{RST}  {DIM}({len(channels)} channels){RST}")\n        print(f"{DIM}{\'─\' * 58}{RST}")\n        for ch in channels:\n            region = CARRIER_REGIONS.get(ch, "Carrier / Regional")\n            print(f"  {BLD}{ch:<12}{RST} {region}")\n        print(f"{DIM}{\'─\' * 58}{RST}")\n        print(f"Source: {LOLINET_BASE}")\n        return 0\n\n    channel = args.channel.strip().upper()\n    if not channel:\n        print(f"{CYN}▸{RST} Detecting connected Moto G8 Plus (ADB / Fastboot)...")\n        dev = detect_connected_device()\n        if dev["mode"]:\n            print(\n                f"  {GRN}✔{RST} Connected via {BLD}{dev[\'mode\'].upper()}{RST}: "\n                f"device={BLD}{dev[\'product\'] or \'?\'}{RST}, "\n                f"sku={dev[\'sku\'] or \'?\'}, carrier={BLD}{dev[\'carrier\'] or \'?\'}{RST}"\n            )\n            if dev["product"] and dev["product"].lower() not in ("doha", "doha_n", "amogus_doha"):\n                print(\n                    f"  {YEL}▲ Warning: connected device reports \'{dev[\'product\']}\' (expected \'doha\').{RST}"\n                )\n            cand = dev["carrier"].upper()\n            if cand in channels:\n                channel = cand\n                print(f"  {GRN}✔{RST} Matched Lolinet channel: {BLD}{channel}{RST} — {CARRIER_REGIONS.get(channel, \'Official\')}")\n        else:\n            print(f"  {YEL}▲ No ADB or Fastboot device detected.{RST}")\n\n    if not channel:\n        if not sys.stdin.isatty():\n            print(f"{RED}✖ No device detected and --channel not specified.{RST}", file=sys.stderr)\n            return 1\n        print(f"\\n{BLD}Select your Motorola carrier/country channel:{RST}")\n        for idx, ch in enumerate(channels, 1):\n            region = CARRIER_REGIONS.get(ch, "")\n            print(f"  {idx:>2}. {BLD}{ch:<10}{RST} {DIM}{region}{RST}")\n        while not channel:\n            try:\n                raw = input(f"\\n{BLD}Channel [1-{len(channels)} or name, e.g. RETIN, q to quit]:{RST} ").strip()\n            except (KeyboardInterrupt, EOFError):\n                print("\\nCancelled.")\n                return 0\n            if raw.lower() in ("q", "quit"):\n                return 0\n            if raw.isdigit() and 1 <= int(raw) <= len(channels):\n                channel = channels[int(raw) - 1]\n            elif raw.upper() in channels:\n                channel = raw.upper()\n            else:\n                print(f"{YEL}Unknown channel: {raw}{RST}")\n    elif channel not in channels:\n        print(f"{RED}✖ Channel \'{channel}\' not found on Lolinet. Available: {\', \'.join(channels)}{RST}", file=sys.stderr)\n        return 1\n\n    if not args.list_json:\n        print(f"\\n{CYN}▸{RST} Listing stock builds for {BLD}{channel}{RST} ({CARRIER_REGIONS.get(channel, \'Official\')})...")\n    try:\n        zips = fetch_channel_zips(channel)\n    except Exception as exc:\n        print(f"{RED}✖ {exc}{RST}", file=sys.stderr)\n        return 1\n\n    if not zips:\n        print(f"{RED}✖ No firmware zips found in {channel}.{RST}", file=sys.stderr)\n        return 1\n\n    out_dir = Path(args.out).resolve() / channel\n    if args.list_json:\n        import json as _json\n        rows = []\n        for idx, z in enumerate(zips, 1):\n            aver, bid = parse_zip_meta(z)\n            rows.append({\n                "zip": z,\n                "android": aver,\n                "build_id": bid,\n                "local": (out_dir / z).is_file(),\n                "latest": (idx == 1),\n            })\n        print(_json.dumps({"channel": channel, "region": CARRIER_REGIONS.get(channel, "Official"), "builds": rows}))\n        return 0\n    print(f"\\n{BLD}{CYN}Stock Firmware — {channel}{RST}  {DIM}({len(zips)} build(s)){RST}")\n    print(f"{DIM}{\'─\' * 82}{RST}")\n    for idx, z in enumerate(zips, 1):\n        aver, bid = parse_zip_meta(z)\n        badge = f"{GRN}[LOCAL]{RST}" if (out_dir / z).is_file() else f"{DIM}remote{RST}"\n        star = f" {MAG}★ latest{RST}" if idx == 1 else ""\n        print(f"  {BLD}{idx:>2}{RST}  {aver:<11} {bid:<30} {badge}{star}")\n        print(f"      {DIM}{z}{RST}")\n    print(f"{DIM}{\'─\' * 82}{RST}")\n\n    if args.list:\n        return 0\n\n    chosen_zip = ""\n    if args.zip:\n        if args.zip in zips:\n            chosen_zip = args.zip\n        else:\n            print(f"{RED}✖ Stock zip not found in {channel}: {args.zip}{RST}", file=sys.stderr)\n            return 1\n    elif not sys.stdin.isatty():\n        chosen_zip = zips[0]\n    else:\n        while not chosen_zip:\n            try:\n                raw = input(f"\\n{BLD}Select stock build [1-{len(zips)}, default 1 (latest), q to quit]:{RST} ").strip()\n            except (KeyboardInterrupt, EOFError):\n                print("\\nCancelled.")\n                return 0\n            if raw.lower() in ("q", "quit"):\n                return 0\n            if raw == "":\n                chosen_zip = zips[0]\n            elif raw.isdigit() and 1 <= int(raw) <= len(zips):\n                chosen_zip = zips[int(raw) - 1]\n            else:\n                print(f"{YEL}Invalid selection: {raw}{RST}")\n\n    dl_url = urllib.parse.urljoin(LOLINET_BASE, f"{channel}/{urllib.parse.quote(chosen_zip)}")\n    dest = out_dir / chosen_zip\n    print(f"\\n{CYN}▸{RST} Downloading {BLD}{chosen_zip}{RST} → {dest}")\n    try:\n        download_file(dl_url, dest)\n    except Exception as exc:\n        print(f"\\n{RED}✖ Download failed: {exc}{RST}", file=sys.stderr)\n        return 1\n\n    print(f"\\n{GRN}✔ Stock firmware ready:{RST} {dest}")\n\n    if args.download_only:\n        return 0\n\n    if not flash_stock_zip(dest, dry_run=args.dry_run, auto_yes=args.yes):\n        return 1\n\n    if not args.dry_run and not args.no_chain and sys.stdin.isatty():\n        try:\n            ans = input(f"\\n{BLD}Stock flash done! Flash crDroid EROFS from GitHub Releases now? [Y/n]:{RST} ").strip().lower()\n        except (KeyboardInterrupt, EOFError):\n            ans = "n"\n        if ans in ("", "y", "yes"):\n            return subprocess.call([sys.executable, str(ROOT / "tools" / "studio.py"), "--gh-fetch", "--flash"], cwd=str(ROOT))\n\n    return 0\n\n\nif __name__ == "__main__":\n    raise SystemExit(main())\n',
 }
 
@@ -147,6 +147,7 @@ CAT_META = {
     "DEVICE":   {"icon": ICONS["device"],   "color": C_TEAL},
     "GIT":      {"icon": ICONS["branch"],   "color": C_TEAL},
     "E2B":      {"icon": ICONS["cpu"],      "color": C_CORAL},
+    "TEST":     {"icon": ICONS["warn"],     "color": C_AMBER},
 }
 
 E2B_PRESETS = [
@@ -156,11 +157,11 @@ E2B_PRESETS = [
 ]
 
 SPRINT_TABS = [
-    {"id": "prep",   "num": "1", "label": "Prep & VM",      "mid": "Prep",   "short": "Prep", "icon": ICONS["vm"],       "color": C_BLUE,   "steps": ("push", "gh", "create", "setup")},
-    {"id": "drive",  "num": "2", "label": "Drive Cache",    "mid": "Drive",  "short": "Drv",  "icon": ICONS["cloud"],    "color": C_AMBER,  "steps": ("restore",)},
-    {"id": "ship",   "num": "3", "label": "Ship Pipeline",  "mid": "Ship",   "short": "Ship", "icon": ICONS["pipeline"], "color": C_PURPLE, "steps": ("pipeline",)},
-    {"id": "build",  "num": "4", "label": "Build & Logs",   "mid": "Build",  "short": "Bld",  "icon": ICONS["build"],    "color": C_GREEN,  "steps": ()},
-    {"id": "device", "num": "5", "label": "Device & Tools", "mid": "Device", "short": "Dev",  "icon": ICONS["device"],   "color": C_TEAL,   "steps": ()},
+    {"id": "prep",   "num": "1", "label": "Prep & VM",      "mid": "Prep",   "short": "Prep", "icon": ICONS["vm"],       "color": C_BLUE,   "steps": ("push", "gh", "create", "setup", "restore")},
+    {"id": "ship",   "num": "2", "label": "Ship Release",   "mid": "Ship",   "short": "Ship", "icon": ICONS["pipeline"], "color": C_PURPLE, "steps": ("pipeline",)},
+    {"id": "test",   "num": "3", "label": "Test Build",     "mid": "Test",   "short": "Test", "icon": ICONS["warn"],     "color": C_AMBER,  "steps": ("test_pipeline",)},
+    {"id": "build",  "num": "4", "label": "Manual Build",   "mid": "Build",  "short": "Bld",  "icon": ICONS["build"],    "color": C_GREEN,  "steps": ()},
+    {"id": "device", "num": "5", "label": "Device & Flash", "mid": "Device", "short": "Dev",  "icon": ICONS["device"],   "color": C_TEAL,   "steps": ()},
 ]
 
 
@@ -1548,6 +1549,18 @@ class State:
         env.update(self.vm_env())
         return env
 
+    def test_pipeline_env(self, skip_sync: bool | None = None) -> dict:
+        env = self.pipeline_env()
+        env["TEST_BUILD"] = "1"
+        env["PRERELEASE"] = "1"
+        env["NO_OTA"] = "1"
+        if skip_sync is not None:
+            if skip_sync:
+                env["SKIP_SYNC"] = "1"
+            else:
+                env.pop("SKIP_SYNC", None)
+        return env
+
     def vm_env(self) -> dict:
         if self.nvme_fallback:
             return {
@@ -1827,15 +1840,16 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
             "on_select": lambda _it: None,
         }
 
-        def _launch(tag: str, variant: str) -> None:
+        def _launch(tag: str, variant: str, prerelease: bool = False) -> None:
             argv = [sys.executable, "tools/studio.py", "--gh-fetch", "--tag", tag, "--variant", variant]
             if for_flash:
                 argv.extend(["--flash", "--yes"])
                 local_dir = ROOT / "gcp-out" / tag
                 has_local = local_dir.is_dir() and bool(list(local_dir.glob("*.zip"))) and bool(list(local_dir.glob("*.sha256sum")))
                 src_note = " (local copy, no download)" if has_local else ""
+                risk_note = " [⚠ EXPERIMENTAL PRE-RELEASE — flash at your own risk!]" if prerelease else ""
                 streamer.queue_confirm({
-                    "prompt": f"Flash {tag} ({variant}){src_note} to connected Moto G8 Plus via fastboot/ADB?",
+                    "prompt": f"Flash {tag} ({variant}){src_note}{risk_note} to connected Moto G8 Plus via fastboot/ADB?",
                     "fn": lambda: streamer.start(f"Flash {tag} ({variant})", argv),
                 })
             else:
@@ -1844,6 +1858,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         def _on_pick_release(item: dict) -> None:
             rel = item["value"]
             tag = rel["tag"]
+            is_pre = bool(rel.get("prerelease")) or tag.endswith("-test")
             variants = rel.get("variants") or []
             if len(variants) > 1:
                 v_items = [
@@ -1860,10 +1875,10 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
                     "sel": 0,
                     "scroll": 0,
                     "error": "",
-                    "on_select": lambda vi: _launch(tag, vi["value"]),
+                    "on_select": lambda vi: _launch(tag, vi["value"], prerelease=is_pre),
                 })
             else:
-                _launch(tag, variants[0] if variants else "all")
+                _launch(tag, variants[0] if variants else "all", prerelease=is_pre)
 
         picker["on_select"] = _on_pick_release
         streamer.queue_picker(picker)
@@ -1881,8 +1896,19 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
                     items = []
                     for i, r in enumerate(rels):
                         vstr = "/".join(r.get("variants") or []) or f"{r.get('assets_count', 0)} files"
-                        badge = "[LOCAL]" if r.get("local") else ("★ latest" if i == 0 else "remote")
-                        btone = "green" if r.get("local") else ("purple" if i == 0 else "muted")
+                        is_pre = bool(r.get("prerelease")) or str(r.get("tag", "")).endswith("-test")
+                        if is_pre:
+                            badge = "[LOCAL · PRE]" if r.get("local") else "⚠ PRE-RELEASE"
+                            btone = "amber"
+                        elif r.get("local"):
+                            badge = "[LOCAL]"
+                            btone = "green"
+                        elif i == 0:
+                            badge = "★ latest"
+                            btone = "purple"
+                        else:
+                            badge = "remote"
+                            btone = "muted"
                         items.append({
                             "label": r["tag"],
                             "meta": f"{r['date']} · {vstr} · {r['size_str']}",
@@ -2114,584 +2140,525 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         else:
             streamer.start("Delete Paused E2B Sandbox", [sys.executable, "tools/e2b_kernel.py", "kill-paused"])
 
+    tp_env = st.test_pipeline_env()
+    tp_quick_env = st.test_pipeline_env(skip_sync=True)
+    pre_rel_env = {"TEST_BUILD": "1", "PRERELEASE": "1", **({"TAG": st.tag} if st.tag != "auto" else {})}
+    val_env = {**({"TAG": st.tag} if st.tag != "auto" else {}), **({"WITH_VANILLA": "1"} if st.with_vanilla else {})}
+
+    def _hdr(tab: str, cat: str, label: str) -> dict:
+        return {"type": "HEADER", "tab": tab, "cat": cat, "label": label}
+
+    def _act(
+        cat: str,
+        label: str,
+        desc: str,
+        tip: str,
+        cmd: str,
+        fn,
+        *,
+        step: str = "",
+        danger: bool = False,
+        inline: bool = True,
+        confirm: str = "",
+        warn: str = "",
+        warn_level: str = "",
+        modal: str = "",
+        test_mode: bool = False,
+        inp: dict | None = None,
+    ) -> dict:
+        item = {
+            "type": "ACTION",
+            "cat": cat,
+            "label": label,
+            "desc": desc,
+            "tip": tip,
+            "cmd": cmd,
+            "danger": danger,
+            "inline": inline,
+            "fn": fn,
+        }
+        if step:
+            item["step"] = step
+        if confirm:
+            item["confirm"] = confirm
+        if warn:
+            item["warn"] = warn
+        if warn_level:
+            item["warn_level"] = warn_level
+        if modal:
+            item["modal"] = modal
+        if test_mode:
+            item["test_mode"] = True
+        if inp is not None:
+            item["input"] = inp
+        return item
+
+    def _desktop_fn(title: str, argv: list[str], termux_msg: str):
+        if IS_TERMUX:
+            return lambda: streamer.start(
+                f"{title} (Desktop Only)",
+                [sys.executable, "-c", f"print({termux_msg!r}); raise SystemExit(2)"],
+            )
+        return lambda: streamer.start(title, argv)
+
+    def _open_drive_tools_picker() -> None:
+        def _on_pick(it: dict) -> None:
+            val = it["value"]
+            if val == "backup-status":
+                streamer.start("Drive Backup Status", ["tools/cloud.sh", "backup-status"])
+            elif val == "rclone-status":
+                st.refresh_health()
+                streamer.start("Rclone & Drive Status", ["tools/cloud.sh", "rclone-status"])
+            elif val == "backup-auth":
+                run_cmd(["tools/cloud.sh", "backup-auth"])
+                st.refresh_health()
+            elif val == "backup-reset":
+                streamer.queue_confirm({
+                    "prompt": "Purge the entire Drive restic repo and generate a new passphrase?",
+                    "fn": lambda: streamer.start("Reset Drive Repo", ["tools/cloud.sh", "backup-reset"]),
+                })
+
+        streamer.queue_picker({
+            "title": "Drive & Rclone Utilities",
+            "subtitle": "↑↓ select · ⏎ run · esc cancel",
+            "loading": False,
+            "items": [
+                {"label": "Backup Status (VM)", "meta": "Active tmux jobs, restic snapshots (--no-lock), NVMe usage", "badge": "vm", "badge_tone": "green", "value": "backup-status"},
+                {"label": "Rclone & Drive Status", "meta": "Local rclone/restic auth, gdrive: free space, latest snapshot", "badge": "local", "badge_tone": "teal", "value": "rclone-status"},
+                {"label": "Setup Rclone (Drive Auth)", "meta": "Interactive OAuth setup for ~/.config/rclone/rclone.conf", "badge": "setup", "badge_tone": "purple", "value": "backup-auth"},
+                {"label": "Reset Drive Repo", "meta": "Purge restic repo on Drive & create a fresh passphrase", "badge": "danger", "badge_tone": "amber", "value": "backup-reset"},
+            ],
+            "sel": 0,
+            "scroll": 0,
+            "error": "",
+            "on_select": _on_pick,
+        })
+
+    def _start_pipeline(title: str, env_fn, step_name: str = "pipeline") -> None:
+        streamer.start(
+            title,
+            ["tools/cloud.sh", "pipeline"],
+            extra_env=env_fn(),
+            on_success=lambda: (
+                st.mark_done(step_name),
+                streamer.start("Pipeline Logs", ["tools/cloud.sh", "pipeline-logs"]),
+            ),
+        )
+
     full = [
-        {"type": "HEADER", "tab": "prep", "cat": "VM", "label": "SPRINT 1 · PREP & VM"},
-        {
-            "type": "ACTION",
-            "cat": "GIT",
-            "step": "push",
-            "label": "1. Commit & Push",
-            "desc": "Stages all changes (git add -A), commits with your message, and pushes directly from inside the TUI.",
-            "tip": "Run first whenever you updated scripts or patches so the GCP VM pulls your latest commits.",
-            "cmd": "git add -A && git commit -m '<message>' && git push",
-            "danger": False,
-            "inline": True,
-            "input": {"label": "Commit message", "default": "", "on_submit": _run_commit},
-            "fn": lambda: None,
-        },
-        {
-            "type": "ACTION",
-            "cat": "VM",
-            "step": "gh",
-            "label": "2. GH Token Check",
-            "desc": "Checks ~/.config/crdroid-gh-token permissions against GitHub. If missing or expired, automatically prompts for a new PAT, saves it (0600), and re-verifies.",
-            "tip": "Run before shipping to verify or replace your GitHub PAT. Streams inline.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "gh-check"]),
-            "danger": False,
-            "inline": True,
-            "fn": _run_gh_check,
-        },
-        {
-            "type": "ACTION",
-            "cat": "VM",
-            "step": "create",
-            "label": "3. Create VM",
-            "desc": "Provisions an on-demand GCP VM (default n2-custom-10-49152 + 1x 375 GB NVMe; press [u] for n2-12-64G + 2x NVMe fallback).",
-            "tip": "Run once at the start of a build session, then run 4. Setup VM. Streams inline.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "create"], v_env),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start(
+        # ── SPRINT 1 · PREP & VM (Git, Auth, VM Lifecycle, Drive Cache) ──
+        _hdr("prep", "VM", "SPRINT 1 · PREP, VM & DRIVE"),
+        _act(
+            "GIT", "1. Commit & Push",
+            "Stages all changes (git add -A), commits with your message, and pushes directly from inside the TUI.",
+            "Run first whenever you updated scripts or patches so the GCP VM pulls your latest commits.",
+            "git add -A && git commit -m '<message>' && git push",
+            lambda: None,
+            step="push",
+            inp={"label": "Commit message", "default": "", "on_submit": _run_commit},
+        ),
+        _act(
+            "VM", "2. GH Token Check",
+            "Checks ~/.config/crdroid-gh-token permissions against GitHub. Prompts to save a new PAT (0600) if missing/expired.",
+            "Run before shipping or publishing a test pre-release. Streams inline.",
+            fmt_cmd(["tools/cloud.sh", "gh-check"]),
+            _run_gh_check,
+            step="gh",
+        ),
+        _act(
+            "VM", "3. Create VM",
+            "Provisions an on-demand GCP VM (default n2-custom-10-49152 + 1x 375 GB NVMe; press [u] for 12c/64G + 2x NVMe).",
+            "Run once at the start of a session, then run 4. Setup VM. Streams inline.",
+            fmt_cmd(["tools/cloud.sh", "create"], v_env),
+            lambda: streamer.start(
                 "Create GCP VM (2x NVMe)" if st.nvme_fallback else "Create GCP VM (1x NVMe)",
                 ["tools/cloud.sh", "create"],
                 extra_env=v_env or None,
                 on_success=lambda: st.mark_done("create"),
             ),
-        },
-        {
-            "type": "ACTION",
-            "cat": "VM",
-            "step": "setup",
-            "label": "4. Setup VM",
-            "desc": "Installs Android build packages, formats/mounts NVMe SSDs + swap, clones your repo branch, and saves VM metadata.",
-            "tip": "Run right after 3. Create VM. Safe to re-run if interrupted. Streams inline.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "setup"]),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start(
-                "Setup GCP VM",
-                ["tools/cloud.sh", "setup"],
-                on_success=lambda: st.mark_done("setup"),
-            ),
-        },
+            step="create",
+        ),
+        _act(
+            "VM", "4. Setup VM",
+            "Installs Android build packages, formats/mounts NVMe SSDs + swap, clones your repo branch, and saves VM metadata.",
+            "Run right after 3. Create VM. Safe to re-run if interrupted.",
+            fmt_cmd(["tools/cloud.sh", "setup"]),
+            lambda: streamer.start("Setup GCP VM", ["tools/cloud.sh", "setup"], on_success=lambda: st.mark_done("setup")),
+            step="setup",
+        ),
+        _act(
+            "BACKUP", "5. Restore Drive",
+            "Auto-recovers ~/.restic-pass from Drive if missing, restores src/ + pruned out/ + ccache in tmux 'restore', and streams live % progress.",
+            "Run right after 4. Setup VM. Safe to close TUI — restore keeps running on the VM.",
+            fmt_cmd(["env", "WATCH=1", "tools/cloud.sh", "restore"]),
+            lambda: streamer.start("Restore from Drive", ["env", "WATCH=1", "tools/cloud.sh", "restore"], on_success=lambda: st.mark_done("restore")),
+            step="restore",
+        ),
+        _act(
+            "BACKUP", "Backup to Drive",
+            "Creates a deduplicated incremental restic snapshot of src/ + pruned out/ + ccache in tmux 'backup' and streams live % progress.",
+            "Incremental after first backup. Safe to close TUI/PC — keeps running in tmux.",
+            fmt_cmd(["env", "WATCH=1", "tools/cloud.sh", "backup"]),
+            lambda: streamer.start("Backup to Drive", ["env", "WATCH=1", "tools/cloud.sh", "backup"]),
+        ),
+        _act(
+            "BACKUP", "Watch Backup/Restore",
+            "Re-attaches to an active VM backup or restore job and streams live percentage, bytes, files, and ETA.",
+            "Works even if you closed the TUI mid-transfer.",
+            fmt_cmd(["tools/cloud.sh", "backup-watch"]),
+            lambda: streamer.start("Watch Drive Transfer", ["tools/cloud.sh", "backup-watch"]),
+        ),
+        _act(
+            "BACKUP", "Drive Tools…",
+            "Opens a compact picker for Backup Status, Rclone & Drive Status, Setup Rclone (Drive Auth), and Reset Drive Repo.",
+            "Keeps occasional Drive maintenance utilities out of the main menu.",
+            "tools/cloud.sh backup-status | rclone-status | backup-auth | backup-reset",
+            _open_drive_tools_picker,
+        ),
+        _act(
+            "VM", "SSH into VM",
+            "Opens an interactive SSH terminal on the GCP build VM.",
+            "Switches to terminal until you exit SSH.",
+            fmt_cmd(["tools/cloud.sh", "ssh"]),
+            lambda: run_cmd(["tools/cloud.sh", "ssh"], pause=False),
+            inline=False,
+        ),
+        _act(
+            "VM", "Pause VM (Keep NVMe)",
+            "Stops the GCP VM with --discard-local-ssd=false ($0/hr compute, ~$0.04/hr NVMe) to keep /mnt/build intact while testing.",
+            "Prevents the 30-min idle auto-delete from wiping your VM while you flash & test.",
+            fmt_cmd(["tools/cloud.sh", "pause"]),
+            lambda: streamer.start("Pause VM (Keep NVMe)", ["tools/cloud.sh", "pause"], on_success=st.refresh_health, on_failure=st.refresh_health),
+            warn="NVMe storage stays billed (~$0.04/hr) while paused. Delete VM once testing is done.",
+            warn_level="caution",
+            confirm="Pause VM and keep Local NVMe (~$0.04/hr, $0 compute)?",
+        ),
+        _act(
+            "VM", "Resume VM",
+            "Starts a paused GCP VM, remounts your preserved Local NVMe (/mnt/build) and swap, and re-arms the idle watchdog.",
+            "Use after Pause VM to continue incremental builds or run Drive Backup.",
+            fmt_cmd(["tools/cloud.sh", "resume"]),
+            lambda: streamer.start("Resume GCP VM", ["tools/cloud.sh", "resume"], on_success=st.refresh_health, on_failure=st.refresh_health),
+        ),
+        _act(
+            "VM", "Delete VM",
+            "Permanently deletes the GCP instance and its ephemeral local NVMe disks to stop cloud billing immediately.",
+            "Ensure Release/Pre-Release and Drive Backup finished first.",
+            fmt_cmd(["tools/cloud.sh", "delete"]),
+            lambda: streamer.start("Delete GCP VM", ["tools/cloud.sh", "delete"]),
+            danger=True,
+            confirm="Delete the GCP VM now? (Ensure release & backup finished!)",
+        ),
+
         {"type": "SPACER"},
-        {"type": "HEADER", "tab": "drive", "cat": "BACKUP", "label": "SPRINT 2 · DRIVE CACHE"},
-        {
-            "type": "ACTION",
-            "cat": "BACKUP",
-            "step": "restore",
-            "label": "5. Restore Drive",
-            "desc": "Auto-recovers ~/.restic-pass from Drive if missing, restores src/ + pruned out/ + ccache in tmux 'restore', and streams live exact % progress.",
-            "tip": "Run right after 4. Setup VM. Safe to close TUI — restore keeps running in tmux on the VM.",
-            "cmd": fmt_cmd(["env", "WATCH=1", "tools/cloud.sh", "restore"]),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start(
-                "Restore from Drive",
-                ["env", "WATCH=1", "tools/cloud.sh", "restore"],
-                on_success=lambda: st.mark_done("restore"),
-            ),
-        },
-        {
-            "type": "ACTION",
-            "cat": "BACKUP",
-            "label": "Backup to Drive",
-            "desc": "Creates a deduplicated incremental restic snapshot of src/ + pruned out/ + ccache in tmux 'backup' on the VM and streams live exact % progress.",
-            "tip": "Incremental after first backup. Safe to close TUI/PC — backup keeps running in tmux.",
-            "cmd": fmt_cmd(["env", "WATCH=1", "tools/cloud.sh", "backup"]),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start("Backup to Drive", ["env", "WATCH=1", "tools/cloud.sh", "backup"]),
-        },
-        {
-            "type": "ACTION",
-            "cat": "BACKUP",
-            "label": "Watch Backup/Restore",
-            "desc": "Re-attaches to an active VM backup or restore job and streams exact live percentage, bytes, files, and ETA in the progress bar.",
-            "tip": "Works even if you closed the TUI mid-transfer (including live disk-poll % for older runs).",
-            "cmd": fmt_cmd(["tools/cloud.sh", "backup-watch"]),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start("Watch Drive Transfer", ["tools/cloud.sh", "backup-watch"]),
-        },
-        {
-            "type": "ACTION",
-            "cat": "BACKUP",
-            "label": "Backup Status",
-            "desc": "Shows active backup/restore tmux sessions, exit codes, latest log lines, restic snapshots (--no-lock), and VM NVMe disk usage.",
-            "tip": "Non-blocking snapshot check in the right pane.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "backup-status"]),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start("Drive Backup Status", ["tools/cloud.sh", "backup-status"]),
-        },
-        {
-            "type": "ACTION",
-            "cat": "BACKUP",
-            "label": "Setup Rclone (Drive Auth)",
-            "desc": "Interactive setup for rclone gdrive: remote in ~/.config/rclone/rclone.conf with your Google OAuth client ID, secret, and token.",
-            "tip": "Run once per workstation/Termux. Re-checks rclone status automatically after finishing.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "backup-auth"]),
-            "danger": False,
-            "inline": False,
-            "fn": lambda: (run_cmd(["tools/cloud.sh", "backup-auth"]), st.refresh_health()),
-        },
-        {
-            "type": "ACTION",
-            "cat": "BACKUP",
-            "label": "Rclone & Drive Status",
-            "desc": "Checks local rclone/restic install, rclone.conf remotes, live gdrive: auth & free space, ~/.restic-pass, and latest Drive snapshot.",
-            "tip": "Runs locally (no VM needed) and streams inline in ~2s. Also clickable from top bar.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "rclone-status"]),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: (st.refresh_health(), streamer.start("Rclone & Drive Status", ["tools/cloud.sh", "rclone-status"])),
-        },
-        {
-            "type": "ACTION",
-            "cat": "BACKUP",
-            "label": "Reset Repo",
-            "desc": "Purges the existing restic repo on Google Drive, generates a fresh ~/.restic-pass (mode 600), and uploads restic-pass.txt.",
-            "tip": "Use only if you lost an old passphrase and want a clean slate.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "backup-reset"]),
-            "danger": True,
-            "inline": True,
-            "confirm": "Purge the entire Drive restic repo and generate a new passphrase?",
-            "fn": lambda: streamer.start("Reset Drive Repo", ["tools/cloud.sh", "backup-reset"]),
-        },
+        # ── SPRINT 2 · SHIP RELEASE (Stable Production Releases + OTA) ──
+        _hdr("ship", "PIPELINE", "SPRINT 2 · SHIP STABLE RELEASE"),
+        _act(
+            "PIPELINE", "6. Full Release Pipeline",
+            "Unattended stable pipeline: auto-creates/sets up VM, restores Drive cache, syncs, builds, publishes stable GitHub Release + OTA feeds in parallel with Drive backup, and self-deletes VM.",
+            "Opens launch options modal before starting. For experimental builds, use Sprint 3 · Test Build instead.",
+            fmt_cmd(["tools/cloud.sh", "pipeline"], p_env),
+            lambda: _start_pipeline("Full Release Pipeline (VM)", st.pipeline_env, "pipeline"),
+            step="pipeline",
+            danger=True,
+            modal="pipeline_launch",
+            warn="FRESH RUN WIPES /mnt/build/zips/* AND PUBLISHES A STABLE RELEASE + OTA! Use 'Resume Pipeline' if Stage 1 already finished.",
+        ),
+        _act(
+            "PIPELINE", "7. Resume Pipeline",
+            "Resumes the VM pipeline from the last completed checkpoint (RESUME=1), skipping already-verified builds.",
+            "Run 1. Commit & Push first if you fixed scripts.",
+            fmt_cmd(["tools/cloud.sh", "pipeline"], r_env),
+            lambda: _start_pipeline("Resume Pipeline (VM)", lambda: r_env, "resume"),
+            step="resume",
+            danger=True,
+            confirm=f"Resume Pipeline (RESUME=1, from last checkpoint) for '{st.tag}' ({'keep VM' if st.no_delete else 'auto-delete VM'})?",
+        ),
+        _act(
+            "PIPELINE", "Pipeline Logs",
+            "Streams ~/doha-pipeline.log live from the VM directly inside the right pane.",
+            "Safe to close anytime; tmux 'pipeline' keeps running on the VM.",
+            fmt_cmd(["tools/cloud.sh", "pipeline-logs"]),
+            lambda: streamer.start("VM Pipeline Logs", ["tools/cloud.sh", "pipeline-logs"], raw_mode=False),
+        ),
+        _act(
+            "PIPELINE", "Validate Pipeline",
+            "End-to-end verification scorecard: checks VM/tmux, GitHub Release assets & sizes, OTA JSON feeds, and latest Drive restic snapshot.",
+            "Works even after the VM auto-deletes.",
+            fmt_cmd(["tools/cloud.sh", "validate"], val_env),
+            lambda: streamer.start("Validate Pipeline", ["tools/cloud.sh", "validate"], extra_env=val_env or None),
+        ),
+        _act(
+            "PIPELINE", "Stop Pipeline",
+            "Stops tmux 'pipeline', 'doha', and 'backup' sessions cleanly on the VM.",
+            "Use to abort an active unattended pipeline.",
+            fmt_cmd(["tools/cloud.sh", "pipeline-stop"]),
+            lambda: streamer.start("Stop Pipeline", ["tools/cloud.sh", "pipeline-stop"]),
+            danger=True,
+            confirm="Stop tmux 'pipeline', 'doha', and 'backup' on the VM?",
+        ),
+        _act(
+            "PIPELINE", "Publish Stable Release",
+            "Uploads all built artifacts in /mnt/build/zips to a stable GitHub Release under the active TAG.",
+            "Press [t] first to set TAG (default auto completion date). For experimental builds, use Sprint 3.",
+            fmt_cmd(["tools/cloud.sh", "release"], {"TAG": st.tag} if st.tag != "auto" else {}),
+            lambda: streamer.start("Publish Release", ["tools/cloud.sh", "release"], extra_env=({"TAG": st.tag} if st.tag != "auto" else None)),
+            danger=True,
+            confirm=f"Publish /mnt/build/zips as a STABLE GitHub Release ({'auto completion-date tag' if st.tag == 'auto' else st.tag})?",
+        ),
+        _act(
+            "PIPELINE", "Update OTA Feed",
+            "Writes ota/<channel>/doha.json and ota/<channel>/doha_changelog.txt in your repo (supports --dry-run preview).",
+            "Remove --dry-run to write & push.",
+            f"tools/cloud.sh ota {shlex.quote(st.tag)} <owner/repo> [--dry-run]",
+            lambda: None,
+            inp={"label": "OTA tag [--dry-run]", "default": f"{st.tag} --dry-run", "on_submit": _run_ota},
+        ),
+
         {"type": "SPACER"},
-        {"type": "HEADER", "tab": "ship", "cat": "PIPELINE", "label": "SPRINT 3 · SHIP PIPELINE"},
-        {
-            "type": "ACTION",
-            "cat": "PIPELINE",
-            "step": "pipeline",
-            "label": "6. Full Pipeline",
-            "desc": "1-command unattended pipeline: auto-creates VM if missing, runs Stage 0 Drive restore, syncs (optional), builds, publishes GitHub Release + OTA in parallel with Drive backup, and self-deletes VM (unless NO_DELETE=1).",
-            "warn": "FRESH RUN WIPES /mnt/build/zips/* AND BUILDS STAGE 1 FROM SCRATCH! If Debloat (user) already finished on this VM, use 'Resume Pipeline' instead.",
-            "tip": "Opens launch options modal (Sync ON/OFF, Drive Restore, Variants, Backup mode, VM Auto-Delete) before starting.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "pipeline"], p_env),
-            "danger": True,
-            "inline": True,
-            "modal": "pipeline_launch",
-            "fn": lambda: streamer.start(
-                "Full Pipeline (VM)",
-                ["tools/cloud.sh", "pipeline"],
-                extra_env=st.pipeline_env(),
-                on_success=lambda: (
-                    st.mark_done("pipeline"),
-                    streamer.start("Pipeline Logs", ["tools/cloud.sh", "pipeline-logs"]),
-                ),
-            ),
-        },
-        {
-            "type": "ACTION",
-            "cat": "PIPELINE",
-            "step": "resume",
-            "label": "7. Resume Pipeline",
-            "desc": "Resumes the VM pipeline from the last completed checkpoint with RESUME=1: skips any variant whose zip + ~/build.prop.<channel> already exist on the VM (jumping straight to Release/OTA if all builds finished).",
-            "tip": "Launches inline right inside TUI! Run 1. Commit & Push first if you fixed scripts.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "pipeline"], r_env),
-            "danger": True,
-            "inline": True,
-            "confirm": f"Resume Pipeline (RESUME=1, from last checkpoint) for '{st.tag}' ({'keep VM' if st.no_delete else 'auto-delete VM'})?",
-            "fn": lambda: streamer.start(
-                "Resume Pipeline (VM)",
-                ["tools/cloud.sh", "pipeline"],
-                extra_env=r_env,
-                on_success=lambda: (
-                    st.mark_done("resume"),
-                    streamer.start("Pipeline Logs", ["tools/cloud.sh", "pipeline-logs"]),
-                ),
-            ),
-        },
-        {
-            "type": "ACTION",
-            "cat": "PIPELINE",
-            "label": "Pipeline Logs",
-            "desc": "Streams ~/doha-pipeline.log live from the VM directly inside the right pane so you can monitor all 5 pipeline stages.",
-            "tip": "Streams inline. Safe to close anytime; the VM tmux 'pipeline' keeps running.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "pipeline-logs"]),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start("VM Pipeline Logs", ["tools/cloud.sh", "pipeline-logs"], raw_mode=False),
-        },
-        {
-            "type": "ACTION",
-            "cat": "PIPELINE",
-            "label": "Validate Pipeline",
-            "desc": "End-to-end verification scorecard: checks VM/tmux status, GitHub Release assets & sizes (Debloat + boot/dtbo/vbmeta, plus Vanilla if enabled), cross-validates OTA JSON feed(s) against release bytes, and verifies the latest Google Drive restic snapshot.",
-            "tip": "Works even after the VM auto-deletes! Streams full PASS/WARN/FAIL report inline.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "validate"], {**({"TAG": st.tag} if st.tag != "auto" else {}), **({"WITH_VANILLA": "1"} if st.with_vanilla else {})}),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start("Validate Pipeline", ["tools/cloud.sh", "validate"], extra_env=({**({"TAG": st.tag} if st.tag != "auto" else {}), **({"WITH_VANILLA": "1"} if st.with_vanilla else {})} or None)),
-        },
-        {
-            "type": "ACTION",
-            "cat": "PIPELINE",
-            "label": "Stop Pipeline",
-            "desc": "Stops tmux 'pipeline', 'doha', and 'backup' sessions cleanly on the VM.",
-            "tip": "Use only if you want to abort an active unattended pipeline.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "pipeline-stop"]),
-            "danger": True,
-            "inline": True,
-            "confirm": "Stop tmux 'pipeline', 'doha', and 'backup' on the VM?",
-            "fn": lambda: streamer.start("Stop Pipeline", ["tools/cloud.sh", "pipeline-stop"]),
-        },
+        # ── SPRINT 3 · TEST BUILD (Pre-Release Pipeline + Risk Warning + E2B) ──
+        _hdr("test", "TEST", "SPRINT 3 · TEST BUILD (PRE-RELEASE)"),
+        _act(
+            "TEST", "T1. Full Test Pipeline (Pre-Release)",
+            "Unattended end-to-end test pipeline: auto-creates/sets up VM, restores Drive cache, builds, verifies, publishes a GitHub PRE-RELEASE (*-test tag + [!WARNING] risk banner), skips stable OTA feeds (NO_OTA=1), backs up to Drive, and self-deletes VM.",
+            "Opens launch options modal in Pre-Release mode. Never overwrites stable OTA channels.",
+            fmt_cmd(["tools/cloud.sh", "pipeline"], tp_env),
+            lambda: _start_pipeline("Test Pipeline (Pre-Release)", st.test_pipeline_env, "test_pipeline"),
+            step="test_pipeline",
+            danger=True,
+            modal="pipeline_launch",
+            test_mode=True,
+            warn="PRE-RELEASE TEST BUILD: publishes under *-test tag with --prerelease & user risk warning. Stable OTA feeds are skipped (NO_OTA=1).",
+            warn_level="caution",
+        ),
+        _act(
+            "TEST", "T2. Quick Test Pipeline (Skip Sync)",
+            "Fast incremental unattended test pipeline with SKIP_SYNC=1 + TEST_BUILD=1 + PRERELEASE=1 + NO_OTA=1 for rapid kernel, HAL, or ROM patch iterations.",
+            "Reuses existing VM tree/ccache and publishes a GitHub Pre-Release (*-test) with risk warning.",
+            fmt_cmd(["tools/cloud.sh", "pipeline"], tp_quick_env),
+            lambda: _start_pipeline("Quick Test Pipeline (Skip Sync)", lambda: st.test_pipeline_env(skip_sync=True), "test_pipeline"),
+            danger=True,
+            confirm="Launch Quick Test Pipeline (SKIP_SYNC=1, PRE-RELEASE *-test tag, NO stable OTA)?",
+            warn="Skips repo sync for fast iteration. Publishes as GitHub Pre-Release with experimental risk warning.",
+            warn_level="caution",
+        ),
+        _act(
+            "TEST", "T3. Publish Pre-Release (GH)",
+            "Uploads /mnt/build/zips to GitHub with --prerelease under a *-test tag and prepends the [!WARNING] experimental risk banner. Does NOT touch stable OTA.",
+            "Use after a manual build when you want testers to try an experimental build safely.",
+            fmt_cmd(["tools/cloud.sh", "release"], pre_rel_env),
+            lambda: streamer.start("Publish Pre-Release (GH)", ["tools/cloud.sh", "release"], extra_env=pre_rel_env),
+            danger=True,
+            confirm=f"Publish /mnt/build/zips as GitHub PRE-RELEASE ({'auto *-test tag' if st.tag == 'auto' else st.tag}) with user risk warning?",
+        ),
+        _act(
+            "TEST", "T4. Test Pipeline Logs",
+            "Streams live ~/doha-pipeline.log from the active VM test pipeline directly in the right pane.",
+            "Safe to close anytime; tmux 'pipeline' keeps running on the VM.",
+            fmt_cmd(["tools/cloud.sh", "pipeline-logs"]),
+            lambda: streamer.start("Test Pipeline Logs", ["tools/cloud.sh", "pipeline-logs"], raw_mode=False),
+        ),
+        _act(
+            "TEST", "T5. Stop Test Pipeline",
+            "Stops tmux 'pipeline', 'doha', and 'backup' sessions cleanly on the VM.",
+            "Use to abort an active test pipeline.",
+            fmt_cmd(["tools/cloud.sh", "pipeline-stop"]),
+            lambda: streamer.start("Stop Test Pipeline", ["tools/cloud.sh", "pipeline-stop"]),
+            danger=True,
+            confirm="Stop active test pipeline on the VM?",
+        ),
+        _act(
+            "E2B", "T6. Mainline Kernel (E2B)",
+            "Fast Linux 7.4 mainline kernel test build in E2B sandbox (no GCP VM needed). Auto-resumes paused sandboxes, builds boot-mainline-7.img, and downloads locally.",
+            "Opens E2B options modal (Size, Mode, Resume/Fresh, Template). Runs detached in background.",
+            fmt_cmd(_e2b_build_argv()),
+            _launch_e2b_build,
+            modal="e2b_launch",
+        ),
+        _act(
+            "E2B", "Mainline E2B Logs",
+            "Re-attaches to the live persistent E2B kernel build log (./out-mainline/e2b-live.log).",
+            "Safe to close anytime — never stops the background E2B build.",
+            "python3 tools/e2b_kernel.py logs",
+            lambda: streamer.start("Mainline E2B Logs", [sys.executable, "tools/e2b_kernel.py", "logs"], raw_mode=True, is_build_log=False),
+        ),
+        _act(
+            "E2B", "Stop / Cleanup E2B",
+            "Pauses a running E2B build sandbox (preserving tree/logs), or deletes any saved paused sandbox when idle.",
+            "Pauses active builds safely; deletes idle paused sandboxes.",
+            "python3 tools/e2b_kernel.py stop | kill-paused",
+            _stop_or_cleanup_e2b,
+            danger=True,
+            confirm="Stop running E2B build (pausing sandbox) or delete saved paused sandbox?",
+        ),
+
         {"type": "SPACER"},
-        {"type": "HEADER", "tab": "build", "cat": "BUILD", "label": "MANUAL BUILD & LOGS"},
-        {
-            "type": "ACTION",
-            "cat": "BUILD",
-            "label": "Sync Repo (Manual)",
-            "desc": "Pulls latest pushed manifest on the VM and runs a manual 'repo sync' (with 429 fallback & clang/siso self-heal) in tmux 'doha' without starting a compile.",
-            "tip": "Starts sync in tmux 'doha' and streams live ~/build.log output in the right pane. Use 'Stop Build' to abort.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "sync"], {k: v for k, v in b_env.items() if k in ("SYNC_JOBS", "REPO_DEPTH")}),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start(
+        # ── SPRINT 4 · MANUAL BUILD & LOGS ──
+        _hdr("build", "BUILD", "SPRINT 4 · MANUAL BUILD & LOGS"),
+        _act(
+            "BUILD", "Sync Repo (Manual)",
+            "Pulls latest pushed manifest on the VM and runs manual 'repo sync' (with 429 fallback & clang/siso self-heal) without compiling.",
+            "Streams live ~/build.log in the right pane. Use 'Stop Build' to abort.",
+            fmt_cmd(["tools/cloud.sh", "sync"], {k: v for k, v in b_env.items() if k in ("SYNC_JOBS", "REPO_DEPTH")}),
+            lambda: streamer.start(
                 "Manual Repo Sync",
                 ["tools/cloud.sh", "sync"],
                 extra_env={k: v for k, v in b_env.items() if k in ("SYNC_JOBS", "REPO_DEPTH")},
-                on_success=lambda: streamer.start(
-                    "Repo Sync Logs", ["tools/cloud.sh", "logs", "--full"], raw_mode=True, is_build_log=False
-                ),
+                on_success=lambda: streamer.start("Repo Sync Logs", ["tools/cloud.sh", "logs", "--full"], raw_mode=True, is_build_log=False),
             ),
-        },
-        {
-            "type": "ACTION",
-            "cat": "BUILD",
-            "label": "Start Mainline Build (Linux 7.4)" if st.branch == "mainline" else "Start Build",
-            "desc": (
-                "Runs build-mainline.sh on the GCP VM (Linux 7.4 + crDroid 13.2 + open HALs), uploads MODEM_IMG/BT_IMG and optional private camera headers, and copies boot.img + super_*.img to zips/."
+        ),
+        _act(
+            "BUILD",
+            "Start Mainline Build (Linux 7.4)" if st.branch == "mainline" else "Start Build",
+            (
+                "Runs build-mainline.sh on the GCP VM (Linux 7.4 + crDroid 13.2 + open HALs), uploads MODEM_IMG/BT_IMG and optional private camera headers, and copies boot.img + super*.img to zips/."
                 if st.branch == "mainline"
-                else "Pulls latest pushed commits on the VM, syncs sources, applies all 34 patches, and launches crDroid build in tmux 'doha'."
+                else "Pulls latest pushed commits on the VM, syncs sources, applies all patches, and launches crDroid build in tmux 'doha'."
             ),
-            "warn": "REUSE TIP: Builds VARIANT=user and saves ~/build.prop.<variant>. When done, run 'Resume Pipeline' (NOT fresh Full Pipeline) so Stage 1 is reused in seconds.",
-            "warn_level": "caution",
-            "tip": "Streams launch output directly in the right pane without switching screens.",
-            "cmd": fmt_cmd(["tools/cloud.sh", st.profile["flag"], "build"], b_env),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start(
+            "Streams launch output and auto-attaches to clean build logs.",
+            fmt_cmd(["tools/cloud.sh", st.profile["flag"], "build"], b_env),
+            lambda: streamer.start(
                 f"Start Build ({st.profile['name']})",
                 ["tools/cloud.sh", st.profile["flag"], "build"],
                 extra_env=b_env,
-                on_success=lambda: streamer.start(
-                    "Build Logs (Clean)",
-                    ["tools/cloud.sh", "logs"],
-                    raw_mode=False,
-                    is_build_log=True,
-                ),
+                on_success=lambda: streamer.start("Build Logs (Clean)", ["tools/cloud.sh", "logs"], raw_mode=False, is_build_log=True),
             ),
-        },
-        {
-            "type": "ACTION",
-            "cat": "BUILD",
-            "label": "Logs (Clean)",
-            "desc": "Streams formatted, noise-filtered build logs via tools/studio.py --logfmt directly in the right pane (suppresses compiler/AIDL/AAPT2/Kbuild noise).",
-            "tip": "Click [ Full Raw ] or press w anytime to switch to raw unfiltered ~/build.log.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "logs"]),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start("Build Logs (Clean)", ["tools/cloud.sh", "logs"], raw_mode=False, is_build_log=True),
-        },
-        {
-            "type": "ACTION",
-            "cat": "BUILD",
-            "label": "Logs (Full Raw)",
-            "desc": "Streams the entire raw ~/build.log from byte 0 completely as-is with zero filtering or reformatting.",
-            "tip": "Best for inspecting full compiler errors or exact ninja lines. Click [ Clean ] to switch back.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "logs", "--full"]),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start("Build Logs (Full Raw)", ["tools/cloud.sh", "logs", "--full"], raw_mode=True, is_build_log=True),
-        },
-        {
-            "type": "ACTION",
-            "cat": "BUILD",
-            "label": "Build State",
-            "desc": "Shows whether build.exit exists (0 = success), active tmux sessions, and the last 3 lines of ~/build.log.",
-            "tip": "Quick one-shot status check in the right pane.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "state"]),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start("Build State", ["tools/cloud.sh", "state"]),
-        },
-        {
-            "type": "ACTION",
-            "cat": "BUILD",
-            "label": "Verify Zips",
-            "desc": "Checks /mnt/build/zips on the VM for a releasable zip plus matching boot.img, dtbo.img, and vbmeta.img.",
-            "tip": "Streams verification output directly in the right pane.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "verify"]),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start("Verify Artifacts", ["tools/cloud.sh", "verify"]),
-        },
-        {
-            "type": "ACTION",
-            "cat": "BUILD",
-            "label": "Stop Build",
-            "desc": "Kills tmux 'doha' plus any lingering repo/git-remote-https sync processes cleanly on the VM.",
-            "tip": "Use before restarting a sync or changing build flags.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "stop"]),
-            "danger": True,
-            "inline": True,
-            "confirm": "Stop tmux 'doha' and any running repo/git sync on the VM?",
-            "fn": lambda: streamer.start("Stop Build", ["tools/cloud.sh", "stop"]),
-        },
-        {
-            "type": "ACTION",
-            "cat": "E2B",
-            "label": "Mainline Kernel (E2B)",
-            "desc": "Fully automated Linux 7.4 mainline kernel build in E2B (Hobby max 8 vCPU / 8 GB / 30 GB disk). Auto-prompts API key if missing, auto-builds debian:trixie/Clang 19 template if stale, auto-resumes paused sandboxes, runs detached in background, pauses on error, and deletes sandbox only after verified local download.",
-            "tip": "Opens options modal (Size, Mode, Resume/Fresh, Template). Safe to switch tabs or close log — build keeps running in background.",
-            "cmd": fmt_cmd(_e2b_build_argv()),
-            "danger": False,
-            "inline": True,
-            "modal": "e2b_launch",
-            "fn": _launch_e2b_build,
-        },
-        {
-            "type": "ACTION",
-            "cat": "E2B",
-            "label": "Mainline E2B Logs",
-            "desc": "Re-attaches to the live persistent E2B kernel build log (./out-mainline/e2b-live.log) so you can monitor progress anytime, even after switching tabs, closing the log pane, or restarting the TUI.",
-            "tip": "Safe to close anytime (Esc/c) — only closes the log viewer, never stops the background E2B build.",
-            "cmd": "python3 tools/e2b_kernel.py logs",
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start(
-                "Mainline E2B Logs",
-                [sys.executable, "tools/e2b_kernel.py", "logs"],
-                raw_mode=True,
-                is_build_log=False,
-            ),
-        },
-        {
-            "type": "ACTION",
-            "cat": "E2B",
-            "label": "Stop / Cleanup E2B",
-            "desc": "If a background E2B build is running, stops it cleanly (pausing the sandbox to keep its tree/logs). Otherwise deletes any saved paused sandbox.",
-            "tip": "Pauses active builds safely; deletes idle paused sandboxes when you no longer need them.",
-            "cmd": "python3 tools/e2b_kernel.py stop | kill-paused",
-            "danger": True,
-            "inline": True,
-            "confirm": "Stop running E2B build (pausing sandbox) or delete saved paused sandbox?",
-            "fn": _stop_or_cleanup_e2b,
-        },
+            warn="REUSE TIP: Saves ~/build.prop.<variant>. When done, use 'Resume Pipeline' or 'T3. Publish Pre-Release (GH)' instead of wiping zips.",
+            warn_level="caution",
+        ),
+        _act(
+            "BUILD", "Logs (Clean)",
+            "Streams formatted, noise-filtered build logs via tools/studio.py --logfmt directly in the right pane.",
+            "Click [ Full Raw ] or press w anytime to switch to raw unfiltered ~/build.log.",
+            fmt_cmd(["tools/cloud.sh", "logs"]),
+            lambda: streamer.start("Build Logs (Clean)", ["tools/cloud.sh", "logs"], raw_mode=False, is_build_log=True),
+        ),
+        _act(
+            "BUILD", "Logs (Full Raw)",
+            "Streams the entire raw ~/build.log from byte 0 completely as-is with zero filtering.",
+            "Best for inspecting full compiler errors or exact ninja lines.",
+            fmt_cmd(["tools/cloud.sh", "logs", "--full"]),
+            lambda: streamer.start("Build Logs (Full Raw)", ["tools/cloud.sh", "logs", "--full"], raw_mode=True, is_build_log=True),
+        ),
+        _act(
+            "BUILD", "Build State",
+            "Shows whether build.exit exists (0 = success), active tmux sessions, and the last 3 lines of ~/build.log.",
+            "Quick one-shot status check in the right pane.",
+            fmt_cmd(["tools/cloud.sh", "state"]),
+            lambda: streamer.start("Build State", ["tools/cloud.sh", "state"]),
+        ),
+        _act(
+            "BUILD", "Verify Artifacts",
+            "Checks /mnt/build/zips on the VM for verified release zips + boot/dtbo/vbmeta (or mainline boot*.img + SHA256SUMS).",
+            "Streams checksum verification directly in the right pane.",
+            fmt_cmd(["tools/cloud.sh", "verify"]),
+            lambda: streamer.start("Verify Artifacts", ["tools/cloud.sh", "verify"]),
+        ),
+        _act(
+            "BUILD", "Stop Build",
+            "Kills tmux 'doha' plus any lingering repo/git sync processes cleanly on the VM.",
+            "Use before restarting a sync or changing build flags.",
+            fmt_cmd(["tools/cloud.sh", "stop"]),
+            lambda: streamer.start("Stop Build", ["tools/cloud.sh", "stop"]),
+            danger=True,
+            confirm="Stop tmux 'doha' and any running repo/git sync on the VM?",
+        ),
+
         {"type": "SPACER"},
-        {"type": "HEADER", "tab": "device", "cat": "DEVICE", "label": "RELEASE & DEVICE"},
-        {
-            "type": "ACTION",
-            "cat": "PIPELINE",
-            "label": "Fetch Releases (GH)",
-            "desc": "Opens an in-TUI picker for all GitHub Releases (latest + previous tags) and streams the download + SHA-256 verification into ./gcp-out/<tag>/.",
-            "tip": "Stays 100% inside the TUI (no GCP VM needed).",
-            "cmd": fmt_cmd(["tools/cloud.sh", "fetch"]),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: _open_gh_release_picker(for_flash=False),
-        },
-        {
-            "type": "ACTION",
-            "cat": "PIPELINE",
-            "label": "Publish Release",
-            "desc": "Uploads all built zips/images in /mnt/build/zips to GitHub Release under the active TAG.",
-            "tip": "Press [t] first to set TAG (default crdroid-YYYYMMDD). Streams inline.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "release"], {"TAG": st.tag} if st.tag != "auto" else {}),
-            "danger": True,
-            "inline": True,
-            "confirm": f"Publish /mnt/build/zips to GitHub Release ({'auto completion-date tag' if st.tag == 'auto' else st.tag})?",
-            "fn": lambda: streamer.start("Publish Release", ["tools/cloud.sh", "release"], extra_env=({"TAG": st.tag} if st.tag != "auto" else None)),
-        },
-        {
-            "type": "ACTION",
-            "cat": "PIPELINE",
-            "label": "Update OTA Feed",
-            "desc": "Writes ota/<channel>/doha.json and ota/<channel>/doha_changelog.txt in your repo (supports --dry-run preview).",
-            "tip": "Remove --dry-run to write & push. Streams inline.",
-            "cmd": f"tools/cloud.sh ota {shlex.quote(st.tag)} <owner/repo> [--dry-run]",
-            "danger": False,
-            "inline": True,
-            "input": {"label": "OTA tag [--dry-run]", "default": f"{st.tag} --dry-run", "on_submit": _run_ota},
-            "fn": lambda: None,
-        },
-        {
-            "type": "ACTION",
-            "cat": "VM",
-            "label": "SSH into VM",
-            "desc": "Opens an interactive SSH terminal on the GCP build VM.",
-            "tip": "Opens VM shell (switches to terminal until you exit SSH).",
-            "cmd": fmt_cmd(["tools/cloud.sh", "ssh"]),
-            "danger": False,
-            "inline": False,
-            "fn": lambda: run_cmd(["tools/cloud.sh", "ssh"], pause=False),
-        },
-        {
-            "type": "ACTION",
-            "cat": "VM",
-            "label": "Pause VM (Keep NVMe)",
-            "desc": "Stops the GCP VM with --discard-local-ssd=false so vCPU/RAM billing drops to $0/hr while keeping your /mnt/build tree, out/, and ccache intact during testing.",
-            "warn": "NVMe storage stays billed (~$0.04/hr) while paused. Delete VM once testing is done.",
-            "warn_level": "caution",
-            "tip": "Prevents the 30-min idle auto-delete from wiping your VM while you flash & test.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "pause"]),
-            "danger": False,
-            "inline": True,
-            "confirm": "Pause VM and keep Local NVMe (~$0.04/hr, $0 compute)?",
-            "fn": lambda: streamer.start(
-                "Pause VM (Keep NVMe)",
-                ["tools/cloud.sh", "pause"],
-                on_success=lambda: st.refresh_health(),
-                on_failure=lambda: st.refresh_health(),
-            ),
-        },
-        {
-            "type": "ACTION",
-            "cat": "VM",
-            "label": "Resume VM",
-            "desc": "Starts a paused GCP VM, remounts your preserved Local NVMe (/mnt/build) and swap, and re-arms the 30-minute idle auto-delete watchdog.",
-            "tip": "Use after Pause VM to continue incremental builds or run Drive Backup.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "resume"]),
-            "danger": False,
-            "inline": True,
-            "fn": lambda: streamer.start(
-                "Resume GCP VM",
-                ["tools/cloud.sh", "resume"],
-                on_success=lambda: st.refresh_health(),
-                on_failure=lambda: st.refresh_health(),
-            ),
-        },
-        {
-            "type": "ACTION",
-            "cat": "VM",
-            "label": "Delete VM",
-            "desc": "Permanently deletes the GCP instance and its ephemeral local NVMe disks to stop cloud billing immediately.",
-            "tip": "Always ensure Publish Release and Drive Backup finished first! Confirms inside TUI.",
-            "cmd": fmt_cmd(["tools/cloud.sh", "delete"]),
-            "danger": True,
-            "inline": True,
-            "confirm": "Delete the GCP VM now? (Ensure fetch & backup finished!)",
-            "fn": lambda: streamer.start("Delete GCP VM", ["tools/cloud.sh", "delete"]),
-        },
-        {
-            "type": "ACTION",
-            "cat": "DEVICE",
-            "label": "Flash ROM (1-Click)",
-            "desc": (
-                "[Desktop Only — unavailable in Termux] Pick any GitHub Release (latest or previous), auto-download & verify SHA-256, then flash boot/dtbo/vbmeta + sideload."
-                if IS_TERMUX else
-                "One-click GitHub Release flasher inside the TUI: pick any release & variant, confirm, and stream download + SHA-256 verify + fastboot/ADB flash inline."
-            ),
-            "tip": (
-                "USB fastboot/ADB flashing requires a desktop PC (Linux/macOS/Windows). Use Fetch Releases (GH) to download on Termux."
-                if IS_TERMUX else
-                "Stays 100% inside the TUI with live progress and inline confirmation."
-            ),
-            "cmd": "python3 tools/studio.py --gh-fetch --flash",
-            "danger": True,
-            "inline": True,
-            "fn": lambda: _open_gh_release_picker(for_flash=True),
-        },
-        {
-            "type": "ACTION",
-            "cat": "DEVICE",
-            "label": "Fastboot Boot Mainline (RAM)",
-            "desc": (
-                "[Desktop Only — unavailable in Termux] Boots ./out-mainline/latest-e2b/boot-mainline-7.img in RAM without flashing."
-                if IS_TERMUX else
-                "Non-destructive RAM-only 'fastboot boot' of ./out-mainline/latest-e2b/boot-mainline-7.img. Never touches flash; reboot returns straight to crDroid 4.14."
-            ),
-            "tip": "Put Moto G8 Plus into fastboot mode first (adb reboot bootloader). 100% non-destructive.",
-            "cmd": "python3 tools/e2b_kernel.py boot-latest",
-            "danger": False,
-            "inline": True,
-            "confirm": "RAM-only fastboot boot latest mainline image on connected Moto G8 Plus? (Does NOT flash.)",
-            "fn": (
-                (lambda: streamer.start("Fastboot Boot (Desktop Only)", [sys.executable, "-c", "print('✖ USB fastboot is not supported in Termux.'); raise SystemExit(2)"]))
-                if IS_TERMUX else
-                (lambda: streamer.start("Fastboot Boot Mainline (RAM)", [sys.executable, "tools/e2b_kernel.py", "boot-latest"]))
-            ),
-        },
-        {
-            "type": "ACTION",
-            "cat": "DEVICE",
-            "label": "Stock Firmware (Fresh)",
-            "desc": (
-                "[Download-only in Termux; USB flash requires Desktop] Opens an in-TUI Lolinet channel & build picker to download official Moto G8 Plus stock firmware."
-                if IS_TERMUX else
-                "Full fresh install inside the TUI: auto-detects connected Moto G8 Plus country/carrier (ADB/Fastboot), picks Lolinet stock build, verifies MD5, and flashes flashfile.xml inline."
-            ),
-            "tip": (
-                "Termux cannot flash over USB; downloads stock zip inline inside the TUI."
-                if IS_TERMUX else
-                "Wipes userdata & reflashes stock partitions (bootloader stays unlocked). Stays 100% inside the TUI."
-            ),
-            "cmd": "python3 tools/studio.py --stock-fw" + (" --download-only" if IS_TERMUX else ""),
-            "danger": True,
-            "inline": True,
-            "fn": _open_stock_fw_picker,
-        },
-        {
-            "type": "ACTION",
-            "cat": "DEVICE",
-            "label": "Device Check (ADB)",
-            "desc": (
-                "[Desktop Only — unavailable in Termux] Runs tools/device.sh check over USB ADB to verify Wi-Fi, tethering, Dolby, SELinux, and EROFS."
-                if IS_TERMUX else
-                "Runs tools/device.sh check over ADB to verify Wi-Fi, tethering, Dolby, SELinux, and EROFS mounts after flashing."
-            ),
-            "tip": (
-                "USB ADB device checks require a desktop PC (Linux/macOS/Windows)."
-                if IS_TERMUX else
-                "Connect Moto G8 Plus via USB with ADB enabled. Streams inline."
-            ),
-            "cmd": "tools/device.sh check",
-            "danger": False,
-            "inline": True,
-            "fn": (
-                (lambda: streamer.start("Device Check (Desktop Only)", [sys.executable, "-c", "print('✖ USB ADB is not supported in Termux. Run Device Check from a desktop PC.'); raise SystemExit(2)"]))
-                if IS_TERMUX else
-                (lambda: streamer.start("Device Check (ADB)", ["tools/device.sh", "check"]))
-            ),
-        },
-        {
-            "type": "ACTION",
-            "cat": "DEVICE",
-            "label": "ADB Perf Audit",
-            "desc": (
-                "[Desktop Only — unavailable in Termux] Checks live thermal ceiling (45°C), schedutil, lmkd PSI, zram, and hardened sysctls over USB ADB."
-                if IS_TERMUX else
-                "Checks live thermal ceiling (45°C), schedutil rate limits, lmkd PSI, app freezer, zram, and hardened sysctls over ADB."
-            ),
-            "tip": (
-                "USB ADB audits require a desktop PC (Linux/macOS/Windows)."
-                if IS_TERMUX else
-                "Connect Moto G8 Plus via USB with ADB enabled. Streams inline."
-            ),
-            "cmd": fmt_cmd(["tools/device.sh", "perf"]),
-            "danger": False,
-            "inline": True,
-            "fn": (
-                (lambda: streamer.start("ADB Perf Audit (Desktop Only)", [sys.executable, "-c", "print('✖ USB ADB is not supported in Termux. Run ADB Perf Audit from a desktop PC.'); raise SystemExit(2)"]))
-                if IS_TERMUX else
-                (lambda: streamer.start("ADB Perf & Hardening Audit", ["tools/device.sh", "perf"]))
-            ),
-        },
-        {
-            "type": "ACTION",
-            "cat": "DEVICE",
-            "label": "Scan Bugreport",
-            "desc": "Runs tools/studio.py --bugreport against a captured Android bugreport to surface panics, SELinux denials, and errors.",
-            "tip": "Enter '<path>' or '<path> <area>' (panics/crashes/selinux/binder-hal/memory-lmkd/storage/telephony/connectivity/audio-video/drm/thermal-power/permissions/diagnostics).",
-            "cmd": "tools/studio.py --bugreport [--area <area>] <bugreport.zip>",
-            "danger": False,
-            "inline": True,
-            "input": {"label": "Bugreport path [area]", "default": "", "on_submit": _run_bugreport},
-            "fn": lambda: None,
-        },
+        # ── SPRINT 5 · DEVICE & FLASH ──
+        _hdr("device", "DEVICE", "SPRINT 5 · DEVICE & FLASH"),
+        _act(
+            "PIPELINE", "Fetch Releases (GH)",
+            "Opens an in-TUI picker for all GitHub Releases & Pre-Releases (tagged ⚠ PRE-RELEASE) and streams download + SHA-256 verification into ./gcp-out/<tag>/.",
+            "Stays 100% inside the TUI (no GCP VM needed).",
+            fmt_cmd(["tools/cloud.sh", "fetch"]),
+            lambda: _open_gh_release_picker(for_flash=False),
+        ),
+        _act(
+            "DEVICE", "Flash ROM (1-Click)",
+            "[Desktop Only] Pick any GitHub Release or Pre-Release, auto-download & verify SHA-256, then flash via fastboot/ADB."
+            if IS_TERMUX else
+            "One-click GitHub Release/Pre-Release flasher: pick tag & variant, confirm, and stream download + SHA-256 verify + fastboot/ADB flash inline.",
+            "USB flashing requires a desktop PC." if IS_TERMUX else "Pre-releases show an explicit risk confirmation before flashing.",
+            "python3 tools/studio.py --gh-fetch --flash",
+            lambda: _open_gh_release_picker(for_flash=True),
+            danger=True,
+        ),
+        _act(
+            "DEVICE", "Mainline Flash (Slot _a)",
+            "[Desktop Only] Flashes mainline Linux 7.4 images to the inactive slot via tools/device.sh mainline-flash."
+            if IS_TERMUX else
+            "Flashes mainline Linux 7.4 images to the inactive A/B slot (keeping your daily-driver slot intact for instant rollback).",
+            "Put Moto G8 Plus into fastboot mode first. Keeps your other slot untouched.",
+            "tools/device.sh mainline-flash",
+            _desktop_fn("Mainline Flash (Slot _a)", ["tools/device.sh", "mainline-flash"], "✖ USB fastboot is not supported in Termux."),
+            danger=True,
+            confirm="Flash mainline Linux 7.4 test images to the inactive slot on connected Moto G8 Plus?",
+        ),
+        _act(
+            "DEVICE", "Fastboot Boot Mainline (RAM)",
+            "[Desktop Only] Non-destructive RAM-only 'fastboot boot' of ./out-mainline/latest-e2b/boot-mainline-7.img."
+            if IS_TERMUX else
+            "Non-destructive RAM-only 'fastboot boot' of ./out-mainline/latest-e2b/boot-mainline-7.img. Never touches flash; reboot returns to crDroid.",
+            "Put Moto G8 Plus into fastboot mode first. 100% non-destructive.",
+            "python3 tools/e2b_kernel.py boot-latest",
+            _desktop_fn("Fastboot Boot Mainline (RAM)", [sys.executable, "tools/e2b_kernel.py", "boot-latest"], "✖ USB fastboot is not supported in Termux."),
+            confirm="RAM-only fastboot boot latest mainline image on connected Moto G8 Plus? (Does NOT flash.)",
+        ),
+        _act(
+            "DEVICE", "Device Check (ADB)",
+            "[Desktop Only] Runs tools/device.sh check over USB ADB (Wi-Fi, tethering, Dolby, SELinux, EROFS)."
+            if IS_TERMUX else
+            "Runs tools/device.sh check over ADB to verify Wi-Fi, tethering, Dolby, SELinux, and EROFS mounts after flashing.",
+            "Connect Moto G8 Plus via USB with ADB enabled.",
+            "tools/device.sh check",
+            _desktop_fn("Device Check (ADB)", ["tools/device.sh", "check"], "✖ USB ADB is not supported in Termux."),
+        ),
+        _act(
+            "DEVICE", "Mainline Verify (ADB)",
+            "[Desktop Only] Runs tools/device.sh mainline-verify over ADB to check Linux 7.4 kernel, HALs, modem, Wi-Fi, and GPU."
+            if IS_TERMUX else
+            "Runs tools/device.sh mainline-verify over ADB to verify Linux 7.4 kernel, open HALs, modem, Wi-Fi, and GPU bringup.",
+            "Use right after booting a mainline test build.",
+            "tools/device.sh mainline-verify",
+            _desktop_fn("Mainline Verify (ADB)", ["tools/device.sh", "mainline-verify"], "✖ USB ADB is not supported in Termux."),
+        ),
+        _act(
+            "DEVICE", "Mainline Tune (Charger/ISP)",
+            "[Desktop Only] Runs tools/device.sh mainline-tune over ADB for post-boot charger/GPU/ISP diagnostics."
+            if IS_TERMUX else
+            "Runs tools/device.sh mainline-tune over ADB to inspect/tune charger, GPU/ISP, and camera sensor bringup.",
+            "Connect Moto G8 Plus booted on mainline via USB ADB.",
+            "tools/device.sh mainline-tune",
+            _desktop_fn("Mainline Tune (ADB)", ["tools/device.sh", "mainline-tune"], "✖ USB ADB is not supported in Termux."),
+        ),
+        _act(
+            "DEVICE", "ADB Perf Audit",
+            "[Desktop Only] Checks live thermal ceiling (45°C), schedutil, lmkd PSI, zram, and hardened sysctls over USB ADB."
+            if IS_TERMUX else
+            "Checks live thermal ceiling (45°C), schedutil rate limits, lmkd PSI, app freezer, zram, and hardened sysctls over ADB.",
+            "Connect Moto G8 Plus via USB with ADB enabled.",
+            fmt_cmd(["tools/device.sh", "perf"]),
+            _desktop_fn("ADB Perf & Hardening Audit", ["tools/device.sh", "perf"], "✖ USB ADB is not supported in Termux."),
+        ),
+        _act(
+            "DEVICE", "Scan Bugreport",
+            "Runs tools/studio.py --bugreport against a captured Android bugreport to surface panics, SELinux denials, and errors.",
+            "Enter '<path>' or '<path> <area>' (panics/crashes/selinux/binder-hal/memory-lmkd/storage/telephony/connectivity/audio-video/drm/thermal-power/permissions/diagnostics).",
+            "tools/studio.py --bugreport [--area <area>] <bugreport.zip>",
+            lambda: None,
+            inp={"label": "Bugreport path [area]", "default": "", "on_submit": _run_bugreport},
+        ),
+        _act(
+            "DEVICE", "Stock Firmware (Fresh)",
+            "[Download-only in Termux; USB flash requires Desktop] Opens Lolinet channel & build picker for official Moto G8 Plus stock firmware."
+            if IS_TERMUX else
+            "Full fresh install inside the TUI: auto-detects Moto G8 Plus carrier (ADB/Fastboot), picks Lolinet stock build, verifies MD5, and flashes flashfile.xml inline.",
+            "Downloads stock zip inline in Termux." if IS_TERMUX else "Wipes userdata & reflashes stock partitions (bootloader stays unlocked).",
+            "python3 tools/studio.py --stock-fw" + (" --download-only" if IS_TERMUX else ""),
+            _open_stock_fw_picker,
+            danger=True,
+        ),
     ]
     # Attach sprint tab id to every item based on its preceding section HEADER
     cur_tab = "prep"
@@ -2878,28 +2845,36 @@ def draw_config_modal(win, h: int, w: int, st: State, sel: int) -> None:
     safe_put(win, my + mh - 2, mx + 2, "↑↓ select  ·  Enter/Space toggle or edit  ·  Esc close", inner_w, curses.color_pair(C_MUTED))
 
 
-def _pipeline_modal_items(st: State) -> list[tuple[str, str, str, str]]:
-    """Return (key_hint, label, value, tone) rows for the Full Pipeline pre-launch selector."""
+def _pipeline_modal_items(st: State, test_mode: bool = False) -> list[tuple[str, str, str, str]]:
+    """Return (key_hint, label, value, tone) rows for the Pipeline pre-launch selector (stable or test pre-release)."""
     b_map = {
         "full": ("Full tree (src + out + ccache)", "green"),
         "minimal": ("Minimal (.repo + ccache only, FULL_TREE=0)", "teal"),
         "off": ("OFF (skip Drive backup, BACKUP=0)", "amber"),
     }
     b_val, b_tone = b_map.get(st.backup_mode, b_map["full"])
+    tag_preview = f"{st.tag}-test" if (test_mode and st.tag != "auto" and not st.tag.endswith("-test")) else (f"auto (*-test)" if test_mode else st.tag)
+    launch_lbl = "Launch Test Build" if test_mode else "Launch Pipeline"
+    launch_val = (
+        f"PRE-RELEASE ({tag_preview}) · ⚠ Risk Warning · NO stable OTA"
+        if test_mode
+        else f"Start Full Release Pipeline now (TAG={tag_preview})"
+    )
     return [
         ("s", "Repo Sync", "OFF — Keep sync off (SKIP_SYNC=1, fast)" if st.skip_sync else "ON — Sync upstream changes (repo sync)", "amber" if st.skip_sync else "green"),
         ("r", "Drive Restore", "ON — Auto-restore snapshot" if st.auto_restore else "OFF — Skip restore (AUTO_RESTORE=0)", "green" if st.auto_restore else "amber"),
-        ("a", "Build Variants", "Debloat + Vanilla (WITH_VANILLA=1)" if st.with_vanilla else "Debloat only (NikGapps)", "teal" if st.with_vanilla else "text"),
+        ("a", "Build Variants", "Mainline (Linux 7.4)" if st.branch == "mainline" else ("Debloat + Vanilla (WITH_VANILLA=1)" if st.with_vanilla else "Debloat only (NikGapps)"), "teal" if (st.with_vanilla or st.branch == "mainline") else "text"),
         ("b", "Drive Backup", b_val, b_tone),
         ("d", "VM After Ship", "Keep VM alive (NO_DELETE=1)" if st.no_delete else "Auto-delete VM after ship", "amber" if st.no_delete else "green"),
         ("u", "GCP VM Profile", "12 vCPU / 64G + 2x NVMe (Fallback)" if st.nvme_fallback else "10 vCPU / 48G + 1x NVMe (Default)", "amber" if st.nvme_fallback else "green"),
-        ("⏎", "Launch Pipeline", f"Start Full Pipeline now (TAG={st.tag})", "coral"),
+        ("⏎", launch_lbl, launch_val, "amber" if test_mode else "coral"),
     ]
 
 
-def draw_pipeline_modal(win, h: int, w: int, st: State, sel: int) -> None:
-    rows = _pipeline_modal_items(st)
-    my, mx, mh, mw = _draw_modal_frame(win, h, w, 74, len(rows) + 7, "Full Pipeline Options", "⏎ toggle/launch · y go · esc cancel")
+def draw_pipeline_modal(win, h: int, w: int, st: State, sel: int, test_mode: bool = False) -> None:
+    rows = _pipeline_modal_items(st, test_mode=test_mode)
+    title = "Test Build Pipeline (PRE-RELEASE · ⚠ RISK WARNING)" if test_mode else "Full Release Pipeline Options"
+    my, mx, mh, mw = _draw_modal_frame(win, h, w, 78, len(rows) + 7, title, "⏎ toggle/launch · y go · esc cancel")
     tone_map = {"text": C_TEXT, "amber": C_AMBER, "green": C_GREEN, "teal": C_TEAL, "coral": C_CORAL, "muted": C_MUTED}
     inner_w = mw - 4
     for idx, (k_hint, lbl, val, tone) in enumerate(rows):
@@ -4018,7 +3993,7 @@ def tui_main(stdscr) -> None:
             elif active_modal == "help":
                 draw_help_modal(stdscr, h, w)
             elif active_modal == "pipeline_launch":
-                draw_pipeline_modal(stdscr, h, w, st, pl_sel)
+                draw_pipeline_modal(stdscr, h, w, st, pl_sel, test_mode=bool(pending_modal_action and pending_modal_action.get("test_mode")))
             elif active_modal == "e2b_launch":
                 draw_e2b_modal(stdscr, h, w, st, pl_sel)
 
