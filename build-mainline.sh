@@ -54,7 +54,7 @@ CMDLINE_EXTRA=${CMDLINE_EXTRA-msm.separate_gpu_kms=1}
 DOHA_IMS_PLMN=${DOHA_IMS_PLMN:-405871}
 JOBS=${JOBS:-$(nproc)}
 WITH_GAPPS=${WITH_GAPPS:-1}
-DEBLOAT=${DEBLOAT:-0}
+DEBLOAT=${DEBLOAT:-$WITH_GAPPS}
 PRIVATE_CAMERA_REGS_DIR=${PRIVATE_CAMERA_REGS_DIR:-}
 CAMERA_BLOBS_DIR=${CAMERA_BLOBS_DIR:-}
 AUTO_FETCH_CAMERA_BLOBS=${AUTO_FETCH_CAMERA_BLOBS:-1}
@@ -627,9 +627,57 @@ do_build() {
     if [ -n "${ADB_KEY:-}" ]; then
       export BUILD_NUMBER="adbkey.$(date +%Y%m%d%H%M%S)"
     fi
+    # Release-safe build speedups & RAM-aware Soong/R8 guards carried forward from erofs
+    export SKIP_ABI_CHECKS=${SKIP_ABI_CHECKS:-true}
+    export USE_THINLTO_CACHE=${USE_THINLTO_CACHE:-true}
     if command -v ccache >/dev/null 2>&1; then
       export USE_CCACHE=1 CCACHE_EXEC
       CCACHE_EXEC=$(command -v ccache)
+      ccache --set-config=max_size="${CCACHE_SIZE:-80G}" >/dev/null 2>&1 || true
+      ccache --set-config=compression=true >/dev/null 2>&1 || true
+      ccache --set-config=compression_level=1 >/dev/null 2>&1 || true
+      ccache --set-config=compiler_check=content >/dev/null 2>&1 || true
+      ccache --set-config=inode_cache=true >/dev/null 2>&1 || true
+      ccache --set-config=base_dir=/ >/dev/null 2>&1 || true
+      ccache --set-config=hash_dir=false >/dev/null 2>&1 || true
+      ccache --set-config=sloppiness=time_macros,include_file_mtime,include_file_ctime,pch_defines,file_macro,locale,random_seed >/dev/null 2>&1 || true
+    fi
+    _host_ram_gb=$(awk '/MemTotal:/{printf "%d", $2/1048576}' /proc/meminfo 2>/dev/null || echo 64)
+    if [ "$_host_ram_gb" -le 56 ]; then
+      export GOMEMLIMIT="${GOMEMLIMIT:-28GiB}"
+      export NINJA_HIGHMEM_NUM_JOBS="${NINJA_HIGHMEM_NUM_JOBS:-2}"
+    elif [ "$_host_ram_gb" -le 96 ]; then
+      export GOMEMLIMIT="${GOMEMLIMIT:-46GiB}"
+      export NINJA_HIGHMEM_NUM_JOBS="${NINJA_HIGHMEM_NUM_JOBS:-3}"
+    fi
+    if [ -f "$SRC/build/soong/java/dex.go" ]; then
+      python3 - "$SRC/build/soong/java/dex.go" <<'PYEOF'
+import re, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+txt = p.read_text()
+pool_sym = "android.HighmemPool" if "android.HighmemPool" in txt else ("highmemPool" if "highmemPool" in txt else None)
+if pool_sym:
+    changed = [0]
+    for rule_name in ("r8", "d8r8", "d8IncR8"):
+        pat = re.compile(rf'({rule_name}\s*=\s*pctx\.AndroidStaticRule\(\s*"{rule_name}"\s*,\s*blueprint\.RuleParams\{{)(.*?)(\}}\s*,)', re.S)
+        def _add_pool(m):
+            body = m.group(2)
+            if "Pool:" in body:
+                return m.group(0)
+            changed[0] += 1
+            return m.group(1) + body.rstrip() + f"\n\t\t\tPool:        {pool_sym},\n\t\t" + m.group(3)
+        txt = pat.sub(_add_pool, txt, count=1)
+    if changed[0]:
+        p.write_text(txt)
+        print(f"build-mainline: patched {changed[0]} local R8 rule(s) in build/soong/java/dex.go to use {pool_sym}")
+PYEOF
+    fi
+    # Optional build-time bootanimation footer stamp carried forward from erofs
+    if [ "${STAMP_BOOTANIM:-1}" = 1 ] && [ -f "$HERE/tools/stamp_bootanim.py" ]; then
+      if python3 -c "import PIL" 2>/dev/null; then
+        python3 "$HERE/tools/stamp_bootanim.py" "$SRC" "${BOOTANIM_LINE1:-Maintained by Ishwar Chandra}" "${BOOTANIM_LINE2:-github.com/ishwar-chandra}" "${BOOTANIM_CANVAS_W:-1080}" "${BOOTANIM_CANVAS_H:-2280}" "${BOOTANIM_LOGO_SCALE:-0.80}" "${BOOTANIM_FONT:-$HERE/assets/fonts/PlaywriteID.ttf}" || echo "build-mainline: bootanimation stamp skipped (non-fatal)"
+      fi
     fi
     product="out/target/product/$DEVICE"
     _stage_stamp=$(cat "$WORK/.doha-stage-done.sha256" 2>/dev/null || true)
