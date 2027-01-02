@@ -1974,7 +1974,7 @@ install_deps() {
     bc bison build-essential ccache curl flex g++-multilib gcc-multilib git \
     git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32z1-dev libelf-dev \
     liblz4-tool libssl-dev libxml2 libxml2-utils lzop rsync schedtool \
-    squashfs-tools xsltproc zip unzip zstd zlib1g-dev tmux default-jdk-headless python3 python3-pil fonts-inter docker.io </dev/null
+    squashfs-tools xsltproc zip unzip zlib1g-dev tmux default-jdk-headless python3 python3-pil fonts-inter docker.io </dev/null
   sudo systemctl enable --now docker >/dev/null 2>&1 || true
   sudo usermod -aG docker "$USER" >/dev/null 2>&1 || true
   mkdir -p "$HOME/bin"
@@ -2581,29 +2581,7 @@ if [ "${MAINLINE_BUILD:-0}" = 1 ]; then
     _latest=$(ls -1dt "$BUILD/mainline-out"/crdroid-mainline-* 2>/dev/null | head -1 || true)
     if [ -n "$_latest" ] && [ -d "$_latest" ]; then
       mkdir -p "$BUILD/zips"
-      rm -f "$BUILD/zips"/super_*.img "$BUILD/zips"/crdroid-doha-mainline-*.tar.* "$BUILD/zips"/SHA256SUMS 2>/dev/null || true
-      _bname=$(basename "$_latest")
-      _stem="crdroid-doha-mainline-${_bname#crdroid-mainline-}"
-      command -v zstd >/dev/null 2>&1 || sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq zstd >/dev/null 2>&1 || true
-      if command -v zstd >/dev/null 2>&1; then
-        _arc="${_stem}.tar.zst"
-        echo ">>> Compressing mainline images into $_arc (zstd -T0 -15)..."
-        tar -C "$_latest" -cf - boot.img super_system.img super_vendor.img SHA256SUMS | zstd -T0 -15 -q -f -o "$BUILD/zips/$_arc"
-      elif command -v xz >/dev/null 2>&1; then
-        _arc="${_stem}.tar.xz"
-        echo ">>> Compressing mainline images into $_arc (xz -T0 -6)..."
-        tar -C "$_latest" -cf - boot.img super_system.img super_vendor.img SHA256SUMS | xz -T0 -6 -c > "$BUILD/zips/$_arc"
-      else
-        _arc=""
-        cp -f "$_latest"/*.img "$BUILD/zips/" 2>/dev/null || true
-      fi
-      cp -f "$_latest/boot.img" "$BUILD/zips/boot.img" 2>/dev/null || true
-      if [ -n "$_arc" ] && [ -s "$BUILD/zips/$_arc" ]; then
-        echo "ok: compressed bundle $_arc ($(du -h "$BUILD/zips/$_arc" | cut -f1))"
-        ( cd "$BUILD/zips" && sha256sum "$_arc" boot.img > SHA256SUMS )
-      else
-        cp -f "$_latest/SHA256SUMS" "$BUILD/zips/" 2>/dev/null || true
-      fi
+      cp -f "$_latest"/*.img "$_latest"/SHA256SUMS "$BUILD/zips/" 2>/dev/null || true
       [ -s "$_latest/system-build.prop" ] && cp -f "$_latest/system-build.prop" "$HOME/build.prop.mainline" || true
     fi
   fi
@@ -2652,7 +2630,6 @@ verify) fail=0 newest="" latest_zip="" base=""
         if [ "$BRANCH" = "mainline" ] && ! ls "$ZIPS"/crDroid-doha-*.zip >/dev/null 2>&1; then
           # Mainline builds ship fastboot images (boot.img, super*.img, etc.) + SHA256SUMS.
           ls "$ZIPS"/boot*.img >/dev/null 2>&1 || { echo "missing boot*.img in $ZIPS"; fail=1; }
-          ls "$ZIPS"/*.tar.* "$ZIPS"/super_*.img >/dev/null 2>&1 || { echo "missing mainline super bundle (*.tar.zst or super_*.img) in $ZIPS"; fail=1; }
           if [ -s "$ZIPS/SHA256SUMS" ]; then
             if ( cd "$ZIPS" && sha256sum -c SHA256SUMS >/dev/null ); then
               echo "checksums ok: SHA256SUMS"

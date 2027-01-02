@@ -2045,26 +2045,7 @@ case "$sub" in
         *) dir="$1"; shift ;;
       esac
     done
-    [ -n "$dir" ] || ml_die "usage: tools/device.sh mainline-flash $sub [--go] [--fw-hashes FILE] <image-dir|bundle.tar.zst>"
-    _ml_tmp=""
-    if [ -f "$dir" ]; then
-      _ml_tmp=$(mktemp -d)
-      trap 'rm -rf "$_ml_tmp"' EXIT
-      echo ">>> Extracting compressed mainline bundle $(basename "$dir")..."
-      case "$dir" in
-        *.tar.zst|*.tzst)
-          command -v zstd >/dev/null 2>&1 || ml_die "zstd is required to extract $dir (install zstd)"
-          zstd -dc "$dir" | tar -xf - -C "$_ml_tmp" || ml_die "failed to extract $dir" ;;
-        *.tar.xz|*.txz) tar -xJf "$dir" -C "$_ml_tmp" || ml_die "failed to extract $dir" ;;
-        *.tar.gz|*.tgz) tar -xzf "$dir" -C "$_ml_tmp" || ml_die "failed to extract $dir" ;;
-        *) ml_die "unsupported bundle format: $dir (expected directory or .tar.zst/.tar.xz/.tar.gz)" ;;
-      esac
-      if [ -s "$_ml_tmp/SHA256SUMS" ]; then
-        ( cd "$_ml_tmp" && sha256sum -c SHA256SUMS >/dev/null ) || ml_die "SHA256SUMS mismatch inside $dir"
-        echo "[OK]   SHA256SUMS verified inside $(basename "$dir")"
-      fi
-      dir="$_ml_tmp"
-    fi
+    [ -n "$dir" ] || ml_die "usage: tools/device.sh mainline-flash $sub [--go] [--fw-hashes FILE] <image-dir>"
     check_image_dir "$dir"
     echo "== Plan ($sub): $dir =="
     sha256sum "$dir/boot.img" "$dir/super_system.img" "$dir/super_vendor.img"
