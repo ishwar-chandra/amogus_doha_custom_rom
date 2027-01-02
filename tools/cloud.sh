@@ -719,11 +719,38 @@ install_local_reaper() {
   ( crontab -l 2>/dev/null | grep -v '# doha-reap-paused' || true; echo "$cron_line" ) | crontab - 2>/dev/null || true
 }
 
+cancel_cloud_delete() {
+  local region="${ZONE%-*}"
+  local job="doha-reap-${NAME}"
+  gcloud scheduler jobs delete "$job" --project "$PROJECT" --location "$region" --quiet >/dev/null 2>&1 || true
+}
+
+schedule_cloud_delete() {
+  local del_hr="${IDLE_DELETE_HOURS:-10}"
+  [ "$del_hr" -gt 0 ] 2>/dev/null || return 0
+  local region="${ZONE%-*}"
+  local job="doha-reap-${NAME}"
+  local sa
+  sa=$(gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE"     --format='value(serviceAccounts[0].email)' 2>/dev/null || true)
+  [ -n "$sa" ] || return 0
+  local sched
+  sched=$(date -u -d "+${del_hr} hours" "+%M %H %d %m *" 2>/dev/null || true)
+  [ -n "$sched" ] || return 0
+  local uri="https://compute.googleapis.com/compute/v1/projects/${PROJECT}/zones/${ZONE}/instances/${NAME}"
+  gcloud scheduler jobs delete "$job" --project "$PROJECT" --location "$region" --quiet >/dev/null 2>&1 || true
+  if gcloud scheduler jobs create http "$job"       --project "$PROJECT" --location "$region"       --schedule="$sched" --time-zone="Etc/UTC"       --uri="$uri" --http-method=DELETE       --oauth-service-account-email="$sa"       --quiet >/dev/null 2>&1; then
+    echo ">>> Cloud Scheduler armed: $job will auto-delete $NAME at +${del_hr}h UTC even if host PC is off."
+  else
+    echo ">>> Note: Cloud Scheduler not armed (run 'gcloud services enable cloudscheduler.googleapis.com' once for host-off auto-delete); host cron fallback active."
+  fi
+}
+
 install_idle_guard() {
   local pause_min="${IDLE_PAUSE_MIN:-15}"
   local del_hr="${IDLE_DELETE_HOURS:-10}"
   local idle_min="${IDLE_DELETE_MIN:-$(( del_hr * 60 ))}"
   touch_vm_activity
+  cancel_cloud_delete || true
   install_local_reaper || true
   local nurl="${NOTIFY_URL:-}"
   [ -z "$nurl" ] && [ -s "$HOME/.doha-notify-url" ] && nurl=$(tr -d '\r\n' < "$HOME/.doha-notify-url")
@@ -946,6 +973,17 @@ if [ "$action" = "pause" ]; then
   fi
   rm -f "$HOME/.doha-idle-since"
   if command -v gcloud >/dev/null 2>&1 && [ -n "${VM_NAME:-}" ] && [ -n "${VM_ZONE:-}" ]; then
+    if [ "${DEL_HOURS:-10}" -gt 0 ] 2>/dev/null && [ -n "${VM_PROJECT:-}" ]; then
+      region="${VM_ZONE%-*}"
+      job="doha-reap-${VM_NAME}"
+      sa=$(curl -fsS -m 5 -H "Metadata-Flavor: Google" http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email 2>/dev/null || true)
+      sched=$(date -u -d "+${DEL_HOURS} hours" "+%M %H %d %m *" 2>/dev/null || true)
+      if [ -n "$sa" ] && [ -n "$sched" ]; then
+        uri="https://compute.googleapis.com/compute/v1/projects/${VM_PROJECT}/zones/${VM_ZONE}/instances/${VM_NAME}"
+        gcloud scheduler jobs delete "$job" --project="$VM_PROJECT" --location="$region" --quiet >/dev/null 2>&1 || true
+        gcloud scheduler jobs create http "$job" --project="$VM_PROJECT" --location="$region"           --schedule="$sched" --time-zone="Etc/UTC"           --uri="$uri" --http-method=DELETE           --oauth-service-account-email="$sa" --quiet >/dev/null 2>&1 || true
+      fi
+    fi
     gcloud compute instances stop "$VM_NAME" ${VM_PROJECT:+--project="$VM_PROJECT"} --zone="$VM_ZONE" --discard-local-ssd=false --quiet >/dev/null 2>&1 || true
   fi
 else
@@ -970,6 +1008,7 @@ IDLE_INSTALL
 }
 
 delete_instance() {
+  cancel_cloud_delete || true
   ssh_mux_close
   [ "$(instance_status)" = MISSING ] || {
     gcloud compute instances delete "$NAME" --project "$PROJECT" --zone "$ZONE" --quiet
@@ -3327,6 +3366,7 @@ pause)
   gcloud compute instances stop "$NAME" --project "$PROJECT" --zone "$ZONE"     --discard-local-ssd=false --quiet
   rm -f "$VM_CACHE" 2>/dev/null || true
   install_local_reaper || true
+  schedule_cloud_delete || true
   echo ">>> Paused $NAME. Local NVMe kept (~\$0.04/hr). Will auto-delete after ${IDLE_DELETE_HOURS}h if still idle (any interaction resets timer)."
   echo ">>> Run 'Resume VM' when ready to rebuild, or 'Delete VM' when done testing." ;;
 
@@ -3393,6 +3433,7 @@ resume)
     echo ">>> VM $NAME is already RUNNING; verifying NVMe mount & idle guard..."
   fi
   remote_exec resume
+  cancel_cloud_delete || true
   install_idle_guard || true
   echo ">>> VM $NAME is ready (auto-pause after ${IDLE_PAUSE_MIN}m idle; auto-delete after ${IDLE_DELETE_HOURS}h idle/paused; any interaction resets timer)." ;;
 
@@ -3538,7 +3579,18 @@ $tail_err"
       sleep 30
       waited=$(( waited + 30 ))
     done
-    echo ">>> Grace period elapsed; auto-pausing VM $VM_NAME in $VM_ZONE (Local NVMe kept; auto-delete after 10h idle)..."
+    echo ">>> Grace period elapsed; auto-pausing VM $VM_NAME in $VM_ZONE (Local NVMe kept; auto-delete after ${IDLE_DELETE_HOURS:-10}h idle)..."
+    if [ "${IDLE_DELETE_HOURS:-10}" -gt 0 ] 2>/dev/null && [ -n "${VM_PROJECT:-}" ]; then
+      _reg="${VM_ZONE%-*}"
+      _job="doha-reap-${VM_NAME}"
+      _sa=$(curl -fsS -m 5 -H "Metadata-Flavor: Google" http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email 2>/dev/null || true)
+      _sched=$(date -u -d "+${IDLE_DELETE_HOURS:-10} hours" "+%M %H %d %m *" 2>/dev/null || true)
+      if [ -n "$_sa" ] && [ -n "$_sched" ]; then
+        _uri="https://compute.googleapis.com/compute/v1/projects/${VM_PROJECT}/zones/${VM_ZONE}/instances/${VM_NAME}"
+        gcloud scheduler jobs delete "$_job" --project="$VM_PROJECT" --location="$_reg" --quiet >/dev/null 2>&1 || true
+        gcloud scheduler jobs create http "$_job" --project="$VM_PROJECT" --location="$_reg"           --schedule="$_sched" --time-zone="Etc/UTC"           --uri="$_uri" --http-method=DELETE           --oauth-service-account-email="$_sa" --quiet >/dev/null 2>&1 || true
+      fi
+    fi
     gcloud compute instances stop "$VM_NAME" ${VM_PROJECT:+--project="$VM_PROJECT"} --zone="$VM_ZONE" --discard-local-ssd=false --quiet ||       echo "warning: auto-pause on failure failed (pause manually with tools/cloud.sh pause)"
   fi
   exit 1
