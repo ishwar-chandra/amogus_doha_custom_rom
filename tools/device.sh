@@ -1851,6 +1851,290 @@ fi
 printf 'done in %ss\n' "$(( $(date +%s) - t0 ))"
 )
 
+
+cmd_mainline_flash() (
+# Safe dual-slot installer / updater / rollback for crDroid 13.2 + Linux 7.4 Mainline
+# on Motorola Moto G8 Plus (doha). Auto-detects the active slot and installs mainline
+# to the INACTIVE slot so your working 4.14 erofs ROM on the active slot stays untouched.
+#
+# Usage:
+#   tools/device.sh mainline-flash dump-fw-hashes [OUT_FILE]
+#   tools/device.sh mainline-flash verify-fw-hashes [FILE]
+#   tools/device.sh mainline-flash install [--go] [--fw-hashes FILE] <image-dir>
+#   tools/device.sh mainline-flash update  [--go] [--fw-hashes FILE] <image-dir>
+#   tools/device.sh mainline-flash return  [--go]
+set -euo pipefail
+
+ADB=${ADB:-adb}
+FASTBOOT=${FASTBOOT:-fastboot}
+DEFAULT_HASH_FILE="${HOME}/.config/doha-fw-hashes.sha256"
+
+ml_die() { printf 'mainline-flash: %s\n' "$*" >&2; exit 1; }
+
+other_slot() {
+  case "$1" in
+    a) echo b ;;
+    b) echo a ;;
+    *) ml_die "invalid slot: '$1'" ;;
+  esac
+}
+
+ml_usage() {
+  cat <<'EOF'
+Usage:
+  tools/device.sh mainline-flash dump-fw-hashes [OUT_FILE]
+      (on rooted ROM via ADB) Hash all _a/_b firmware partitions and verify A == B.
+  tools/device.sh mainline-flash verify-fw-hashes [FILE]
+      Verify an existing firmware hash dump has >= 5 matching A == B pairs and 0 diffs.
+  tools/device.sh mainline-flash install [--go] [--fw-hashes FILE] <image-dir>
+      Dry-run by default. With --go: verifies doha + battery >=3900mV + FW A==B,
+      flashes mainline to the INACTIVE slot (keeping your active erofs slot untouched),
+      erases userdata, and switches active slot to the newly flashed slot.
+  tools/device.sh mainline-flash update [--go] [--fw-hashes FILE] <image-dir>
+      Update the CURRENTLY ACTIVE mainline slot WITHOUT wiping /data.
+  tools/device.sh mainline-flash return [--go]
+      Roll back to the OTHER slot (your erofs ROM): erases userdata, switches active slot, reboots.
+EOF
+}
+
+verify_fw_hashes_file() {
+  local f=${1:-$DEFAULT_HASH_FILE}
+  [ -r "$f" ] || ml_die "firmware hash file not found: $f (run: tools/device.sh mainline-flash dump-fw-hashes while booted on your erofs ROM)"
+  local res pairs bad
+  res=$(awk '
+    NF>=2 && length($1)==64 && $1 ~ /^[0-9a-fA-F]+$/ {
+      p=$2; sub(/^.*\//, "", p)
+      if (p ~ /_[ab]$/) {
+        b=substr(p, 1, length(p)-2)
+        sl=substr(p, length(p))
+        if (b=="boot" || b=="dtbo" || b=="vbmeta" || b=="system" || b=="vendor" || b=="product" || b=="system_ext") next
+        h[b,sl]=tolower($1); names[b]=1
+      }
+    }
+    END {
+      pairs=0; bad=0
+      for (b in names) {
+        if ((b,"a") in h && (b,"b") in h) {
+          pairs++
+          if (h[b,"a"] != h[b,"b"]) { print "DIFF: " b "_a != " b "_b" > "/dev/stderr"; bad++ }
+        } else {
+          print "UNPAIRED: " b > "/dev/stderr"; bad++
+        }
+      }
+      print pairs, bad
+    }' "$f") || ml_die "failed to parse $f"
+  read -r pairs bad <<< "$res"
+  [ "${pairs:-0}" -ge 5 ] || ml_die "only ${pairs:-0} A/B firmware pairs in $f (need >= 5)"
+  [ "${bad:-1}" -eq 0 ] || ml_die "Slot A and Slot B firmware DIFFER or are unpaired ($bad issue(s)) — DO NOT switch slots until both slots have identical stock firmware!"
+  printf '[OK]   firmware hashes verified: %d A/B pairs identical (%s)\n' "$pairs" "$f"
+}
+
+check_image_dir() {
+  local d=$1 target=${2:-}
+  [ -d "$d" ] || ml_die "image dir not found: $d"
+  local f
+  for f in boot.img super_system.img super_vendor.img; do
+    [ -r "$d/$f" ] || ml_die "missing required image: $d/$f"
+  done
+  local cmdline_words
+  cmdline_words=$(head -c 2048 "$d/boot.img" | tr -c '[:graph:]' '\n' | grep -a '^androidboot\.' || true)
+  if grep -q '^androidboot\.doha\.timeout=' <<< "$cmdline_words"; then
+    ml_die "$d/boot.img has androidboot.doha.timeout (bring-up timer) — rebuild with SELINUX_NO_RETURN=1 and no timeout before persistent install"
+  fi
+  if [ -n "$target" ]; then
+    local other
+    other=$(other_slot "$target")
+    if grep -qx "androidboot\\.slot_suffix=_${other}" <<< "$cmdline_words"; then
+      ml_die "$d/boot.img hardcodes androidboot.slot_suffix=_${other}, which conflicts with target slot _${target}"
+    fi
+  fi
+}
+
+fb_getvar() {
+  "$FASTBOOT" getvar "$1" 2>&1 | sed -n "s/^$1: *//p" | tr -d '\r' | head -1
+}
+
+check_fastboot_doha() {
+  "$FASTBOOT" devices 2>/dev/null | grep -q '[[:space:]]fastboot' || ml_die "no device detected in fastboot mode"
+  local prod
+  prod=$(fb_getvar product)
+  case "$prod" in
+    doha|doha_*) ;;
+    *) ml_die "refusing: connected fastboot product is '${prod:-unknown}', expected doha" ;;
+  esac
+}
+
+check_battery_mv() {
+  local min_mv=${1:-3900}
+  local raw mv
+  raw=$(fb_getvar battery-voltage)
+  mv=$(printf '%s' "$raw" | sed -nE 's/^([0-9]+).*/\1/p')
+  if [ -n "$mv" ] && [ "$mv" -lt 10 ]; then
+    mv=$(awk -v r="$raw" 'BEGIN{ sub(/[^0-9.].*/,"",r); printf "%d", r*1000 }')
+  fi
+  [ -n "${mv:-}" ] || ml_die "could not read fastboot battery-voltage (got '${raw:-empty}')"
+  [ "$mv" -ge "$min_mv" ] || ml_die "battery voltage ${mv} mV < ${min_mv} mV minimum — charge phone first"
+  printf '[OK]   battery-voltage: %s mV (>= %s mV)\n' "$mv" "$min_mv"
+}
+
+confirm_phrase() {
+  local prompt=$1 phrase=$2 ans=""
+  [ -t 0 ] || ml_die "interactive terminal required to confirm: $prompt"
+  printf '\nAbout to %s\nType "%s" to continue: ' "$prompt" "$phrase"
+  read -r ans
+  [ "$ans" = "$phrase" ] || ml_die "aborted (confirmation did not match)"
+}
+
+set_active_safe() {
+  local slot=$1 out
+  out=$("$FASTBOOT" set_active "$slot" 2>&1) || ml_die "fastboot set_active $slot failed: $out"
+  printf '%s\n' "$out"
+  if grep -qi "risk of bricking" <<< "$out"; then
+    ml_die "bootloader warned 'risk of bricking HW' — STOPPING IMMEDIATELY"
+  fi
+  local cur
+  cur=$(fb_getvar current-slot)
+  [ "$cur" = "$slot" ] || ml_die "expected current-slot=$slot after set_active, got '${cur:-unknown}'"
+}
+
+sub=${1:-}
+[ -n "$sub" ] || { ml_usage; exit 0; }
+shift
+
+case "$sub" in
+  -h|--help|help)
+    ml_usage
+    exit 0
+    ;;
+  dump-fw-hashes)
+    out="${1:-$DEFAULT_HASH_FILE}"
+    "$ADB" get-state >/dev/null 2>&1 || ml_die "no adb device connected (boot into your erofs ROM first)"
+    "$ADB" root >/dev/null 2>&1 || true
+    sleep 1
+    mkdir -p "$(dirname "$out")"
+    echo "Hashing all A/B firmware partitions on device (this takes ~15-30s)..."
+    "$ADB" shell '
+      if [ "$(id -u)" -ne 0 ]; then
+        echo "NEED_ROOT" >&2
+        exit 1
+      fi
+      for p in /dev/block/by-name/*_a /dev/block/by-name/*_b; do
+        [ -e "$p" ] || continue
+        n=${p##*/}
+        b=${n%_[ab]}
+        case "$b" in
+          boot|dtbo|vbmeta|system|vendor|product|system_ext|userdata|super|metadata|misc|cache) continue ;;
+        esac
+        sha256sum "$p"
+      done
+    ' </dev/null | tr -d '\r' > "$out.tmp" || { rm -f "$out.tmp"; ml_die "failed to read firmware partitions (ensure adb root or Magisk root is active)"; }
+    mv -f "$out.tmp" "$out"
+    verify_fw_hashes_file "$out"
+    ;;
+  verify-fw-hashes)
+    verify_fw_hashes_file "${1:-$DEFAULT_HASH_FILE}"
+    ;;
+  install|update)
+    go=0 fwhash="$DEFAULT_HASH_FILE" dir=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --go) go=1; shift ;;
+        --fw-hashes) fwhash="${2:?missing --fw-hashes FILE}"; shift 2 ;;
+        -h|--help) ml_usage; exit 0 ;;
+        -*) ml_die "unknown flag: $1" ;;
+        *) dir="$1"; shift ;;
+      esac
+    done
+    [ -n "$dir" ] || ml_die "usage: tools/device.sh mainline-flash $sub [--go] [--fw-hashes FILE] <image-dir>"
+    check_image_dir "$dir"
+    echo "== Plan ($sub): $dir =="
+    sha256sum "$dir/boot.img" "$dir/super_system.img" "$dir/super_vendor.img"
+    if [ "$sub" = install ]; then
+      echo "  1. detect active slot (<cur>) -> target INACTIVE slot (<other>)"
+      echo "  2. verify product=doha, battery>=3900mV, FW hashes A==B"
+      echo "  3. fastboot erase userdata"
+      echo "  4. fastboot flash system_<other> $dir/super_system.img"
+      echo "  5. fastboot flash vendor_<other> $dir/super_vendor.img"
+      echo "  6. fastboot flash boot_<other>   $dir/boot.img"
+      echo "  7. fastboot set_active <other> && fastboot reboot"
+    else
+      echo "  1. detect active mainline slot (<cur>)"
+      echo "  2. verify product=doha, battery>=3750mV, FW hashes A==B"
+      echo "  3. fastboot flash system_<cur> $dir/super_system.img  (userdata KEPT)"
+      echo "  4. fastboot flash vendor_<cur> $dir/super_vendor.img"
+      echo "  5. fastboot flash boot_<cur>   $dir/boot.img"
+      echo "  6. fastboot reboot"
+    fi
+    if [ "$go" != 1 ]; then
+      echo
+      echo "Dry run complete (nothing written). Re-run with --go to flash."
+      exit 0
+    fi
+    verify_fw_hashes_file "$fwhash"
+    check_fastboot_doha
+    cur=$(fb_getvar current-slot)
+    case "$cur" in a|b) ;; *) ml_die "could not determine current-slot (got '${cur:-empty}')" ;; esac
+    if [ "$sub" = install ]; then
+      target=$(other_slot "$cur")
+      check_image_dir "$dir" "$target"
+      check_battery_mv 3900
+      printf '[OK]   active slot is _%s (untouched) -> installing mainline to INACTIVE slot _%s\n' "$cur" "$target"
+    else
+      target="$cur"
+      check_image_dir "$dir" "$target"
+      check_battery_mv 3750
+      printf '[OK]   updating active mainline slot _%s (userdata kept)\n' "$target"
+    fi
+    bsize_hex=$(fb_getvar "partition-size:boot_${target}")
+    if [[ "$bsize_hex" =~ ^0x[0-9a-fA-F]+$ ]]; then
+      bsize=$((bsize_hex))
+      fsize=$(stat -c %s "$dir/boot.img")
+      [ "$fsize" -le "$bsize" ] || ml_die "boot.img ($fsize B) exceeds boot_${target} ($bsize B)"
+    fi
+    if [ "$sub" = install ]; then
+      confirm_phrase "ERASE USERDATA and flash mainline images to INACTIVE slot _${target} (keeping _${cur} untouched)" "FLASH SLOT ${target^^}"
+      "$FASTBOOT" erase userdata || ml_die "erase userdata failed (slot _${cur} untouched)"
+    else
+      confirm_phrase "update active mainline slot _${target} (userdata kept)" "UPDATE SLOT ${target^^}"
+    fi
+    "$FASTBOOT" flash "system_${target}" "$dir/super_system.img" || ml_die "flash system_${target} failed"
+    "$FASTBOOT" flash "vendor_${target}" "$dir/super_vendor.img" || ml_die "flash vendor_${target} failed"
+    "$FASTBOOT" flash "boot_${target}"   "$dir/boot.img"         || ml_die "flash boot_${target} failed"
+    if [ "$sub" = install ]; then
+      [ "$(fb_getvar current-slot)" = "$cur" ] || ml_die "unexpected slot change after flashing — stopping"
+      confirm_phrase "switch active slot from _${cur} to _${target} (GPT slot bits)" "SWITCH TO ${target^^}"
+      set_active_safe "$target"
+    fi
+    "$FASTBOOT" reboot
+    echo "[OK]   rebooted into mainline on slot _${target}."
+    ;;
+  return)
+    go=0
+    [ "${1:-}" = "--go" ] && go=1
+    echo "== Plan (return to other slot) =="
+    echo "  1. verify product=doha & detect current slot (<cur> -> <other>)"
+    echo "  2. fastboot erase userdata"
+    echo "  3. fastboot set_active <other> && fastboot reboot"
+    if [ "$go" != 1 ]; then
+      echo
+      echo "Dry run complete (nothing written). Re-run with --go to switch back."
+      exit 0
+    fi
+    check_fastboot_doha
+    cur=$(fb_getvar current-slot)
+    target=$(other_slot "$cur")
+    confirm_phrase "ERASE USERDATA and switch back from slot _${cur} to slot _${target}" "RETURN TO ${target^^}"
+    "$FASTBOOT" erase userdata || ml_die "erase userdata failed"
+    set_active_safe "$target"
+    "$FASTBOOT" reboot
+    echo "[OK]   rebooted into slot _${target}."
+    ;;
+  *)
+    ml_die "unknown subcommand: $sub (try: tools/device.sh mainline-flash --help)"
+    ;;
+esac
+)
+
 case "${1:-}" in
   flash)          shift; cmd_flash "$@" ;;
   check)          shift; cmd_check "$@" ;;
@@ -1860,6 +2144,7 @@ case "${1:-}" in
   integrity)      shift; cmd_integrity "$@" ;;
   trace)          shift; cmd_trace "$@" ;;
   dexopt)         shift; cmd_dexopt "$@" ;;
+  mainline-flash) shift; cmd_mainline_flash "$@" ;;
   -h|--help|help|'')
     sed -n '2,15p' "$0" | sed 's/^# \?//'
     exit 0 ;;
