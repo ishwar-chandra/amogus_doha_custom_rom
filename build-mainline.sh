@@ -430,32 +430,6 @@ do_kernel() {
     git -C "$KSRC" am "$DOHA_MAINLINE_DIR"/mainline/patches/*.patch
   fi
   ensure_camera_blobs
-  local cam_regs_dir="$PRIVATE_CAMERA_REGS_DIR"
-  if [ -z "$cam_regs_dir" ] && [ -n "$CAMERA_BLOBS_DIR" ]; then
-    cam_regs_dir="$WORK/private-camera-regs"
-    python3 "$HERE/tools/extract_camera_regs.py" --blobs-dir "$CAMERA_BLOBS_DIR" --out-dir "$cam_regs_dir"
-  fi
-
-  local cam_extra_frag="" cam_mods=()
-  if [ -n "$cam_regs_dir" ] && [ -d "$cam_regs_dir" ]; then
-    local frag="$WORK/config-private-camera.fragment"
-    : > "$frag"
-    if [ -f "$cam_regs_dir/s5k2x5-regs.h" ]; then
-      cp "$cam_regs_dir/s5k2x5-regs.h" "$KSRC/drivers/media/i2c/s5k2x5-regs.h"
-      echo "CONFIG_VIDEO_S5K2X5=m" >> "$frag"
-      cam_mods+=("drivers/media/i2c/s5k2x5.ko")
-    fi
-    if [ -f "$cam_regs_dir/s5kgm1-regs.h" ]; then
-      cp "$cam_regs_dir/s5kgm1-regs.h" "$KSRC/drivers/media/i2c/s5kgm1-regs.h"
-      echo "CONFIG_VIDEO_S5KGM1=m" >> "$frag"
-      cam_mods+=("drivers/media/i2c/s5kgm1.ko")
-    fi
-    if [ "${#cam_mods[@]}" -gt 0 ]; then
-      cam_extra_frag="${EXTRA_FRAGMENTS:-scs cfi} $frag"
-      echo "ok: enabled local-only camera sensor headers (${cam_mods[*]})"
-    fi
-  fi
-
   resolve_kernel_toolchain
 
   local tc_env=(
@@ -463,29 +437,12 @@ do_kernel() {
     CLANG="$CLANG" RUSTC="$RUSTC" BINDGEN="$BINDGEN"
   )
   [ -n "${LIBCLANG_PATH:-}" ] && tc_env+=(LIBCLANG_PATH="$LIBCLANG_PATH")
+  [ -n "${PRIVATE_CAMERA_REGS_DIR:-}" ] && tc_env+=(PRIVATE_CAMERA_REGS_DIR="$PRIVATE_CAMERA_REGS_DIR")
+  [ -n "${CAMERA_BLOBS_DIR:-}" ] && tc_env+=(CAMERA_BLOBS_DIR="$CAMERA_BLOBS_DIR")
 
-  if [ -n "$cam_extra_frag" ]; then
-    env "${tc_env[@]}" EXTRA_FRAGMENTS="$cam_extra_frag" \
-      "$DOHA_MAINLINE_DIR/mainline/build.sh" config
-    env "${tc_env[@]}" EXTRA_FRAGMENTS="$cam_extra_frag" \
-      "$DOHA_MAINLINE_DIR/mainline/build.sh" kernel
-  else
-    env "${tc_env[@]}" "$DOHA_MAINLINE_DIR/mainline/build.sh" config
-    env "${tc_env[@]}" "$DOHA_MAINLINE_DIR/mainline/build.sh" kernel
-  fi
+  env "${tc_env[@]}" "$DOHA_MAINLINE_DIR/mainline/build.sh" config
+  env "${tc_env[@]}" "$DOHA_MAINLINE_DIR/mainline/build.sh" kernel
   [ -d "$KOUT/rust" ] && touch "$KOUT/rust/.bindgen-0.72.1"
-
-  if [ "${#cam_mods[@]}" -gt 0 ] && [ -d "$KOUT/doha-camera-modules" ]; then
-    make -C "$KSRC" O="$KOUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 PATH="$CLANG/bin:$PATH" -j"$JOBS" "${cam_mods[@]}"
-    for m in "${cam_mods[@]}"; do
-      "$CLANG/bin/llvm-strip" --strip-debug -o "$KOUT/doha-camera-modules/${m##*/}" "$KOUT/$m"
-    done
-    echo "ok: built local-only sensor modules into $KOUT/doha-camera-modules (${cam_mods[*]})"
-  elif [ -d "$KOUT/doha-camera-modules" ]; then
-    echo "ok: mainline kernel + base camera modules built in $KOUT (sensor modules skipped; set PRIVATE_CAMERA_REGS_DIR or CAMERA_BLOBS_DIR)"
-  else
-    echo "note: camera modules skipped (private sensor register patches not present in public repo)"
-  fi
 }
 
 ensure_android_ndk_r29() {
@@ -548,11 +505,6 @@ do_stage() {
     "$DOHA_MAINLINE_DIR/mainline/android/build.sh" sync
 
   local dev_mk="$SRC/device/motorola/$DEVICE/device.mk"
-  # Ensure Jio IMS PLMN default is active
-  if ! grep -q "DOHA_IMS_PLMN" "$dev_mk"; then
-    printf '\nDOHA_IMS_PLMN ?= %s\n' "$DOHA_IMS_PLMN" >> "$dev_mk"
-  fi
-
   # Optional NikGapps Core baking (same extractor as 4.14 build.sh)
   if [ "$WITH_GAPPS" = 1 ]; then
     if [ ! -f "$SRC/vendor/nikgapps/nikgapps.mk" ]; then
@@ -680,8 +632,8 @@ do_selftest() {
   assert_ok env FW_STAGE="$td" bash -c 'source /dev/stdin; check_firmware_inputs' < <(declare -f check_firmware_inputs die)
   rm -rf "$td"
 
-  # 5. Verify clean-room camera register extractor CLI & syntax
-  assert_ok python3 "$HERE/tools/extract_camera_regs.py" --help >/dev/null
+  # 5. Verify build-mainline.sh passes syntax check
+  assert_ok bash -n "$HERE/build-mainline.sh"
 
   # 6. Verify default.xml does not sync 4.14 snippets/doha.xml on mainline
   assert_fail grep -q '<include name="snippets/doha.xml"' "$HERE/default.xml"
