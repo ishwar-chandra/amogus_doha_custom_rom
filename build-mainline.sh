@@ -574,7 +574,7 @@ do_stage() {
   fi
 
   if [ "$DEBLOAT" = 1 ] && ! grep -q "DEBLOAT_BUILD" "$dev_mk"; then
-    printf '\nDEBLOAT_BUILD := true\n' >> "$dev_mk"
+    printf '\nDEBLOAT_BUILD := 1\n' >> "$dev_mk"
   fi
   printf '%s\n' "$sstamp" > "$WORK/.doha-stage-done.sha256"
   echo "ok: staged crDroid 13.2 + mainline tree at $SRC"
