@@ -2013,12 +2013,19 @@ case "$sub" in
     sleep 1
     mkdir -p "$(dirname "$out")"
     echo "Hashing all A/B firmware partitions on device (this takes ~15-30s)..."
-    "$ADB" shell '
-      if [ "$(id -u)" -ne 0 ]; then
-        echo "NEED_ROOT" >&2
-        exit 1
+    _hash_script='
+      BYNAME=""
+      for d in /dev/block/by-name /dev/block/bootdevice/by-name /dev/block/platform/soc/*.sdhci/by-name /dev/block/platform/soc*/*.mmc/by-name /dev/block/platform/*/by-name; do
+        if [ -d "$d" ] && ls "$d"/*_a >/dev/null 2>&1; then
+          BYNAME="$d"
+          break
+        fi
+      done
+      if [ -z "$BYNAME" ]; then
+        echo "NO_BYNAME_DIR" >&2
+        exit 2
       fi
-      for p in /dev/block/by-name/*_a /dev/block/by-name/*_b; do
+      for p in "$BYNAME"/*_a "$BYNAME"/*_b; do
         [ -e "$p" ] || continue
         n=${p##*/}
         b=${n%_[ab]}
@@ -2027,7 +2034,12 @@ case "$sub" in
         esac
         sha256sum "$p"
       done
-    ' </dev/null | tr -d '\r' > "$out.tmp" || { rm -f "$out.tmp"; ml_die "failed to read firmware partitions (ensure adb root or Magisk root is active)"; }
+    '
+    if [ "$("$ADB" shell id -u </dev/null 2>/dev/null | tr -d "\r")" = "0" ]; then
+      "$ADB" shell "$_hash_script" </dev/null | tr -d '\r' > "$out.tmp" || { rm -f "$out.tmp"; ml_die "failed to read firmware partitions"; }
+    else
+      "$ADB" shell "su -c '$_hash_script'" </dev/null | tr -d '\r' > "$out.tmp" || { rm -f "$out.tmp"; ml_die "failed to read firmware partitions (ensure adb root, Recovery ADB, or Magisk root is active)"; }
+    fi
     mv -f "$out.tmp" "$out"
     verify_fw_hashes_file "$out"
     ;;
