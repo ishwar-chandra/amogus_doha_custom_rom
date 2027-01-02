@@ -81,6 +81,43 @@ python3 tools/studio.py --bugreport ./br.zip
 [*]Widevine defaults to L3 on unlocked bootloaders; see [URL='https://github.com/ishwar-chandra/amogus_doha_custom_rom/blob/erofs/docs/TODO.md']docs/TODO.md[/URL] for all tracked items.
 [/LIST]
 
+[SPOILER="Experimental: Mainline Linux 7.4 Pre-Release (Testers Only — Not for Daily Use)"]
+[B]WARNING:[/B] This is a separate experimental pre-release running [B]mainline Linux 7.4[/B] + open-source Rust HALs ([ICODE]qcom-open-daemons[/ICODE]). For daily use, stick to the stable [B]4.14 EROFS[/B] release above.
+
+[URL='https://github.com/ishwar-chandra/amogus_doha_custom_rom/releases/tag/crdroid-20270102-mainline-test'][B]→ Download Mainline Linux 7.4 Test Pre-Release[/B][/URL]  •  [URL='https://github.com/ishwar-chandra/doha-mainline']doha-mainline Kernel[/URL]  •  [URL='https://github.com/ishwar-chandra/qcom-open-daemons']qcom-open-daemons[/URL]
+
+[B]Base Mainline Port (Christiaan [ICODE]p1265-alpha[/ICODE]):[/B]
+[LIST]
+[*]Linux 7.4 SM6125 bringup, Tianma/Himax auto-detect, DRM/KMS display & PMI632 LCDB rails, Mesa Adreno GPU, touch boost & [ICODE]schedutil[/ICODE] CPUfreq, CS35L41/CS48L32 audio & headphone jack, open Rust HALs (radio/VoLTE/GNSS/thermal/vibrator), Wi-Fi 2.4/5 GHz, Bluetooth, USB/ADB/MTP, flashlight, [ICODE]libcamera[/ICODE] front/rear, FPC1020 fingerprint, sensors, and RAM-only diagnostic initramfs.
+[/LIST]
+
+[B]Our Fixes & Additions on Top:[/B]
+[LIST]
+[*]Safe 1.5 A PMI632 wall charging, full Dual-SIM (DSDS) + Jio Slot 2 VoLTE/IMS (QMI WDS bind), Indian carrier short codes ([ICODE]198/199/121/1909[/ICODE], emergency numbers strictly blocked).
+[*]Hotspot [ICODE]rp_filter[/ICODE] routing fix, NFC recovery prop, 32-bit [ICODE]CONFIG_COMPAT[/ICODE]/[ICODE]DOHA_32BIT[/ICODE], [ICODE]MMC_CRYPTO[/ICODE]/[ICODE]DOHA_FBE=sw[/ICODE] toggle, Widevine & VoWiFi hooks.
+[*]EROFS [ICODE]lz4hc,12[/ICODE] 4K tuning, instant [ICODE]verify[/ICODE]-only boot + LITTLE-core background AOT, precompiled UI apps, [ICODE]lineage-libperfmgr[/ICODE] Power HAL, NikGapps Core verification, crDroid 13.2 port, S5K2X5/S5KGM1 camera modules, and thermal/GNSS/vibrator/radio HAL stability fixes.
+[*]Verified on real hardware (Tianma FT8719): 3/3 LCDB blank/unblank cycles and RAM-only CPU + 64 MiB DRAM stress test [B]PASS[/B] ([ICODE]workers=4/4[/ICODE], [ICODE]mem_errs=0[/ICODE], [ICODE]32.2 °C → 41.6 °C[/ICODE]).
+[/LIST]
+
+[B]Safe Testing & Flash Instructions:[/B]
+[LIST=1]
+[*][B]Back up all data[/B] and keep your working stable 4.14 EROFS ROM untouched on your current slot. Verify downloads with [ICODE]sha256sum -c SHA256SUMS[/ICODE].
+[*][B]Option A — Zero-Risk RAM-Only Kernel Test (recommended first):[/B] Never touches flash; auto-reboots back to your daily ROM after ~3 min:
+[CODE]
+fastboot boot boot-mainline-7.img
+# Or automated boot + live USB console + pstore log capture:
+python3 tools/e2b_kernel.py boot-latest
+[/CODE]
+[*][B]Option B — Safe Inactive A/B Slot ROM Flash:[/B] Always flash to the inactive slot so you can roll back in 1 command:
+[CODE]
+tools/device.sh mainline-flash <dir-with-images>
+# Instant rollback from fastboot (Power + Vol Down):
+fastboot --set-active=<previous_slot> && fastboot reboot
+[/CODE]
+[*][B]Share Logs:[/B] Attach [ICODE]python3 tools/e2b_kernel.py pull-pstore[/ICODE], [ICODE]adb logcat -d > logcat.txt[/ICODE], and [ICODE]adb shell dmesg > dmesg.txt[/ICODE] when reporting bugs.
+[/LIST]
+[/SPOILER]
+
 [SIZE=4][B]Credits & Sources[/B][/SIZE]
 [LIST]
 [*][B]Sources:[/B] [URL='https://github.com/ishwar-chandra/amogus_doha_custom_rom']Build Recipe & Patches[/URL] • [URL='https://github.com/ishwar-chandra/android_kernel_motorola_msm-4.14']Kernel (4.14 erofs)[/URL]
