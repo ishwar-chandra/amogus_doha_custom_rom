@@ -2202,8 +2202,11 @@ else
   row "Cameras" "$R" "no sensor bound (prop=${cam_en:-0}; rebuild with camera auto-extract)"
 fi
 
-bat="/sys/class/power_supply/battery"
-if [ -d "$bat" ]; then
+bat=""
+for _b in /sys/class/power_supply/pmi632-battery /sys/class/power_supply/battery; do
+  [ -d "$_b" ] && { bat="$_b"; break; }
+done
+if [ -n "$bat" ]; then
   st=$(cat "$bat/status" 2>/dev/null)
   cap=$(cat "$bat/capacity" 2>/dev/null)
   uv=$(cat "$bat/voltage_now" 2>/dev/null)
@@ -2212,7 +2215,7 @@ if [ -d "$bat" ]; then
   wc=$(cat /sys/module/qcom_pmi632_charger/parameters/wall_charge 2>/dev/null || echo "?")
   row "PMI632 Charger" "$G" "${st:-?} ${cap:-?}% $(( ${uv:-0} / 1000 ))mV $(( ${ua:-0} / 1000 ))mA temp=$(( ${tp:-0} / 10 )).$(( ${tp:-0} % 10 ))C wall_charge=$wc"
 else
-  row "PMI632 Charger" "$R" "/sys/class/power_supply/battery missing"
+  row "PMI632 Charger" "$R" "/sys/class/power_supply/pmi632-battery (or battery) missing"
 fi
 
 if dmesg 2>/dev/null | grep -qi "cs35l41.*firmware\|cs35l41.*DSP"; then
@@ -2294,7 +2297,7 @@ case "$sub" in
   wall-charge)
     "$ADB" shell "echo $num > /sys/module/qcom_pmi632_charger/parameters/wall_charge &&
       cat /sys/module/qcom_pmi632_charger/parameters/wall_charge &&
-      cat /sys/class/power_supply/battery/status /sys/class/power_supply/battery/voltage_now /sys/class/power_supply/battery/current_now /sys/class/power_supply/battery/temp" </dev/null
+      b=/sys/class/power_supply/pmi632-battery; [ -d \$b ] || b=/sys/class/power_supply/battery; cat \$b/status \$b/voltage_now \$b/current_now \$b/temp" </dev/null
     ;;
   gpu-isp)
     "$ADB" shell "setprop persist.vendor.doha.camera.gpu_isp $num &&

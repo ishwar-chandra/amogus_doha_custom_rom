@@ -612,6 +612,7 @@ do_build() {
   ensure_doha_mainline
   log_source_revisions
   [ -d "$SRC/device/motorola/$DEVICE" ] || die "mainline device tree not staged in $SRC (run: $0 stage)"
+  apply_crdroid_userspace_patches
 
   mkdir -p "$OUTDIR" "$LOGDIR"
   local partial="$OUTDIR/.$NAME.partial"
