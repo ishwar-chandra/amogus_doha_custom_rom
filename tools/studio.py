@@ -64,7 +64,21 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parent.parent
-ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\r")
+ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9]|[=>])|\r"
+)
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+CLIP_TERMUX_MAX_BYTES = 256 * 1024  # Safe under Android Binder ~1 MiB clipboard IPC limit
+CLIP_OSC52_MAX_BYTES = 48 * 1024    # Safe under Termux/xterm/tmux OSC 52 buffer limits
+
+
+def _sanitize_log_line(raw: str) -> str:
+    if "\x1b" in raw or "\r" in raw:
+        raw = ANSI_RE.sub("", raw)
+    raw = _CTRL_RE.sub("", raw)
+    if "\t" in raw:
+        raw = raw.expandtabs(4)
+    return raw
 
 PROFILES = [
     {
@@ -540,28 +554,79 @@ def git_branch() -> str:
         return "unknown"
 
 
-def copy_to_clipboard(text: str) -> str:
-    """Copy text to system clipboard (wl-copy / xclip / xsel / OSC 52)."""
-    for cmd in (
-        ["wl-copy"],
-        ["xclip", "-selection", "clipboard"],
-        ["xsel", "--clipboard", "--input"],
-        ["termux-clipboard-set"],
-    ):
+def _tail_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
+    """Keep the most recent lines fitting within max_bytes (UTF-8); return (text, truncated)."""
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return text, False
+    sliced = raw[-max_bytes:].decode("utf-8", errors="ignore")
+    nl = sliced.find("\n")
+    if 0 <= nl < len(sliced) - 1:
+        sliced = sliced[nl + 1:]
+    return sliced, True
+
+
+def _save_last_copied_log(text: str) -> str:
+    """Persist the full un-truncated log to logs/last-copied.log; return relative path or ''."""
+    try:
+        out_dir = ROOT / "logs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "last-copied.log").write_text(text, encoding="utf-8", errors="replace")
+        return "logs/last-copied.log"
+    except OSError:
+        return ""
+
+
+def copy_to_clipboard(text: str) -> tuple[str, bool, bool]:
+    """Copy text cleanly to clipboard without overflowing Termux/OSC 52.
+
+    Returns (method, truncated, needs_redraw).
+    """
+    clean = "\n".join(_sanitize_log_line(ln) for ln in text.splitlines())
+    if IS_TERMUX:
+        cmds = (
+            (["termux-clipboard-set"], "termux", CLIP_TERMUX_MAX_BYTES, 6),
+            (["wl-copy"], "wl-copy", 0, 4),
+            (["xclip", "-selection", "clipboard"], "xclip", 0, 4),
+            (["xsel", "--clipboard", "--input"], "xsel", 0, 4),
+        )
+    else:
+        cmds = (
+            (["wl-copy"], "wl-copy", 0, 4),
+            (["xclip", "-selection", "clipboard"], "xclip", 0, 4),
+            (["xsel", "--clipboard", "--input"], "xsel", 0, 4),
+            (["termux-clipboard-set"], "termux", CLIP_TERMUX_MAX_BYTES, 6),
+        )
+    for cmd, label, limit, timeout_s in cmds:
         if shutil.which(cmd[0]):
+            payload, truncated = _tail_utf8(clean, limit) if limit > 0 else (clean, False)
             try:
-                p = subprocess.run(cmd, input=text, text=True, stderr=subprocess.DEVNULL, timeout=2)
+                p = subprocess.run(
+                    cmd,
+                    input=payload,
+                    text=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=timeout_s,
+                )
                 if p.returncode == 0:
-                    return cmd[0]
+                    return label, truncated, False
             except Exception:
                 pass
     try:
-        b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
-        sys.stdout.write(f"\x1b]52;c;{b64}\x07")
-        sys.stdout.flush()
-        return "osc52"
+        payload, truncated = _tail_utf8(clean, CLIP_OSC52_MAX_BYTES)
+        b64 = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+        seq = f"\x1b]52;c;{b64}\x07"
+        if os.environ.get("TMUX"):
+            seq = f"\x1bPtmux;\x1b{seq}\x1b\\"
+        try:
+            os.write(sys.stdout.fileno(), seq.encode("ascii"))
+        except Exception:
+            sys.stdout.write(seq)
+            sys.stdout.flush()
+        return "osc52", truncated, True
     except Exception:
-        return ""
+        return "", False, False
 
 
 def validate_command(argv: list) -> str | None:
@@ -959,7 +1024,7 @@ class LogStreamer:
                                     raw = buf[:nl_i]
                                     buf = buf[nl_i + 1:]
                                     is_cr_only = False
-                                clean = ANSI_RE.sub("", raw).expandtabs(4) if ("\x1b" in raw or "\t" in raw) else raw
+                                clean = _sanitize_log_line(raw)
                                 if cr_pending:
                                     if clean:
                                         batch.append((True, clean))
@@ -1003,7 +1068,7 @@ class LogStreamer:
                             elif time.monotonic() >= post_exit_deadline:
                                 break
                 if buf:
-                    clean = ANSI_RE.sub("", buf.rstrip("\r\n")).expandtabs(4)
+                    clean = _sanitize_log_line(buf.rstrip("\r\n"))
                     if clean:
                         with self._lock:
                             if self._gen == gen:
@@ -1241,7 +1306,7 @@ class LogStreamer:
                 self.scroll_back = 0
             self._ver += 1
 
-    def copy_all(self) -> None:
+    def copy_all(self) -> bool:
         with self._lock:
             text = "\n".join(self.lines)
             n = len(self.lines)
@@ -1249,21 +1314,40 @@ class LogStreamer:
             with self._lock:
                 self.copy_notice = "nothing to copy"
                 self._ver += 1
-            return
-        via = copy_to_clipboard(text)
+            return False
+        via, truncated, needs_redraw = copy_to_clipboard(text)
+        saved = _save_last_copied_log(text) if (truncated or not via) else ""
+        if via and truncated:
+            cap_kb = (CLIP_OSC52_MAX_BYTES if via == "osc52" else CLIP_TERMUX_MAX_BYTES) // 1024
+            suffix = f" · full → {saved}" if saved else ""
+            notice = f"✓ copied tail {cap_kb} KiB ({via}){suffix}"
+        elif via:
+            notice = f"✓ copied all {n} lines ({via})"
+        elif saved:
+            notice = f"clipboard unavailable · saved → {saved}"
+        else:
+            notice = "clipboard unavailable"
         with self._lock:
-            self.copy_notice = f"✓ copied all {n} lines ({via})" if via else "clipboard unavailable"
+            self.copy_notice = notice
             self._ver += 1
+        return needs_redraw
 
-    def copy_selection(self, text: str) -> None:
+    def copy_selection(self, text: str) -> bool:
         if not text:
-            return
-        via = copy_to_clipboard(text)
+            return False
+        via, truncated, needs_redraw = copy_to_clipboard(text)
         n = text.count("\n") + 1
         label = f"{len(text)} chars" if n == 1 else f"{n} lines"
+        if via and truncated:
+            notice = f"✓ copied tail ({via})"
+        elif via:
+            notice = f"✓ copied {label} ({via})"
+        else:
+            notice = "clipboard unavailable"
         with self._lock:
-            self.copy_notice = f"✓ copied {label} ({via})" if via else "clipboard unavailable"
+            self.copy_notice = notice
             self._ver += 1
+        return needs_redraw
 
 
 
@@ -4405,7 +4489,8 @@ def tui_main(stdscr) -> None:
                             hit_btn = b_name
                             break
                     if hit_btn == "copy":
-                        streamer.copy_all()
+                        if streamer.copy_all():
+                            stdscr.clearok(True)
                         dragging = False
                         drag_start = drag_end = None
                         continue
@@ -4448,7 +4533,8 @@ def tui_main(stdscr) -> None:
                         dragging = False
                         sel_txt = extract_selection(log_meta["visible"], drag_start, drag_end)
                         if sel_txt.strip():
-                            streamer.copy_selection(sel_txt)
+                            if streamer.copy_selection(sel_txt):
+                                stdscr.clearok(True)
                     continue
 
                 if pressed and not in_right and my_ev in menu_row_map:
@@ -4489,7 +4575,8 @@ def tui_main(stdscr) -> None:
             elif streamer.active and key in (ord("f"), ord("F")):
                 streamer.toggle_follow()
             elif streamer.active and key in (ord("y"), ord("Y")):
-                streamer.copy_all()
+                if streamer.copy_all():
+                    stdscr.clearok(True)
             elif streamer.active and key in (ord("z"), ord("Z")):
                 zoomed = not zoomed
             elif streamer.active and streamer.is_build_log and key in (ord("w"), ord("W")):
