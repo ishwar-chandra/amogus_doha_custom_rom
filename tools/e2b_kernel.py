@@ -28,7 +28,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime
+import glob
 import hashlib
+import re
+import select
 import inspect
 import json
 import os
@@ -1120,6 +1124,109 @@ def cmd_kill_paused(args: argparse.Namespace) -> int:
         return 1
 
 
+_FATAL_LOG_RE = re.compile(
+    r"(Kernel panic|Unable to handle|Internal error:|\bOops:|\bBUG:|Call trace:)",
+    re.IGNORECASE,
+)
+
+
+def _summarize_kernel_log(text: str) -> dict[str, int]:
+    lines = text.splitlines()
+    fatals = sum(1 for ln in lines if _FATAL_LOG_RE.search(ln))
+    return {
+        "lines": len(lines),
+        "fatals": fatals,
+        "has_linux_banner": int(bool(re.search(r"Linux version\s+", text))),
+        "has_qseecom": int(bool(re.search(r"qseecom", text, re.IGNORECASE))),
+        "has_fpc": int(bool(re.search(r"fpc1020", text, re.IGNORECASE))),
+        "has_camera": int(bool(re.search(r"s5k2x5|s5kgm1|camss", text, re.IGNORECASE))),
+    }
+
+
+def _capture_usb_acm_log(
+    log_path: Path,
+    pre_devices: set[str],
+    wait_s: int = 45,
+    timeout_s: int = 180,
+) -> tuple[str | None, int]:
+    """Wait for the phone's USB ACM kernel console (/dev/ttyACM*) and tee it to log_path."""
+    deadline = time.monotonic() + max(1, wait_s)
+    dev: str | None = None
+    print(f">>> Waiting up to {wait_s}s for USB kernel console (/dev/ttyACM*)…", flush=True)
+    while time.monotonic() < deadline:
+        cur = sorted(glob.glob("/dev/ttyACM*"))
+        new_devs = [d for d in cur if d not in pre_devices]
+        if new_devs:
+            dev = new_devs[0]
+            break
+        if len(cur) == 1 and not pre_devices:
+            dev = cur[0]
+            break
+        time.sleep(0.25)
+
+    if not dev:
+        return None, 0
+
+    print(f">>> Capturing live kernel log from {dev} -> {log_path} (Ctrl+C to stop)…", flush=True)
+    try:
+        fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+    except PermissionError:
+        print(
+            f"✖ Permission denied opening {dev}. Run: sudo usermod -aG dialout $USER "
+            f"(or capture manually with: sudo cat {dev} | tee -a {shlex.quote(str(log_path))})",
+            file=sys.stderr,
+        )
+        return dev, 0
+    except OSError as exc:
+        print(f"✖ Failed to open {dev}: {exc}", file=sys.stderr)
+        return dev, 0
+
+    try:
+        import termios
+        attrs = termios.tcgetattr(fd)
+        attrs[0] = 0  # iflag
+        attrs[1] = 0  # oflag
+        attrs[3] = 0  # lflag (raw, no echo)
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    except Exception:
+        pass
+
+    captured = 0
+    end_time = time.monotonic() + max(5, timeout_s)
+    try:
+        with open(log_path, "ab") as lf:
+            lf.write(f"\n--- USB ACM KERNEL LOG ({dev}) ---\n".encode("utf-8"))
+            lf.flush()
+            while time.monotonic() < end_time:
+                rlist, _, _ = select.select([fd], [], [], 1.0)
+                if not rlist:
+                    if not os.path.exists(dev):
+                        break
+                    continue
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    if not os.path.exists(dev):
+                        break
+                    time.sleep(0.1)
+                    continue
+                captured += len(chunk)
+                lf.write(chunk)
+                lf.flush()
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+    except KeyboardInterrupt:
+        print("\n>>> Capture stopped by user (partial log preserved).", flush=True)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return dev, captured
+
+
 def cmd_boot_latest(args: argparse.Namespace) -> int:
     latest = Path(args.outdir) / "latest-e2b"
     if not latest.exists():
@@ -1141,15 +1248,84 @@ def cmd_boot_latest(args: argparse.Namespace) -> int:
         print("✖ 'fastboot' not found in PATH. Install android-sdk-platform-tools.", file=sys.stderr)
         return 1
 
-    argv = [fastboot or "fastboot"]
+    fb_base = [fastboot or "fastboot"]
     if args.serial:
-        argv.extend(["-s", args.serial])
-    argv.extend(["boot", str(img.resolve())])
+        fb_base.extend(["-s", args.serial])
+    argv = [*fb_base, "boot", str(img.resolve())]
+
+    logs_dir = ROOT / "logs"
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    log_path = logs_dir / f"ram-boot-{ts}.log"
 
     print(f">>> RAM-only fastboot boot (non-destructive): {' '.join(shlex.quote(a) for a in argv)}")
+    print(f">>> Proof log will be saved to: {log_path}")
     if args.dry_run:
         return 0
-    return subprocess.call(argv)
+
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    img_sha = _file_sha256(img)
+    img_size = img.stat().st_size
+
+    header_lines = [
+        f"=== DOHA MAINLINE RAM-ONLY BOOT PROOF LOG ({ts}) ===",
+        f"Image:   {img.resolve()}",
+        f"Size:    {img_size} bytes",
+        f"SHA-256: {img_sha}",
+        f"Command: {' '.join(shlex.quote(a) for a in argv)}",
+        "",
+        "--- PRE-BOOT FASTBOOT DEVICE STATE ---",
+    ]
+    for var in ("product", "current-slot", "version-bootloader", "secure"):
+        try:
+            r = subprocess.run([*fb_base, "getvar", var], capture_output=True, text=True, timeout=10)
+            out = ((r.stdout or "") + (r.stderr or "")).strip()
+            header_lines.append(f"getvar {var}: {out}")
+        except Exception as exc:
+            header_lines.append(f"getvar {var}: <error: {exc}>")
+
+    pre_devices = set(glob.glob("/dev/ttyACM*"))
+
+    proc = subprocess.run(argv, capture_output=True, text=True)
+    fb_out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    if fb_out:
+        print(fb_out, flush=True)
+    header_lines.extend(["", "--- FASTBOOT BOOT OUTPUT ---", fb_out or "(no output)", f"exit_code={proc.returncode}"])
+    log_path.write_text("\n".join(header_lines) + "\n", encoding="utf-8")
+
+    if proc.returncode != 0:
+        shutil.copyfile(log_path, logs_dir / "ram-boot-latest.log")
+        print(f"✖ fastboot boot failed (exit {proc.returncode}). Log saved to {log_path}", file=sys.stderr)
+        return proc.returncode
+
+    if not getattr(args, "no_capture", False):
+        dev, captured = _capture_usb_acm_log(
+            log_path,
+            pre_devices=pre_devices,
+            wait_s=getattr(args, "capture_wait", 45),
+            timeout_s=getattr(args, "capture_timeout", 180),
+        )
+        full_text = log_path.read_text(encoding="utf-8", errors="replace")
+        summary = _summarize_kernel_log(full_text)
+        summary_block = (
+            f"\n--- SUMMARY ---\n"
+            f"usb_acm_device={dev or 'none'} captured_bytes={captured} "
+            f"lines={summary['lines']} fatal_markers={summary['fatals']} "
+            f"linux_banner={summary['has_linux_banner']} qseecom={summary['has_qseecom']} "
+            f"fpc={summary['has_fpc']} camera={summary['has_camera']}\n"
+        )
+        with open(log_path, "a", encoding="utf-8") as lf:
+            lf.write(summary_block)
+        print(summary_block.strip(), flush=True)
+        if captured == 0:
+            print(
+                f"⚠ No USB ACM kernel log captured (device={dev or 'not detected'}). "
+                f"Check USB cable or dialout group; metadata saved in {log_path}",
+                file=sys.stderr,
+            )
+
+    shutil.copyfile(log_path, logs_dir / "ram-boot-latest.log")
+    print(f"✔ Full RAM-boot proof log saved: {log_path} (also {logs_dir / 'ram-boot-latest.log'})", flush=True)
+    return 0
 
 
 def cmd_selftest(_args: argparse.Namespace) -> int:
@@ -1251,6 +1427,13 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         assert skipped and sz == len(payload) and sha == want_sha
     passed += 1
 
+    s_ok = _summarize_kernel_log("Linux version 7.4.0\nqcom_qseecom_app: ready\nfpc1020: probed\ns5k2x5: ok\n")
+    assert s_ok["lines"] == 4 and s_ok["fatals"] == 0 and s_ok["has_linux_banner"] == 1
+    assert s_ok["has_qseecom"] == 1 and s_ok["has_fpc"] == 1 and s_ok["has_camera"] == 1
+    s_bad = _summarize_kernel_log("Kernel panic - not syncing\nCall trace:\n")
+    assert s_bad["fatals"] == 2
+    passed += 1
+
     print(f"✔ e2b_kernel selftest: {passed}/{passed} passed.")
     return 0
 
@@ -1309,6 +1492,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_boot.add_argument("--name", default="boot-mainline-7")
     sp_boot.add_argument("--fb", action="store_true")
     sp_boot.add_argument("--serial", default=os.environ.get("DOHA_TEST_SERIAL", ""))
+    sp_boot.add_argument("--no-capture", action="store_true", help="Skip automatic USB ACM (/dev/ttyACM*) kernel log capture")
+    sp_boot.add_argument("--capture-wait", type=int, default=45, help="Seconds to wait for /dev/ttyACM* after fastboot boot (default: 45)")
+    sp_boot.add_argument("--capture-timeout", type=int, default=180, help="Max seconds to stream kernel log (default: 180)")
     sp_boot.add_argument("--dry-run", action="store_true")
 
     return p
