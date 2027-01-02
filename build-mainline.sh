@@ -58,7 +58,6 @@ DEBLOAT=${DEBLOAT:-0}
 PRIVATE_CAMERA_REGS_DIR=${PRIVATE_CAMERA_REGS_DIR:-}
 CAMERA_BLOBS_DIR=${CAMERA_BLOBS_DIR:-}
 AUTO_FETCH_CAMERA_BLOBS=${AUTO_FETCH_CAMERA_BLOBS:-1}
-CAMERA_GPU_ISP=${CAMERA_GPU_ISP:-1}
 DEVICE=amogus_doha_mainline
 SUPER_DYNAMIC_LIMIT_BYTES=3854565376
 
@@ -537,29 +536,6 @@ do_stage() {
   ensure_doha_mainline
   [ -d "$SRC/.repo" ] || die "no crDroid source tree at $SRC (run: $0 sync-rom)"
 
-  # crDroid's system/core already defines SetSafetyNetProps() in init/property_service.cpp.
-  # Strip that duplicate hunk from doha-mainline's 0002 patch while keeping the fastbootd hunk.
-  local sn_patch="$DOHA_MAINLINE_DIR/mainline/android/patches/system/core/0002-init-set-the-verified-boot-properties-as-the-LineageOS-build.patch"
-  if [ -f "$sn_patch" ] && git -C "$SRC/system/core" show HEAD:init/property_service.cpp 2>/dev/null | grep -q "SetSafetyNetProps"; then
-    python3 - "$sn_patch" <<'PYEOF'
-import sys
-from pathlib import Path
-
-p = Path(sys.argv[1])
-txt = p.read_text(encoding="utf-8")
-marker = "\ndiff --git a/init/property_service.cpp b/init/property_service.cpp\n"
-idx = txt.find(marker)
-if idx != -1:
-    p.write_text(txt[:idx] + "\n", encoding="utf-8")
-PYEOF
-    local had_sn="$SRC/.doha-mainline-patches/system/core/$(basename "$sn_patch")"
-    if [ ! -f "$had_sn" ] || ! cmp -s "$sn_patch" "$had_sn"; then
-      git -C "$SRC/system/core" checkout -- .
-      rm -rf "$SRC/.doha-mainline-patches/system/core"
-      echo "ok: stripped duplicate SetSafetyNetProps hunk from doha-mainline system/core patch (crDroid already has it)"
-    fi
-  fi
-
   # Delegate staging to doha-mainline's own build.sh sync, pointed at our crDroid $SRC
   PATH="$PATH:/usr/sbin:/sbin" DOHA_NO_DOCKER=1 TREE="$SRC" BASE="$SRC" KOUT="$KOUT" MESA_OUT="$MESA_OUT" \
     USERSPACE_SRC="$USERSPACE_SRC" REGDB_CACHE="$REGDB_CACHE" \
@@ -571,28 +547,7 @@ PYEOF
     ADB_KEY="${ADB_KEY:-}" \
     "$DOHA_MAINLINE_DIR/mainline/android/build.sh" sync
 
-  # Stage optional local-only sensor modules (s5k2x5.ko / s5kgm1.ko) if built in $KOUT
-  local staged_cm="$SRC/device/motorola/${DEVICE}-kernel/camera-modules"
-  local staged_sensors=0
-  if [ -d "$staged_cm" ] && [ -d "$KOUT/doha-camera-modules" ]; then
-    local sm
-    for sm in s5k2x5.ko s5kgm1.ko; do
-      if [ -f "$KOUT/doha-camera-modules/$sm" ]; then
-        cp "$KOUT/doha-camera-modules/$sm" "$staged_cm/$sm"
-        staged_sensors=$((staged_sensors + 1))
-        echo "ok: staged local-only camera sensor module $sm"
-      fi
-    done
-  fi
-
   local dev_mk="$SRC/device/motorola/$DEVICE/device.mk"
-  if [ "$staged_sensors" -gt 0 ] && [ -f "$dev_mk" ]; then
-    sed -i 's/persist\.vendor\.doha\.camera=0/persist.vendor.doha.camera=1/' "$dev_mk"
-    if [ "${CAMERA_GPU_ISP:-1}" = 1 ] && ! grep -q "persist.vendor.doha.camera.gpu_isp=" "$dev_mk"; then
-      printf '\nPRODUCT_VENDOR_PROPERTIES += persist.vendor.doha.camera.gpu_isp=1\n' >> "$dev_mk"
-    fi
-    echo "ok: enabled persist.vendor.doha.camera=1 (gpu_isp=${CAMERA_GPU_ISP:-1}) in $DEVICE/device.mk ($staged_sensors sensor module(s) staged)"
-  fi
   # Ensure Jio IMS PLMN default is active
   if ! grep -q "DOHA_IMS_PLMN" "$dev_mk"; then
     printf '\nDOHA_IMS_PLMN ?= %s\n' "$DOHA_IMS_PLMN" >> "$dev_mk"
