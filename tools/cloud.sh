@@ -2488,7 +2488,8 @@ fi
 cd "$BUILD/manifest" || exit 90
 rm -f "$HOME/build.exit"
 if [ "${MAINLINE_BUILD:-0}" = 1 ]; then
-  _ml_cmd="all"
+  _ml_cmd="${ML_CMD:-all}"
+  [ "${SKIP_SYNC:-0}" = 1 ] && _ml_cmd="quick"
   [ "${SYNC_ONLY:-0}" = 1 ] && _ml_cmd="sync-rom"
   _ml_cam=""
   [ -d "$HOME/private-camera-regs" ] && _ml_cam="$HOME/private-camera-regs"

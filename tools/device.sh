@@ -2240,6 +2240,56 @@ row "Modem / Wi-Fi" "$G" "SIM=${op:-none} wlan0=${wifi:-down}"
 ' </dev/null
 )
 
+
+cmd_mainline_tune() (
+# Safe runtime toggles for gated mainline features on Moto G8 Plus (doha).
+# Usage:
+#   tools/device.sh mainline-tune wall-charge on|off
+#   tools/device.sh mainline-tune gpu-isp     on|off
+#   tools/device.sh mainline-tune rear-cam    on|off
+set -euo pipefail
+ADB=${ADB:-adb}
+sub=${1:-}; val=${2:-}
+if [ -z "$sub" ] || [ "$sub" = "-h" ] || [ "$sub" = "--help" ]; then
+  cat <<'EOF'
+Usage:
+  tools/device.sh mainline-tune wall-charge on|off   Toggle 1.5A wall charging (attended use only!)
+  tools/device.sh mainline-tune gpu-isp     on|off   Toggle GPU ISP + color matrix and restart camera HAL
+  tools/device.sh mainline-tune rear-cam    on|off   Toggle rear main S5KGM1 camera (takes effect on reboot)
+EOF
+  exit 0
+fi
+case "$val" in
+  on|1)  num=1 ;;
+  off|0) num=0 ;;
+  *) echo "mainline-tune: expected on|off (got '${val:-empty}')" >&2; exit 2 ;;
+esac
+"$ADB" get-state >/dev/null 2>&1 || { echo "mainline-tune: no adb device connected" >&2; exit 1; }
+"$ADB" root >/dev/null 2>&1 || true
+sleep 1
+
+case "$sub" in
+  wall-charge)
+    "$ADB" shell "echo $num > /sys/module/qcom_pmi632_charger/parameters/wall_charge &&
+      cat /sys/module/qcom_pmi632_charger/parameters/wall_charge &&
+      cat /sys/class/power_supply/battery/status /sys/class/power_supply/battery/voltage_now /sys/class/power_supply/battery/current_now /sys/class/power_supply/battery/temp" </dev/null
+    ;;
+  gpu-isp)
+    "$ADB" shell "setprop persist.vendor.doha.camera.gpu_isp $num &&
+      stop vendor.camera-provider-2-7-libcamera 2>/dev/null || true;
+      killall android.hardware.camera.provider-V1-libcamera-service 2>/dev/null || true;
+      echo gpu_isp=$(getprop persist.vendor.doha.camera.gpu_isp)" </dev/null
+    ;;
+  rear-cam)
+    "$ADB" shell "setprop persist.vendor.doha.camera.rear $num && echo rear_cam=$(getprop persist.vendor.doha.camera.rear) (reboot to apply)" </dev/null
+    ;;
+  *)
+    echo "mainline-tune: unknown target '$sub' (use wall-charge, gpu-isp, or rear-cam)" >&2
+    exit 2
+    ;;
+esac
+)
+
 case "${1:-}" in
   flash)          shift; cmd_flash "$@" ;;
   check)          shift; cmd_check "$@" ;;
@@ -2251,6 +2301,7 @@ case "${1:-}" in
   dexopt)         shift; cmd_dexopt "$@" ;;
   mainline-flash) shift; cmd_mainline_flash "$@" ;;
   mainline-verify) shift; cmd_mainline_verify "$@" ;;
+  mainline-tune)  shift; cmd_mainline_tune "$@" ;;
   -h|--help|help|'')
     sed -n '2,15p' "$0" | sed 's/^# \?//'
     exit 0 ;;

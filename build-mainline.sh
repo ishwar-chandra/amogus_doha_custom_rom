@@ -748,7 +748,8 @@ case "${1:-all}" in
   mesa)     do_mesa ;;
   stage)    do_stage ;;
   build)    do_build ;;
+  quick)    do_kernel; do_mesa; do_stage; do_build ;;
   all)      do_sync_rom; do_kernel; do_mesa; do_stage; do_build ;;
   selftest) do_selftest ;;
-  *) echo "usage: $0 [sync-rom|kernel|mesa|stage|build|all|selftest]" >&2; exit 2 ;;
+  *) echo "usage: $0 [sync-rom|kernel|mesa|stage|build|quick|all|selftest]" >&2; exit 2 ;;
 esac
