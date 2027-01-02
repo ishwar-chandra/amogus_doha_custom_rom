@@ -627,7 +627,7 @@ do_build() {
     fi
 
     # Run doha-mainline's built-in product verification checks
-    export DOHA_SELINUX="$SELINUX" DOHA_NO_RETURN="${SELINUX_NO_RETURN:-0}"
+    export DOHA_SELINUX="$SELINUX" DOHA_NO_RETURN="${SELINUX_NO_RETURN:-0}" DOHA_NIKGAPPS="${WITH_GAPPS:-0}"
     # shellcheck disable=SC1091
     source "$DOHA_MAINLINE_DIR/mainline/android/container-build.sh" --source-only
     missing=0
