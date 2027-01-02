@@ -3456,6 +3456,10 @@ wait_build() {
   local code
   code=$(tr -d '[:space:]' < "$HOME/build.exit")
   echo ">>> build.exit=$code ($(date -u +%H:%M))"
+  if [ "$code" != 0 ]; then
+    echo ">>> Last 40 lines of ~/build.log:"
+    tail -n 40 "$HOME/build.log" 2>/dev/null || true
+  fi
   [ "$code" = 0 ]
 }
 

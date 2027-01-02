@@ -218,7 +218,7 @@ ensure_doha_mainline() {
     git clone --branch "$DOHA_MAINLINE_BRANCH" --single-branch "$DOHA_MAINLINE_REPO" "$DOHA_MAINLINE_DIR"
   else
     git -C "$DOHA_MAINLINE_DIR" fetch origin "$DOHA_MAINLINE_BRANCH"
-    git -C "$DOHA_MAINLINE_DIR" checkout -B "$DOHA_MAINLINE_BRANCH" "origin/$DOHA_MAINLINE_BRANCH"
+    git -C "$DOHA_MAINLINE_DIR" checkout -B "$DOHA_MAINLINE_BRANCH" FETCH_HEAD
   fi
   echo "ok: doha-mainline ($DOHA_MAINLINE_BRANCH @ $(git -C "$DOHA_MAINLINE_DIR" rev-parse --short HEAD))"
 }
