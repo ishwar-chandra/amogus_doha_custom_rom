@@ -292,12 +292,22 @@ if [ -s "$ARTDIR/SHA256SUMS" ] && [ -s "$ARTDIR/{expected_core}" ]; then
 fi
 
 echo ">>> [2/5] Preparing doha-mainline ({doha_branch})"
-if [ -d "$DOHA_DIR/.git" ] && [ -f "$KSRC/.doha-patches-applied" ]; then
-  echo "[COMMIT] doha-mainline ({doha_branch} @ $(git -C "$DOHA_DIR" rev-parse --short HEAD)) — $(git -C "$DOHA_DIR" log -1 --format=%s) [cached]"
-elif [ -d "$DOHA_DIR/.git" ]; then
+if [ -d "$DOHA_DIR/.git" ]; then
+  OLD_SHA="$(git -C "$DOHA_DIR" rev-parse --short HEAD 2>/dev/null || true)"
+  OLD_PATCH_TREE="$(git -C "$DOHA_DIR" rev-parse HEAD:mainline/patches 2>/dev/null || true)"
   git -C "$DOHA_DIR" fetch --depth=1 origin {shlex.quote(doha_branch)}
   git -C "$DOHA_DIR" checkout -B {shlex.quote(doha_branch)} "origin/{doha_branch}"
-  echo "[COMMIT] doha-mainline ({doha_branch} @ $(git -C "$DOHA_DIR" rev-parse --short HEAD)) — $(git -C "$DOHA_DIR" log -1 --format=%s)"
+  NEW_SHA="$(git -C "$DOHA_DIR" rev-parse --short HEAD)"
+  NEW_PATCH_TREE="$(git -C "$DOHA_DIR" rev-parse HEAD:mainline/patches 2>/dev/null || true)"
+  if [ "$OLD_SHA" = "$NEW_SHA" ]; then
+    echo "[COMMIT] doha-mainline ({doha_branch} @ $NEW_SHA) — $(git -C "$DOHA_DIR" log -1 --format=%s) [up-to-date]"
+  else
+    echo "[COMMIT] doha-mainline ({doha_branch} @ $NEW_SHA) — $(git -C "$DOHA_DIR" log -1 --format=%s) [updated $OLD_SHA -> $NEW_SHA]"
+    if [ -n "$OLD_PATCH_TREE" ] && [ "$OLD_PATCH_TREE" != "$NEW_PATCH_TREE" ]; then
+      echo ">>> Kernel patches changed ($OLD_PATCH_TREE -> $NEW_PATCH_TREE); invalidating cached Linux tree & kernel stamps"
+      rm -f "$KSRC/.doha-patches-applied" "$STEPDIR/config.done" "$STEPDIR/kernel.done" "$STEPDIR/panels.done" "$STEPDIR/headers.done"
+    fi
+  fi
 else
   git clone --depth=1 --branch {shlex.quote(doha_branch)} --single-branch {shlex.quote(doha_repo)} "$DOHA_DIR"
   echo "[COMMIT] doha-mainline ({doha_branch} @ $(git -C "$DOHA_DIR" rev-parse --short HEAD)) — $(git -C "$DOHA_DIR" log -1 --format=%s)"
