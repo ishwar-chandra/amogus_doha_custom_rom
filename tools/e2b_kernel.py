@@ -1140,6 +1140,8 @@ def _summarize_kernel_log(text: str) -> dict[str, int]:
         "has_qseecom": int(bool(re.search(r"qseecom", text, re.IGNORECASE))),
         "has_fpc": int(bool(re.search(r"fpc1020", text, re.IGNORECASE))),
         "has_camera": int(bool(re.search(r"s5k2x5|s5kgm1|camss", text, re.IGNORECASE))),
+        "stresstest_pass": int(bool(re.search(r"stresstest:\s+PASS", text))),
+        "stresstest_fail": int(bool(re.search(r"stresstest:\s+FAIL", text))),
     }
 
 
@@ -1227,6 +1229,80 @@ def _capture_usb_acm_log(
     return dev, captured
 
 
+def _pull_pstore_logs(
+    dest_dir: Path,
+    serial: str = "",
+    wait_s: int = 90,
+) -> list[Path]:
+    """Wait for ADB after reboot back into 4.14 crDroid and pull on-device /sys/fs/pstore/*."""
+    adb = shutil.which("adb")
+    if not adb:
+        print("⚠ 'adb' not found in PATH — skipping on-device pstore pull.", file=sys.stderr)
+        return []
+    adb_base = [adb]
+    if serial:
+        adb_base.extend(["-s", serial])
+
+    if wait_s > 0:
+        print(f">>> Waiting up to {wait_s}s for phone to reboot back into Android (ADB) to pull on-device pstore logs…", flush=True)
+        deadline = time.monotonic() + wait_s
+        ready = False
+        while time.monotonic() < deadline:
+            r = subprocess.run([*adb_base, "get-state"], capture_output=True, text=True, timeout=10)
+            if r.returncode == 0 and "device" in (r.stdout or ""):
+                ready = True
+                break
+            time.sleep(2.0)
+        if not ready:
+            print("⚠ ADB device not ready yet — run 'python3 tools/e2b_kernel.py pull-pstore' once Android finishes booting.", file=sys.stderr)
+            return []
+
+    # Try adb root (non-fatal), then list /sys/fs/pstore via su or direct shell
+    subprocess.run([*adb_base, "root"], capture_output=True, text=True, timeout=10)
+    time.sleep(1.0)
+
+    def _sh(cmd: str) -> subprocess.CompletedProcess:
+        r = subprocess.run([*adb_base, "shell", f"su -c {shlex.quote(cmd)}"], capture_output=True, text=True, timeout=15)
+        if r.returncode == 0 and (r.stdout or "").strip():
+            return r
+        return subprocess.run([*adb_base, "shell", cmd], capture_output=True, text=True, timeout=15)
+
+    ls_res = _sh("ls -1 /sys/fs/pstore 2>/dev/null || true")
+    names = [ln.strip() for ln in (ls_res.stdout or "").splitlines() if ln.strip() and not ln.startswith("ls:")]
+    if not names:
+        print("⚠ /sys/fs/pstore is empty or unreadable (ensure root/ADB debugging is enabled on 4.14 crDroid).", file=sys.stderr)
+        return []
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[Path] = []
+    for name in names:
+        safe = os.path.basename(name)
+        r = _sh(f"cat /sys/fs/pstore/{shlex.quote(safe)}")
+        if r.returncode == 0 and r.stdout:
+            out_f = dest_dir / safe
+            out_f.write_text(r.stdout, encoding="utf-8", errors="replace")
+            saved.append(out_f)
+    return saved
+
+
+def cmd_pull_pstore(args: argparse.Namespace) -> int:
+    logs_dir = ROOT / "logs"
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = logs_dir / f"pstore-{ts}"
+    files = _pull_pstore_logs(dest, serial=args.serial, wait_s=args.wait)
+    if not files:
+        return 1
+    combined = "\n".join(f.read_text(encoding="utf-8", errors="replace") for f in files)
+    summary = _summarize_kernel_log(combined)
+    print(
+        f"✔ Pulled {len(files)} on-device pstore file(s) -> {dest}\n"
+        f"  lines={summary['lines']} fatal_markers={summary['fatals']} "
+        f"stresstest_pass={summary['stresstest_pass']} stresstest_fail={summary['stresstest_fail']} "
+        f"qseecom={summary['has_qseecom']} fpc={summary['has_fpc']} camera={summary['has_camera']}"
+    )
+    return 0
+
+
 def cmd_boot_latest(args: argparse.Namespace) -> int:
     latest = Path(args.outdir) / "latest-e2b"
     if not latest.exists():
@@ -1311,7 +1387,8 @@ def cmd_boot_latest(args: argparse.Namespace) -> int:
             f"usb_acm_device={dev or 'none'} captured_bytes={captured} "
             f"lines={summary['lines']} fatal_markers={summary['fatals']} "
             f"linux_banner={summary['has_linux_banner']} qseecom={summary['has_qseecom']} "
-            f"fpc={summary['has_fpc']} camera={summary['has_camera']}\n"
+            f"fpc={summary['has_fpc']} camera={summary['has_camera']} "
+            f"stresstest_pass={summary['stresstest_pass']} stresstest_fail={summary['stresstest_fail']}\n"
         )
         with open(log_path, "a", encoding="utf-8") as lf:
             lf.write(summary_block)
@@ -1325,6 +1402,18 @@ def cmd_boot_latest(args: argparse.Namespace) -> int:
 
     shutil.copyfile(log_path, logs_dir / "ram-boot-latest.log")
     print(f"✔ Full RAM-boot proof log saved: {log_path} (also {logs_dir / 'ram-boot-latest.log'})", flush=True)
+
+    if not getattr(args, "no_pstore", False):
+        pstore_dir = logs_dir / f"ram-boot-{ts}-pstore"
+        pfiles = _pull_pstore_logs(pstore_dir, serial=args.serial, wait_s=getattr(args, "pstore_wait", 90))
+        if pfiles:
+            pcombined = "\n".join(f.read_text(encoding="utf-8", errors="replace") for f in pfiles)
+            ps = _summarize_kernel_log(pcombined)
+            print(
+                f"✔ Pulled {len(pfiles)} on-device ramoops/pstore log(s) -> {pstore_dir} "
+                f"(lines={ps['lines']} fatals={ps['fatals']} stresstest_pass={ps['stresstest_pass']})",
+                flush=True,
+            )
     return 0
 
 
@@ -1430,6 +1519,8 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
     s_ok = _summarize_kernel_log("Linux version 7.4.0\nqcom_qseecom_app: ready\nfpc1020: probed\ns5k2x5: ok\n")
     assert s_ok["lines"] == 4 and s_ok["fatals"] == 0 and s_ok["has_linux_banner"] == 1
     assert s_ok["has_qseecom"] == 1 and s_ok["has_fpc"] == 1 and s_ok["has_camera"] == 1
+    s_st = _summarize_kernel_log("doha5: stresstest: PASS workers=4/4 mem=64M mem_errs=0 temp_mc=35000->48000\n")
+    assert s_st["stresstest_pass"] == 1 and s_st["stresstest_fail"] == 0 and s_st["fatals"] == 0
     s_bad = _summarize_kernel_log("Kernel panic - not syncing\nCall trace:\n")
     assert s_bad["fatals"] == 2
     passed += 1
@@ -1466,7 +1557,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_build.add_argument("--name", default="boot-mainline-7")
     sp_build.add_argument("--no-cfi", action="store_true")
     sp_build.add_argument("--with-firmware", action="store_true")
-    sp_build.add_argument("--cmdline-extra", default="msm.separate_gpu_kms=1")
+    sp_build.add_argument("--cmdline-extra", default="msm.separate_gpu_kms=1 reboot=warm doha.blanktest=1 doha.stresstest=1")
     sp_build.add_argument("--outdir", default=str(DEFAULT_OUTDIR))
     sp_build.add_argument("--timeout", type=int, default=3000)
     sp_build.add_argument("--fresh", action="store_true", help="Ignore any paused sandbox and create a new one")
@@ -1495,7 +1586,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_boot.add_argument("--no-capture", action="store_true", help="Skip automatic USB ACM (/dev/ttyACM*) kernel log capture")
     sp_boot.add_argument("--capture-wait", type=int, default=45, help="Seconds to wait for /dev/ttyACM* after fastboot boot (default: 45)")
     sp_boot.add_argument("--capture-timeout", type=int, default=180, help="Max seconds to stream kernel log (default: 180)")
+    sp_boot.add_argument("--no-pstore", action="store_true", help="Skip pulling on-device /sys/fs/pstore/* after reboot")
+    sp_boot.add_argument("--pstore-wait", type=int, default=90, help="Seconds to wait for ADB after reboot to pull pstore (default: 90)")
     sp_boot.add_argument("--dry-run", action="store_true")
+
+    sp_ps = sub.add_parser("pull-pstore", help="Pull on-device /sys/fs/pstore/* ramoops logs via ADB after a RAM boot")
+    sp_ps.add_argument("--serial", default=os.environ.get("DOHA_TEST_SERIAL", ""))
+    sp_ps.add_argument("--wait", type=int, default=30, help="Seconds to wait for ADB (default: 30)")
 
     return p
 
@@ -1511,6 +1608,7 @@ def main(argv: list[str] | None = None) -> int:
         "stop": cmd_stop,
         "kill-paused": cmd_kill_paused,
         "boot-latest": cmd_boot_latest,
+        "pull-pstore": cmd_pull_pstore,
         "selftest": cmd_selftest,
     }
     return dispatch[args.command](args)
