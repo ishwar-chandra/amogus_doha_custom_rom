@@ -293,14 +293,14 @@ fi
 
 echo ">>> [2/5] Preparing doha-mainline ({doha_branch})"
 if [ -d "$DOHA_DIR/.git" ] && [ -f "$KSRC/.doha-patches-applied" ]; then
-  echo "Reusing existing doha-mainline checkout ($(git -C "$DOHA_DIR" rev-parse --short HEAD)) to preserve incremental build"
+  echo "[COMMIT] doha-mainline ({doha_branch} @ $(git -C "$DOHA_DIR" rev-parse --short HEAD)) — $(git -C "$DOHA_DIR" log -1 --format=%s) [cached]"
 elif [ -d "$DOHA_DIR/.git" ]; then
   git -C "$DOHA_DIR" fetch --depth=1 origin {shlex.quote(doha_branch)}
   git -C "$DOHA_DIR" checkout -B {shlex.quote(doha_branch)} "origin/{doha_branch}"
-  echo "doha-mainline HEAD: $(git -C "$DOHA_DIR" rev-parse --short HEAD)"
+  echo "[COMMIT] doha-mainline ({doha_branch} @ $(git -C "$DOHA_DIR" rev-parse --short HEAD)) — $(git -C "$DOHA_DIR" log -1 --format=%s)"
 else
   git clone --depth=1 --branch {shlex.quote(doha_branch)} --single-branch {shlex.quote(doha_repo)} "$DOHA_DIR"
-  echo "doha-mainline HEAD: $(git -C "$DOHA_DIR" rev-parse --short HEAD)"
+  echo "[COMMIT] doha-mainline ({doha_branch} @ $(git -C "$DOHA_DIR" rev-parse --short HEAD)) — $(git -C "$DOHA_DIR" log -1 --format=%s)"
 fi
 
 echo ">>> [3/5] Preparing Linux {linux_tag} and applying doha patches"

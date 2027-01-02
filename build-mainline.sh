@@ -222,7 +222,7 @@ ensure_doha_mainline() {
     git -C "$DOHA_MAINLINE_DIR" checkout -f -B "$DOHA_MAINLINE_BRANCH" FETCH_HEAD
     git -C "$DOHA_MAINLINE_DIR" clean -fdq
   fi
-  echo "ok: doha-mainline ($DOHA_MAINLINE_BRANCH @ $(git -C "$DOHA_MAINLINE_DIR" rev-parse --short HEAD))"
+  echo "[COMMIT] doha-mainline ($DOHA_MAINLINE_BRANCH @ $(git -C "$DOHA_MAINLINE_DIR" rev-parse --short HEAD)) — $(git -C "$DOHA_MAINLINE_DIR" log -1 --format=%s 2>/dev/null || true)"
 }
 
 apply_crdroid_userspace_patches() {
@@ -583,10 +583,34 @@ do_stage() {
   echo "ok: staged crDroid 13.2 + mainline tree at $SRC"
 }
 
+log_source_revisions() {
+  if [ -d "$HERE/.git" ]; then
+    local rb rsha rsub
+    rb=$(git -C "$HERE" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "HEAD")
+    rsha=$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || true)
+    rsub=$(git -C "$HERE" log -1 --format=%s 2>/dev/null || true)
+    [ -n "$rsha" ] && echo "[COMMIT] amogus_doha_custom_rom ($rb @ $rsha) — $rsub"
+  fi
+  if [ -d "$DOHA_MAINLINE_DIR/.git" ]; then
+    local dsha dsub
+    dsha=$(git -C "$DOHA_MAINLINE_DIR" rev-parse --short HEAD 2>/dev/null || true)
+    dsub=$(git -C "$DOHA_MAINLINE_DIR" log -1 --format=%s 2>/dev/null || true)
+    [ -n "$dsha" ] && echo "[COMMIT] doha-mainline ($DOHA_MAINLINE_BRANCH @ $dsha) — $dsub"
+  fi
+  if [ -d "$SRC/.repo/manifests/.git" ]; then
+    local mb msha msub
+    mb=$(git -C "$SRC/.repo/manifests" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "default")
+    msha=$(git -C "$SRC/.repo/manifests" rev-parse --short HEAD 2>/dev/null || true)
+    msub=$(git -C "$SRC/.repo/manifests" log -1 --format=%s 2>/dev/null || true)
+    [ -n "$msha" ] && echo "[MANIFEST] repo-manifests ($mb @ $msha) — $msub"
+  fi
+}
+
 do_build() {
   normalize_name
   check_selinux_return_guard
   ensure_doha_mainline
+  log_source_revisions
   [ -d "$SRC/device/motorola/$DEVICE" ] || die "mainline device tree not staged in $SRC (run: $0 stage)"
 
   mkdir -p "$OUTDIR" "$LOGDIR"

@@ -557,6 +557,26 @@ if [ "${STAMP_BOOTANIM:-1}" = 1 ]; then
   fi
 fi
 
+# Log exact kit, manifest, and kernel commits so TUI highlights what is compiling.
+if [ -d "$HERE/.git" ]; then
+  _rb=$(git -C "$HERE" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "HEAD")
+  _rsha=$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || true)
+  _rsub=$(git -C "$HERE" log -1 --format=%s 2>/dev/null || true)
+  [ -n "$_rsha" ] && echo "[COMMIT] amogus_doha_custom_rom ($_rb @ $_rsha) — $_rsub"
+fi
+if [ -d "$SRC/.repo/manifests/.git" ]; then
+  _mb=$(git -C "$SRC/.repo/manifests" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "default")
+  _msha=$(git -C "$SRC/.repo/manifests" rev-parse --short HEAD 2>/dev/null || true)
+  _msub=$(git -C "$SRC/.repo/manifests" log -1 --format=%s 2>/dev/null || true)
+  [ -n "$_msha" ] && echo "[MANIFEST] repo-manifests ($_mb @ $_msha) — $_msub"
+fi
+if [ -d "$SRC/kernel/motorola/msm-4.14/.git" ]; then
+  _kb=$(git -C "$SRC/kernel/motorola/msm-4.14" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "HEAD")
+  _ksha=$(git -C "$SRC/kernel/motorola/msm-4.14" rev-parse --short HEAD 2>/dev/null || true)
+  _ksub=$(git -C "$SRC/kernel/motorola/msm-4.14" log -1 --format=%s 2>/dev/null || true)
+  [ -n "$_ksha" ] && echo "[COMMIT] kernel/motorola/msm-4.14 ($_kb @ $_ksha) — $_ksub"
+fi
+
 # envsetup.sh, breakfast and mka aren't errexit/nounset-clean, so check
 # their results by hand.
 set +eu
