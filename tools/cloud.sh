@@ -3119,7 +3119,11 @@ finish)
   # Snapshot the tree/out/ccache to Drive before the VM is deleted, so the
   # next Spot VM restores instead of re-syncing. BACKUP=0 skips it; NO_DELETE
   # already implies keeping the VM.
-  if [ "${NO_DELETE:-0}" != 1 ] && [ "${BACKUP:-1}" = 1 ]; then
+  DO_FINISH_DELETE=0
+  if [ "${AUTO_DELETE:-0}" = 1 ] || [ "${NO_DELETE:-}" = 0 ]; then
+    DO_FINISH_DELETE=1
+  fi
+  if [ "$DO_FINISH_DELETE" = 1 ] && [ "${BACKUP:-1}" = 1 ]; then
     echo "backing up the build tree to Drive before deleting $NAME"
     BACKUP_WAIT=1 "$0" backup || {
       echo "backup could not start; VM kept (set BACKUP=0 to delete anyway)" >&2
@@ -3133,7 +3137,11 @@ finish)
     [ "$b" = 0 ] || { echo "backup failed (backup.exit=$b); VM kept" >&2; exit 1; }
     echo "backup complete"
   fi
-  [ "${NO_DELETE:-0}" = 1 ] && echo "NO_DELETE=1: $NAME left running" || delete_instance ;;
+  if [ "$DO_FINISH_DELETE" = 1 ]; then
+    delete_instance
+  else
+    echo "VM $NAME kept (opt-in AUTO_DELETE=1 not set; auto-pause after ${IDLE_PAUSE_MIN:-15}m idle, auto-delete after ${IDLE_DELETE_HOURS:-10}h idle)."
+  fi ;;
 
 sync)
   guard_vm_idle sync
@@ -3474,7 +3482,13 @@ pipeline)
   PASS_REMOTE=${PASS_REMOTE:-$BACKUP_REMOTE/restic-pass.txt}
   DO_BACKUP=${BACKUP:-1}
   DO_RESTORE=${AUTO_RESTORE:-1}
-  DO_DELETE=$(( ${NO_DELETE:-0} == 1 ? 0 : 1 ))
+  # Auto-delete after pipeline is strictly opt-in (AUTO_DELETE=1 or NO_DELETE=0).
+  # Default keeps the VM so 15m idle auto-pause / 10h Cloud Scheduler handles cleanup.
+  if [ "${AUTO_DELETE:-0}" = 1 ] || [ "${NO_DELETE:-}" = 0 ]; then
+    DO_DELETE=1
+  else
+    DO_DELETE=0
+  fi
   NEED_DRIVE=0
   if [ "$DO_BACKUP" = 1 ] || { [ "$DO_RESTORE" = 1 ] && [ -s "$RCLONE_CONF" ]; }; then
     NEED_DRIVE=1
@@ -3977,13 +3991,13 @@ echo 0 > "$HOME/pipeline.exit"
 echo "=== PIPELINE SUCCEEDED ($(date -u)) — tag=$TAG ==="
 notify "SUCCEEDED: https://github.com/$GHR/releases/tag/$TAG"
 
-# Stage 5: Self-delete GCP VM if requested
-if [ "$DO_DELETE" = 1 ]; then
-  echo ">>> [$TOTAL_STAGES/$TOTAL_STAGES] Self-deleting VM $VM_NAME in $VM_ZONE..."
+# Stage 5: Self-delete GCP VM only if explicitly opted in (AUTO_DELETE=1 / NO_DELETE=0)
+if [ "$DO_DELETE" = 1 ] && [ ! -f "$HOME/keep-vm" ]; then
+  echo ">>> [$TOTAL_STAGES/$TOTAL_STAGES] Self-deleting VM $VM_NAME in $VM_ZONE (opt-in AUTO_DELETE=1)..."
   gcloud compute instances delete "$VM_NAME" ${VM_PROJECT:+--project="$VM_PROJECT"} --zone="$VM_ZONE" --quiet || \
     echo "warning: self-delete failed (delete manually with tools/cloud.sh delete)"
 else
-  echo ">>> [$TOTAL_STAGES/$TOTAL_STAGES] NO_DELETE=1: VM $VM_NAME kept running."
+  echo ">>> [$TOTAL_STAGES/$TOTAL_STAGES] VM $VM_NAME kept (auto-pause after ${IDLE_PAUSE_MIN:-15}m idle; auto-delete after ${IDLE_DELETE_HOURS:-10}h idle)."
 fi
 PIPELINE_SH
 

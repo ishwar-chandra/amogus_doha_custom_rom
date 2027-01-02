@@ -1477,7 +1477,7 @@ class State:
         self.tag = "auto"  # resolved on VM from build completion date unless overridden
         self.no_release = False
         self.no_ota = False
-        self.no_delete = (self.branch == "erofs")
+        self.no_delete = True  # opt-in auto-delete only (toggle [d] in pipeline launch menu)
         self.with_vanilla = False
         self.nvme_fallback = False
         self.auto_restore = True
@@ -1625,6 +1625,9 @@ class State:
             env["SKIP_SYNC"] = "1"
         if self.no_delete:
             env["NO_DELETE"] = "1"
+        else:
+            env["AUTO_DELETE"] = "1"
+            env["NO_DELETE"] = "0"
         if self.with_vanilla:
             env["WITH_VANILLA"] = "1"
         if not self.auto_restore:
@@ -1671,6 +1674,9 @@ class State:
             env["NO_OTA"] = "1"
         if self.no_delete:
             env["NO_DELETE"] = "1"
+        else:
+            env["AUTO_DELETE"] = "1"
+            env["NO_DELETE"] = "0"
         return env
 
 
@@ -2507,7 +2513,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         _hdr("test", "TEST", "SPRINT 3 · TEST BUILD (PRE-RELEASE)"),
         _act(
             "TEST", "T1. Full Test Pipeline (Pre-Release)",
-            "Unattended end-to-end test pipeline: auto-creates/sets up VM, restores Drive cache, builds, verifies, publishes a GitHub PRE-RELEASE (*-test tag + [!WARNING] risk banner), skips stable OTA feeds (NO_OTA=1), backs up to Drive, and self-deletes VM.",
+            "Unattended end-to-end test pipeline: auto-creates/sets up VM, restores Drive cache, builds, verifies, publishes a GitHub PRE-RELEASE (*-test tag + [!WARNING] risk banner), skips stable OTA feeds (NO_OTA=1), backs up to Drive, and keeps VM for 15m auto-pause / 10h delete (auto-delete is opt-in in launch menu).",
             "Opens launch options modal in Pre-Release mode. Never overwrites stable OTA channels.",
             fmt_cmd(["tools/cloud.sh", "pipeline"], tp_env),
             lambda: _start_pipeline("Test Pipeline (Pre-Release)", st.test_pipeline_env, "test_pipeline"),
@@ -2952,7 +2958,7 @@ def _pipeline_modal_items(st: State, test_mode: bool = False) -> list[tuple[str,
         ("r", "Drive Restore", "ON — Auto-restore snapshot" if st.auto_restore else "OFF — Skip restore (AUTO_RESTORE=0)", "green" if st.auto_restore else "amber"),
         ("a", "Build Variants", "Mainline (Linux 7.4)" if st.branch == "mainline" else ("Debloat + Vanilla (WITH_VANILLA=1)" if st.with_vanilla else "Debloat only (NikGapps)"), "teal" if (st.with_vanilla or st.branch == "mainline") else "text"),
         ("b", "Drive Backup", b_val, b_tone),
-        ("d", "VM After Ship", "Keep VM alive (NO_DELETE=1)" if st.no_delete else "Auto-delete VM after ship", "amber" if st.no_delete else "green"),
+        ("d", "VM After Ship", "Keep VM (15m auto-pause / 10h delete)" if st.no_delete else "OPT-IN: Auto-delete VM after ship", "green" if st.no_delete else "amber"),
         ("u", "GCP VM Profile", "12 vCPU / 64G + 2x NVMe (Fallback)" if st.nvme_fallback else "10 vCPU / 48G + 1x NVMe (Default)", "amber" if st.nvme_fallback else "green"),
         ("⏎", launch_lbl, launch_val, "amber" if test_mode else "coral"),
     ]
