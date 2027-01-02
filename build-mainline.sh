@@ -154,7 +154,8 @@ ensure_firmware_inputs() {
     "amogus:proprietary/vendor/firmware/cs35l41-dsp1-prot.wmfw" \
     "amogus:proprietary/vendor/firmware/cs35l41-dsp1-spk-prot.bin" \
     "amogus:proprietary/vendor/firmware/cs35l41-dsp1-rcv-prot.bin" \
-    "amogus:proprietary/vendor/etc/sensors/sns_reg_config"; do
+    "amogus:proprietary/vendor/etc/sensors/sns_reg_config" \
+    "amogus:proprietary/vendor/lib/libmmcamera_mot_s5k2x5sp.so"; do
     repo="${spec%%:*}"
     rel="${spec#*:}"
     dst="$vb_dir/$repo/$rel"
@@ -455,7 +456,9 @@ do_kernel() {
   ensure_camera_blobs
   local kstamp
   kstamp=$(_kernel_input_stamp)
-  if [ "${FORCE_KERNEL:-0}" != 1 ]      && [ "$(cat "$KOUT/.doha-kernel-done.sha256" 2>/dev/null || true)" = "$kstamp" ]      && [ -s "$KOUT/arch/arm64/boot/Image.gz" ]      && [ -s "$KOUT/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dtb" ]      && [ -s "$KOUT/vmlinux" ]      && [ -s "$KOUT/doha-camera-modules/kernel-build-id" ]; then
+  if [ "${FORCE_KERNEL:-0}" != 1 ]      && [ "$(cat "$KOUT/.doha-kernel-done.sha256" 2>/dev/null || true)" = "$kstamp" ]      && [ -s "$KOUT/arch/arm64/boot/Image.gz" ]      && [ -s "$KOUT/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dtb" ]      && [ -s "$KOUT/vmlinux" ]      && [ -s "$KOUT/doha-camera-modules/kernel-build-id" ] \
+     && [ -s "$KOUT/doha-fingerprint-modules/kernel-build-id" ] \
+     && [ -s "$KOUT/doha-firmware-modules/kernel-build-id" ]; then
     echo "ok: kernel already up-to-date (stamp ${kstamp:0:12}) — skipping config & kbuild"
     return 0
   fi
