@@ -6,6 +6,17 @@ in-tree device `amogus_doha`), maintained by **Ishwar Chandra**
 the date in the heading is what `tools/cloud.sh release` matches to fill the
 GitHub release notes.
 
+## 2027-01-02 (Mainline Linux 7.4 Pre-Release)
+
+Experimental crDroid 13.2 (Android 17) on **mainline Linux 7.4** (`doha-mainline` on top of Christiaan's `p1265-alpha`) with open-source Rust HALs (`qcom-open-daemons`), E2B kernel build backend, and real-hardware RAM-boot verification.
+
+- **Base Mainline Port (Christiaan `p1265-alpha`).** Linux 7.4 SM6125 bringup, Tianma/Himax panel auto-detection, DRM/KMS display & PMI632 LCDB rails, Mesa Adreno GPU, touch boost & `schedutil` CPUfreq, CS35L41/CS48L32 audio & headphone jack, open Rust HALs (single-SIM radio/VoLTE/GNSS/thermal/vibrator), Wi-Fi 2.4/5 GHz, Bluetooth, USB/ADB/MTP, flashlight, `libcamera` front/rear, FPC1020 fingerprint, rotation/proximity/light sensors, and RAM-only diagnostic initramfs.
+- **Charging, Hotspot, NFC & Kernel Readiness (`doha-mainline`).** Enabled safe 1.5 A PMI632 wall charging by default on Android builds, relaxed `rp_filter` for hotspot/tethering routing, added `ro.vendor.nfc.recovery=true`, enabled `CONFIG_COMPAT` + `DOHA_32BIT` for 32-bit apps, added `CONFIG_MMC_CRYPTO` + `DOHA_FBE=sw` software encryption toggle (dropped unknown `CONFIG_QCOM_ICE`), and wired `DOHA_WIDEVINE` / `DOHA_VOWIFI` hooks.
+- **Dual-SIM (DSDS), Jio Slot 2 VoLTE/IMS & HAL Fixes (`qcom-open-daemons`).** Wired `/slot2` AIDL, `PowerVote`, `SlotLayout`, configurable primary slot, and QMI WDS Bind Subscription (`0x00af`) for Jio Slot 2 VoLTE/IMS; allowed verified Indian carrier short codes (`198`, `199`, `121`, `1909`) while keeping emergency numbers strictly blocked; mapped `skin-thermal` to `SKIN`, fixed GNSS state/LOC poll guards, cleared cached vibrator effect ID on `ENODEV`, and silenced `radio-hal` `-D warnings`.
+- **EROFS, Instant Boot, Power HAL & crDroid 13.2 Port (`doha-mainline`).** Switched EROFS (`system`, `system_ext`, `product`, `vendor`) to `lz4hc,12` with 4 KiB pcluster, configured instant `verify`-only first boot with background LITTLE-core (`0–3`) `speed-profile` AOT, 16 MiB odex/vdex madvise, USAP pool `1–2`, and precompiled UI apps (`SystemUI`, `Launcher3QuickStep`, `Settings`, `TeleService`); switched Power HAL to `android.hardware.power-service.lineage-libperfmgr`, added `DOHA_NIKGAPPS=1` check, integrated clean-room S5K2X5/S5KGM1 camera `.ko` builds, and rebased crDroid 13.2 fingerprint lockout & init/SMS guards.
+- **RAM-Only Stress Test & Hardware Verification (`doha-mainline`, `tools/e2b_kernel.py`).** Added `doha.stresstest=1` (4-core CPU + 64 MiB DRAM + thermal check with `nolibc` `readdir_r` fix). Verified on real Moto G8 Plus (`Tianma FT8719`, Linux `7.4.0-doha+`): 3/3 DPMS/LCDB blank cycles passed and `stresstest: PASS` (`workers=4/4`, `mem=64M`, `mem_errs=0`, `32.2 °C -> 41.6 °C`).
+- **Build Kit, TUI & VM Lifecycle (`tools/studio.py`, `tools/cloud.sh`, `tools/e2b_kernel.py`, `build-mainline.sh`, `build.sh`).** Added E2B sandbox mainline kernel backend with step-level resume and automatic `doha-mainline` sync on resume; made VM auto-delete strictly opt-in across all pipelines with 15m idle auto-pause + 10h GCP Cloud Scheduler one-shot auto-delete; added `[COMMIT]` / `[MANIFEST]` revision highlighting across TUI Clean logs, Full Raw logs, and pinned header badges.
+
 ## 2026-12-22
 
 EROFS performance tuning, Core-only NikGapps, Widevine L1 kernel support, and

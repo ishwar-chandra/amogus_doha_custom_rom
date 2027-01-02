@@ -147,3 +147,13 @@ For local Docker/native builds, flashing steps, GApps, rooting (FolkPatch/APatch
 - [`docs/REMAINING_LOCAL_PATCHES.md`](docs/REMAINING_LOCAL_PATCHES.md) — Pending device-tree cleanups
 - [`docs/XDA.md`](docs/XDA.md) — XDA release post template
 - [`CHANGELOG.md`](CHANGELOG.md) — Per-build changelog (also parsed for GitHub release notes)
+
+---
+
+## Mainline Linux 7.4 Branch (`mainline`)
+
+Alongside the daily-driver `erofs` branch (kernel `4.14`), the `mainline` branch builds **crDroid 13.2 (Android 17) on mainline Linux 7.4** (`doha-mainline` + open-source `qcom-open-daemons` Rust HALs, built on top of Christiaan's `p1265-alpha`):
+
+- **Highlights added on top of upstream:** safe 1.5 A PMI632 wall charging, full Dual-SIM (DSDS) + Jio Slot 2 VoLTE/IMS, Indian carrier short codes (`198`/`199`/`121`/`1909`, emergency blocked), hotspot `rp_filter` fix, NFC recovery, 32-bit `CONFIG_COMPAT`/`DOHA_32BIT`, `MMC_CRYPTO`/`DOHA_FBE=sw`, Widevine & VoWiFi hooks, EROFS `lz4hc,12` 4K + instant-boot LITTLE-core AOT tuning, `lineage-libperfmgr` Power HAL, NikGapps Core verification, S5K2X5/S5KGM1 camera `.ko` builds, and `skin-thermal`/GNSS/vibrator/`radio-hal` fixes.
+- **Fast E2B Kernel Builds & RAM-Only Hardware Test:** `tools/e2b_kernel.py` builds Linux 7.4 test boot images in an E2B sandbox with step-level resume, live `doha-mainline` sync, and `boot-latest` / `pull-pstore` helpers (verified on real hardware: 3/3 LCDB DPMS blank cycles, `stresstest: PASS` `workers=4/4`, `mem_errs=0`, `32.2 °C -> 41.6 °C`).
+- **Safety & Observability:** VM auto-delete is strictly opt-in (`NO_DELETE=1` default) with 15m idle auto-pause + 10h GCP Cloud Scheduler safety reap, and all TUI/build logs highlight active `[COMMIT]` and `[MANIFEST]` revisions.
