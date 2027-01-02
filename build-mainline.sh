@@ -57,6 +57,7 @@ WITH_GAPPS=${WITH_GAPPS:-1}
 DEBLOAT=${DEBLOAT:-0}
 PRIVATE_CAMERA_REGS_DIR=${PRIVATE_CAMERA_REGS_DIR:-}
 CAMERA_BLOBS_DIR=${CAMERA_BLOBS_DIR:-}
+AUTO_FETCH_CAMERA_BLOBS=${AUTO_FETCH_CAMERA_BLOBS:-1}
 DEVICE=amogus_doha_mainline
 SUPER_DYNAMIC_LIMIT_BYTES=3854565376
 
@@ -389,6 +390,36 @@ resolve_kernel_toolchain() {
   echo "ok: kernel toolchain CLANG=$(basename "$CLANG") (clang $clang_maj) RUSTC=$("$RUSTC" --version | awk '{print $2}') BINDGEN=$("$BINDGEN" --version 2>/dev/null | head -1)${LIBCLANG_PATH:+ LIBCLANG_PATH=$LIBCLANG_PATH}"
 }
 
+ensure_camera_blobs() {
+  [ "${AUTO_FETCH_CAMERA_BLOBS:-1}" = 1 ] || return 0
+  [ -z "$PRIVATE_CAMERA_REGS_DIR" ] || return 0
+  [ -z "$CAMERA_BLOBS_DIR" ] || return 0
+
+  local cb_dir="$WORK/firmware/camera-blobs"
+  mkdir -p "$cb_dir"
+  local base_doha="https://raw.githubusercontent.com/aldair402/android_vendor_motorola_amogus_doha/7b6d8adfee61b37bea3f08715d89936dd74d6849/proprietary/vendor/lib"
+  local base_amogus="https://raw.githubusercontent.com/aldair402/android_vendor_motorola_amogus/85187ccfe24f696f8ccfc68f2f03529fc0caa98f/proprietary/vendor/lib"
+  local fetched=0
+  if [ ! -s "$cb_dir/libmmcamera_mot_s5kgm1sp_doha.so" ]; then
+    curl -fsSL -o "$cb_dir/libmmcamera_mot_s5kgm1sp_doha.so.part" "$base_doha/libmmcamera_mot_s5kgm1sp_doha.so" \
+      || die "failed to fetch libmmcamera_mot_s5kgm1sp_doha.so"
+    mv -f "$cb_dir/libmmcamera_mot_s5kgm1sp_doha.so.part" "$cb_dir/libmmcamera_mot_s5kgm1sp_doha.so"
+    fetched=$((fetched + 1))
+  fi
+  if [ ! -s "$cb_dir/libmmcamera_mot_s5k2x5sp.so" ]; then
+    curl -fsSL -o "$cb_dir/libmmcamera_mot_s5k2x5sp.so.part" "$base_amogus/libmmcamera_mot_s5k2x5sp.so" \
+      || die "failed to fetch libmmcamera_mot_s5k2x5sp.so"
+    mv -f "$cb_dir/libmmcamera_mot_s5k2x5sp.so.part" "$cb_dir/libmmcamera_mot_s5k2x5sp.so"
+    fetched=$((fetched + 1))
+  fi
+  CAMERA_BLOBS_DIR="$cb_dir"
+  if [ "$fetched" -gt 0 ]; then
+    echo "ok: fetched $fetched camera sensor blob(s) into $cb_dir (local-only, never committed)"
+  else
+    echo "ok: reusing cached camera sensor blobs in $cb_dir"
+  fi
+}
+
 do_kernel() {
   [ -d "$SRC/prebuilts/clang" ] || die "crDroid tree not synced at $SRC (run: $0 sync-rom)"
   ensure_doha_mainline
@@ -398,6 +429,7 @@ do_kernel() {
     git -C "$KSRC" config user.email "doha-mainline@localhost"
     git -C "$KSRC" am "$DOHA_MAINLINE_DIR"/mainline/patches/*.patch
   fi
+  ensure_camera_blobs
   local cam_regs_dir="$PRIVATE_CAMERA_REGS_DIR"
   if [ -z "$cam_regs_dir" ] && [ -n "$CAMERA_BLOBS_DIR" ]; then
     cam_regs_dir="$WORK/private-camera-regs"
@@ -444,11 +476,9 @@ do_kernel() {
   [ -d "$KOUT/rust" ] && touch "$KOUT/rust/.bindgen-0.72.1"
 
   if [ "${#cam_mods[@]}" -gt 0 ] && [ -d "$KOUT/doha-camera-modules" ]; then
-    local clang_dir
-    clang_dir=$(ls -d "$SRC"/prebuilts/clang/host/linux-x86/clang-r* | tail -1)
-    make -C "$KSRC" O="$KOUT" ARCH=arm64 LLVM=1 LLVM_IAS=1       PATH="$clang_dir/bin:$PATH" -j"$JOBS" "${cam_mods[@]}"
+    make -C "$KSRC" O="$KOUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 PATH="$CLANG/bin:$PATH" -j"$JOBS" "${cam_mods[@]}"
     for m in "${cam_mods[@]}"; do
-      "$clang_dir/bin/llvm-strip" --strip-debug -o "$KOUT/doha-camera-modules/${m##*/}" "$KOUT/$m"
+      "$CLANG/bin/llvm-strip" --strip-debug -o "$KOUT/doha-camera-modules/${m##*/}" "$KOUT/$m"
     done
     echo "ok: built local-only sensor modules into $KOUT/doha-camera-modules (${cam_mods[*]})"
   elif [ -d "$KOUT/doha-camera-modules" ]; then
@@ -542,17 +572,23 @@ PYEOF
 
   # Stage optional local-only sensor modules (s5k2x5.ko / s5kgm1.ko) if built in $KOUT
   local staged_cm="$SRC/device/motorola/${DEVICE}-kernel/camera-modules"
+  local staged_sensors=0
   if [ -d "$staged_cm" ] && [ -d "$KOUT/doha-camera-modules" ]; then
     local sm
     for sm in s5k2x5.ko s5kgm1.ko; do
       if [ -f "$KOUT/doha-camera-modules/$sm" ]; then
         cp "$KOUT/doha-camera-modules/$sm" "$staged_cm/$sm"
+        staged_sensors=$((staged_sensors + 1))
         echo "ok: staged local-only camera sensor module $sm"
       fi
     done
   fi
 
   local dev_mk="$SRC/device/motorola/$DEVICE/device.mk"
+  if [ "$staged_sensors" -gt 0 ] && [ -f "$dev_mk" ]; then
+    sed -i 's/persist\.vendor\.doha\.camera=0/persist.vendor.doha.camera=1/' "$dev_mk"
+    echo "ok: enabled persist.vendor.doha.camera=1 in $DEVICE/device.mk ($staged_sensors sensor module(s) staged)"
+  fi
   # Ensure Jio IMS PLMN default is active
   if ! grep -q "DOHA_IMS_PLMN" "$dev_mk"; then
     printf '\nDOHA_IMS_PLMN ?= %s\n' "$DOHA_IMS_PLMN" >> "$dev_mk"
