@@ -2174,7 +2174,7 @@ release_notes() {
   ls "$ZIPS"/*-debloat.zip 2>/dev/null | grep -vq -- -adbkey && vlist+=(debloat)
   ls "$ZIPS"/*-vanilla.zip 2>/dev/null | grep -vq -- -adbkey && vlist+=(vanilla)
   [ ${#vlist[@]} -gt 0 ] && variants=$(IFS=' + '; echo "${vlist[*]}") || variants="debloat"
-  for c in "$HOME/build.prop.debloat" "$HOME/build.prop.vanilla" "$SRC/out/target/product/amogus_doha/system/build.prop"; do
+  for c in "$HOME/build.prop.mainline" "$HOME/build.prop.debloat" "$HOME/build.prop.vanilla" "$SRC/out/target/product/amogus_doha_mainline/system/build.prop" "$SRC/out/target/product/amogus_doha/system/build.prop"; do
     [ -s "$c" ] && prop=$c && break
   done
   if [ -n "$prop" ]; then
@@ -2488,7 +2488,7 @@ build)
         [ -n "$CHANNEL" ] || {
           if [ "$DEBLOAT_BUILD" = 0 ]; then CHANNEL=vanilla; else CHANNEL=debloat; fi
         }
-        case $CHANNEL in debloat|vanilla|test) ;;
+        case $CHANNEL in debloat|vanilla|test|mainline) ;;
           *) echo "bad OTA channel: $CHANNEL" >&2; exit 1 ;; esac
         WITH_GAPPS_BUILD=$([ "$CHANNEL" = vanilla ] && echo 0 || echo 1)
         # `finish`/`ota` default to this, so a manual run cannot publish a test
@@ -3463,7 +3463,8 @@ token() { cp -f "$HOME/.gh_token_master" "$HOME/.gh_token" && chmod 600 "$HOME/.
 
 save_prop() {
   local ch=$1 c
-  for c in /mnt/build/src/out/target/product/amogus_doha/system/build.prop            /mnt/build/src/out/target/product/amogus_doha/obj/ETC/system_build_prop_intermediates/build.prop; do
+  [ -s "$HOME/build.prop.$ch" ] && return 0
+  for c in /mnt/build/src/out/target/product/amogus_doha_mainline/system/build.prop /mnt/build/src/out/target/product/amogus_doha/system/build.prop /mnt/build/src/out/target/product/amogus_doha/obj/ETC/system_build_prop_intermediates/build.prop; do
     [ -s "$c" ] && cp -f "$c" "$HOME/build.prop.$ch" && return 0
   done
   echo "warning: no build.prop found for $ch"
