@@ -3442,7 +3442,7 @@ wait_build() {
   while [ ! -f "$HOME/build.exit" ]; do
     if ! tmux has-session -t "$SESS" 2>/dev/null; then
       miss=$((miss + 1))
-      if [ "$miss" -ge 2 ] && [ ! -f "$HOME/build.exit" ]; then
+      if [ "$miss" -ge 4 ] && [ ! -f "$HOME/build.exit" ]; then
         echo ">>> ERROR: tmux session '$SESS' died without writing ~/build.exit!"
         echo ">>> Last 15 lines of ~/build.log:"
         tail -n 15 "$HOME/build.log" 2>/dev/null || true
@@ -3451,7 +3451,7 @@ wait_build() {
     else
       miss=0
     fi
-    sleep 30
+    sleep 5
   done
   local code
   code=$(tr -d '[:space:]' < "$HOME/build.exit")
@@ -3576,7 +3576,7 @@ if err_counts:
 fi
 if [ "${RESUME_MODE:-0}" != 1 ] && [ -z "${ONLY_VARIANT:-}" ]; then
   echo ">>> Fresh pipeline run: clearing stale /mnt/build/zips and ~/build.prop.*"
-  rm -rf /mnt/build/zips/* "$HOME"/build.prop.* "$HOME"/stage.release.*.done 2>/dev/null || true
+  rm -rf /mnt/build/zips/* "$HOME"/build.prop.* "$HOME"/stage.release.*.done "$HOME"/stage.backup.*.done 2>/dev/null || true
 fi
 
 # Stage 1: Debloat (EROFS + NikGapps, DEBLOAT=1); Vanilla is opt-in (WITH_VANILLA=1)
@@ -3662,7 +3662,10 @@ echo ">>> Resolved completion release tag: $TAG (completed $(date -u))"
 # because Release only reads /mnt/build/zips while restic reads /mnt/build/src + ccache.
 BACKUP_PID=""
 BACKUP_LOG="$HOME/pipeline-backup.log"
-if [ "$DO_BACKUP" = 1 ]; then
+BACKUP_STAMP="$HOME/stage.backup.${TAG}.done"
+if [ "$DO_BACKUP" = 1 ] && [ "${RESUME_MODE:-0}" = 1 ] && [ -f "$BACKUP_STAMP" ]; then
+  echo ">>> [$((TOTAL_STAGES-1))/$TOTAL_STAGES] Resuming — Drive backup already completed ($TAG)"
+elif [ "$DO_BACKUP" = 1 ]; then
   echo ">>> [$((TOTAL_STAGES-1))/$TOTAL_STAGES] Starting incremental Drive backup in parallel with Release/OTA..."
   (
     set -o pipefail
@@ -3770,6 +3773,7 @@ for raw in sys.stdin:
     fi
     rclone copyto "$HOME/.restic-pass" "$PASS_REMOTE" 2>/dev/null || true
     restic snapshots --tag doha --compact | tail -5
+    touch "$BACKUP_STAMP"
     echo ">>> Incremental Drive backup complete!"
   ) >"$BACKUP_LOG" 2>&1 &
   BACKUP_PID=$!

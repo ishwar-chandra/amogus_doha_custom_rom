@@ -421,9 +421,44 @@ ensure_camera_blobs() {
   fi
 }
 
+_kernel_input_stamp() {
+  {
+    printf 'LINUX_TAG=%s\n' "$LINUX_TAG"
+    sha256sum "$DOHA_MAINLINE_DIR"/mainline/patches/*.patch 2>/dev/null || true
+    sha256sum "$DOHA_MAINLINE_DIR"/mainline/build.sh "$DOHA_MAINLINE_DIR"/mainline/config* 2>/dev/null || true
+    find "$DOHA_MAINLINE_DIR/mainline/camera" -maxdepth 2 -type f 2>/dev/null | sort | xargs -r sha256sum 2>/dev/null || true
+    if [ -n "${PRIVATE_CAMERA_REGS_DIR:-}" ] && [ -d "$PRIVATE_CAMERA_REGS_DIR" ]; then
+      find "$PRIVATE_CAMERA_REGS_DIR" -maxdepth 1 -type f 2>/dev/null | sort | xargs -r sha256sum 2>/dev/null || true
+    elif [ -n "${CAMERA_BLOBS_DIR:-}" ] && [ -d "$CAMERA_BLOBS_DIR" ]; then
+      find "$CAMERA_BLOBS_DIR" -maxdepth 1 -type f 2>/dev/null | sort | xargs -r sha256sum 2>/dev/null || true
+    fi
+  } | sha256sum | awk '{print $1}'
+}
+
+_stage_input_stamp() {
+  {
+    printf 'SELINUX=%s\nSELINUX_NO_RETURN=%s\nCMDLINE_EXTRA=%s\nWITH_GAPPS=%s\nDEBLOAT=%s\nDOHA_IMS_PLMN=%s\n'       "$SELINUX" "${SELINUX_NO_RETURN:-0}" "$CMDLINE_EXTRA" "$WITH_GAPPS" "$DEBLOAT" "$DOHA_IMS_PLMN"
+    [ -n "${ADB_KEY:-}" ] && [ -f "$ADB_KEY" ] && sha256sum "$ADB_KEY" || printf 'ADB_KEY=none\n'
+    sha256sum "$DOHA_MAINLINE_DIR/mainline/android/build.sh"       "$DOHA_MAINLINE_DIR/mainline/userspace/pins.txt"       "$DOHA_MAINLINE_DIR/mainline/cmdline-doha.txt" 2>/dev/null || true
+    find "$DOHA_MAINLINE_DIR/mainline/android/device"          "$DOHA_MAINLINE_DIR/mainline/android/patches"          "$DOHA_MAINLINE_DIR/mainline/android/mesa" -type f 2>/dev/null | sort | xargs -r sha256sum 2>/dev/null || true
+    [ -f "$KOUT/doha-camera-modules/kernel-build-id" ] && cat "$KOUT/doha-camera-modules/kernel-build-id" || printf 'kbid=none\n'
+    [ -f "$MESA_OUT/lib64/MESA_VERSION" ] && cat "$MESA_OUT/lib64/MESA_VERSION" || printf 'mesa=none\n'
+    printf 'FW_STAGE=%s MODEM_IMG=%s BT_IMG=%s\n' "${FW_STAGE:-}" "${MODEM_IMG:-}" "${BT_IMG:-}"
+    [ -n "${MODEM_IMG:-}" ] && [ -f "$MODEM_IMG" ] && stat -c '%s %Y' "$MODEM_IMG" || true
+    [ -n "${BT_IMG:-}" ] && [ -f "$BT_IMG" ] && stat -c '%s %Y' "$BT_IMG" || true
+  } | sha256sum | awk '{print $1}'
+}
+
 do_kernel() {
   [ -d "$SRC/prebuilts/clang" ] || die "crDroid tree not synced at $SRC (run: $0 sync-rom)"
   ensure_doha_mainline
+  ensure_camera_blobs
+  local kstamp
+  kstamp=$(_kernel_input_stamp)
+  if [ "${FORCE_KERNEL:-0}" != 1 ]      && [ "$(cat "$KOUT/.doha-kernel-done.sha256" 2>/dev/null || true)" = "$kstamp" ]      && [ -s "$KOUT/arch/arm64/boot/Image.gz" ]      && [ -s "$KOUT/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dtb" ]      && [ -s "$KOUT/vmlinux" ]      && [ -s "$KOUT/doha-camera-modules/kernel-build-id" ]; then
+    echo "ok: kernel already up-to-date (stamp ${kstamp:0:12}) — skipping config & kbuild"
+    return 0
+  fi
   local patches_sha
   patches_sha=$(sha256sum "$DOHA_MAINLINE_DIR"/mainline/patches/*.patch | sha256sum | awk '{print $1}')
   if [ ! -d "$KSRC/.git" ]; then
@@ -444,7 +479,6 @@ do_kernel() {
     git -C "$KSRC" am "$DOHA_MAINLINE_DIR"/mainline/patches/*.patch
     printf '%s\n' "$patches_sha" > "$KSRC/.doha-patches-sha256"
   fi
-  ensure_camera_blobs
   resolve_kernel_toolchain
 
   local tc_env=(
@@ -458,6 +492,7 @@ do_kernel() {
   env "${tc_env[@]}" "$DOHA_MAINLINE_DIR/mainline/build.sh" config
   env "${tc_env[@]}" "$DOHA_MAINLINE_DIR/mainline/build.sh" kernel
   [ -d "$KOUT/rust" ] && touch "$KOUT/rust/.bindgen-0.72.1"
+  printf '%s\n' "$kstamp" > "$KOUT/.doha-kernel-done.sha256"
 }
 
 ensure_android_ndk_r29() {
@@ -508,6 +543,13 @@ do_stage() {
   ensure_doha_mainline
   [ -d "$SRC/.repo" ] || die "no crDroid source tree at $SRC (run: $0 sync-rom)"
 
+  local sstamp
+  sstamp=$(_stage_input_stamp)
+  if [ "${FORCE_STAGE:-0}" != 1 ]      && [ "$(cat "$WORK/.doha-stage-done.sha256" 2>/dev/null || true)" = "$sstamp" ]      && [ -f "$SRC/device/motorola/$DEVICE/device.mk" ]      && [ -s "$SRC/device/motorola/$DEVICE-kernel/Image.gz-dtb" ]      && [ -s "$SRC/device/motorola/$DEVICE-mesa/lib64/MESA_VERSION" ]      && [ -d "$SRC/vendor/open/qcom-daemons" ]; then
+    echo "ok: staging already up-to-date (stamp ${sstamp:0:12}) — skipping do_stage (preserving Soong mtimes)"
+    return 0
+  fi
+
   # Delegate staging to doha-mainline's own build.sh sync, pointed at our crDroid $SRC
   PATH="$PATH:/usr/sbin:/sbin" DOHA_NO_DOCKER=1 TREE="$SRC" BASE="$SRC" KOUT="$KOUT" MESA_OUT="$MESA_OUT" \
     USERSPACE_SRC="$USERSPACE_SRC" REGDB_CACHE="$REGDB_CACHE" \
@@ -534,6 +576,7 @@ do_stage() {
   if [ "$DEBLOAT" = 1 ] && ! grep -q "DEBLOAT_BUILD" "$dev_mk"; then
     printf '\nDEBLOAT_BUILD := true\n' >> "$dev_mk"
   fi
+  printf '%s\n' "$sstamp" > "$WORK/.doha-stage-done.sha256"
   echo "ok: staged crDroid 13.2 + mainline tree at $SRC"
 }
 
@@ -560,15 +603,27 @@ do_build() {
       export USE_CCACHE=1 CCACHE_EXEC
       CCACHE_EXEC=$(command -v ccache)
     fi
-    set +eu
-    # shellcheck disable=SC1091
-    source build/envsetup.sh
-    breakfast "$DEVICE" userdebug || exit 1
-    m -j"$JOBS" bootimage target-files-package || exit 1
-    set -eu
+    product="out/target/product/$DEVICE"
+    _stage_stamp=$(cat "$WORK/.doha-stage-done.sha256" 2>/dev/null || true)
+    _soong_stamp=$(cat "$product/.doha-soong-done.sha256" 2>/dev/null || true)
+    _existing_tf=$(ls -t "$product"/obj/PACKAGING/target_files_intermediates/*"$DEVICE"-target_files*.zip 2>/dev/null | head -1 || true)
+    _dev_newer=""
+    if [ -s "$product/boot.img" ] && [ -d "device/motorola/$DEVICE" ]; then
+      _dev_newer=$(find "device/motorola/$DEVICE" -type f -newer "$product/boot.img" -print -quit 2>/dev/null || true)
+    fi
+    if [ "${FORCE_SOONG:-0}" != 1 ] && [ "${SKIP_SYNC:-0}" = 1 ]        && [ -n "$_stage_stamp" ] && [ "$_stage_stamp" = "$_soong_stamp" ]        && [ -s "$product/boot.img" ] && [ -s "$product/system/build.prop" ]        && [ -n "$_existing_tf" ] && [ -s "$_existing_tf" ] && [ -z "$_dev_newer" ]; then
+      echo "ok: Soong outputs already up-to-date (stamp ${_soong_stamp:0:12}) — skipping m bootimage target-files-package"
+    else
+      set +eu
+      # shellcheck disable=SC1091
+      source build/envsetup.sh
+      breakfast "$DEVICE" userdebug || exit 1
+      m -j"$JOBS" bootimage target-files-package || exit 1
+      set -eu
+      [ -n "$_stage_stamp" ] && printf '%s\n' "$_stage_stamp" > "$product/.doha-soong-done.sha256"
+    fi
 
     # Run doha-mainline's built-in product verification checks
-    product="out/target/product/$DEVICE"
     export DOHA_SELINUX="$SELINUX" DOHA_NO_RETURN="${SELINUX_NO_RETURN:-0}"
     # shellcheck disable=SC1091
     source "$DOHA_MAINLINE_DIR/mainline/android/container-build.sh" --source-only
