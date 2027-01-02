@@ -2413,7 +2413,7 @@ def build_menu(st: State, streamer: LogStreamer) -> list:
         _act(
             "VM", "Pause VM (Keep NVMe)",
             "Stops the GCP VM with --discard-local-ssd=false ($0/hr compute, ~$0.04/hr NVMe) to keep /mnt/build intact while testing.",
-            "Prevents the 30-min idle auto-delete from wiping your VM while you flash & test.",
+            "Auto-pause runs after 15m idle and auto-delete after 10h idle/paused (any interaction resets timers).",
             fmt_cmd(["tools/cloud.sh", "pause"]),
             lambda: streamer.start("Pause VM (Keep NVMe)", ["tools/cloud.sh", "pause"], on_success=st.refresh_health, on_failure=st.refresh_health),
             warn="NVMe storage stays billed (~$0.04/hr) while paused. Delete VM once testing is done.",

@@ -49,7 +49,8 @@
 #   SSD_COUNT     local NVMe count     (default: 1; 0/1/2/4/8/16/24)
 #   SWAP_GB       swap on the NVMe     (default: 32)
 #   HOURS         hard stop            (default: 10; 0 disables)
-#   IDLE_DELETE_MIN  auto-delete idle VM after N min with no build/SSH (default: 30; 0 disables)
+#   IDLE_PAUSE_MIN   auto-pause idle VM (keep NVMe) after N min with no activity (default: 15; 0 disables)
+#   IDLE_DELETE_HOURS auto-delete VM after N hours idle/paused with no interaction (default: 10; 0 disables)
 #   DELETE_ON_FAIL   auto-delete VM after pipeline failure grace period (default: 1)
 #   FAIL_DELETE_GRACE_MIN  grace window before auto-deleting on pipeline fail (default: 15)
 #   BUILD_TARGET  mka target for `build` (default: bacon; e.g. bootimage, systemimage)
@@ -108,7 +109,9 @@ PROJECT=${PROJECT:-$(_read_gcloud_project_fast || true)}
 ZONE=${ZONE:-}
 NAME=${NAME:-}
 HOURS=${HOURS:-16}
-IDLE_DELETE_MIN=${IDLE_DELETE_MIN:-30}
+IDLE_PAUSE_MIN=${IDLE_PAUSE_MIN:-15}
+IDLE_DELETE_HOURS=${IDLE_DELETE_HOURS:-10}
+IDLE_DELETE_MIN=${IDLE_DELETE_MIN:-$(( IDLE_DELETE_HOURS * 60 ))}
 DELETE_ON_FAIL=${DELETE_ON_FAIL:-1}
 FAIL_DELETE_GRACE_MIN=${FAIL_DELETE_GRACE_MIN:-15}
 BUILD_TARGET=${BUILD_TARGET:-bacon}
@@ -694,8 +697,34 @@ resolve_vuser() {
   VM=$VUSER@$NAME
   _save_vm_cache
 }
+_activity_file() {
+  local dir="${XDG_CACHE_HOME:-$HOME/.cache}/doha-cloud"
+  mkdir -p "$dir" 2>/dev/null || true
+  printf '%s/%s-%s.last-activity' "$dir" "${NAME:-crdroid-build}" "${ZONE:-us-central1-a}"
+}
+
+touch_vm_activity() {
+  local af
+  af=$(_activity_file)
+  date +%s > "$af" 2>/dev/null || true
+}
+
+install_local_reaper() {
+  local del_hr="${IDLE_DELETE_HOURS:-10}"
+  [ "$del_hr" -gt 0 ] 2>/dev/null || return 0
+  command -v crontab >/dev/null 2>&1 || return 0
+  local script_abs
+  script_abs=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
+  local cron_line="*/15 * * * * PROJECT=${PROJECT} ZONE=${ZONE} NAME=${NAME} IDLE_DELETE_HOURS=${del_hr} ${script_abs} reap-paused >/dev/null 2>&1 # doha-reap-paused"
+  ( crontab -l 2>/dev/null | grep -v '# doha-reap-paused' || true; echo "$cron_line" ) | crontab - 2>/dev/null || true
+}
+
 install_idle_guard() {
-  local idle_min="${IDLE_DELETE_MIN:-30}"
+  local pause_min="${IDLE_PAUSE_MIN:-15}"
+  local del_hr="${IDLE_DELETE_HOURS:-10}"
+  local idle_min="${IDLE_DELETE_MIN:-$(( del_hr * 60 ))}"
+  touch_vm_activity
+  install_local_reaper || true
   local nurl="${NOTIFY_URL:-}"
   [ -z "$nurl" ] && [ -s "$HOME/.doha-notify-url" ] && nurl=$(tr -d '\r\n' < "$HOME/.doha-notify-url")
   local rclone_conf="${RCLONE_CONF:-$HOME/.config/rclone/rclone.conf}"
@@ -706,22 +735,18 @@ install_idle_guard() {
   if [ -s "$restic_pass" ]; then
     gcloud_ compute ssh "$VM" --command 'umask 077; [ -s ~/.restic-pass ] || cat > ~/.restic-pass' < "$restic_pass" 2>/dev/null || true
   fi
-  gcloud_ compute ssh "$VM" --command "bash -s -- '$idle_min' '$NAME' '$ZONE' '$PROJECT' '${BACKUP_REMOTE:-gdrive:doha-backup/crdroid-17.0}' '$nurl'" </dev/null <<'IDLE_INSTALL'
+  gcloud_ compute ssh "$VM" --command "bash -s -- '$pause_min' '$del_hr' '$idle_min' '$NAME' '$ZONE' '$PROJECT' '${BACKUP_REMOTE:-gdrive:doha-backup/crdroid-17.0}' '$nurl'" </dev/null <<'IDLE_INSTALL'
 set -euo pipefail
-IDLE_MIN=$1; VM_NAME=$2; VM_ZONE=$3; VM_PROJECT=$4; BACKUP_REMOTE=$5; NOTIFY_URL=$6
+PAUSE_MIN=$1; DEL_HOURS=$2; IDLE_MIN=$3; VM_NAME=$4; VM_ZONE=$5; VM_PROJECT=$6; BACKUP_REMOTE=$7; NOTIFY_URL=$8
 {
-  printf 'IDLE_DELETE_MIN=%q
-' "$IDLE_MIN"
-  printf 'VM_NAME=%q
-' "$VM_NAME"
-  printf 'VM_ZONE=%q
-' "$VM_ZONE"
-  printf 'VM_PROJECT=%q
-' "$VM_PROJECT"
-  printf 'BACKUP_REMOTE=%q
-' "$BACKUP_REMOTE"
-  printf 'NOTIFY_URL=%q
-' "$NOTIFY_URL"
+  printf 'IDLE_PAUSE_MIN=%q\n' "$PAUSE_MIN"
+  printf 'IDLE_DELETE_HOURS=%q\n' "$DEL_HOURS"
+  printf 'IDLE_DELETE_MIN=%q\n' "$IDLE_MIN"
+  printf 'VM_NAME=%q\n' "$VM_NAME"
+  printf 'VM_ZONE=%q\n' "$VM_ZONE"
+  printf 'VM_PROJECT=%q\n' "$VM_PROJECT"
+  printf 'BACKUP_REMOTE=%q\n' "$BACKUP_REMOTE"
+  printf 'NOTIFY_URL=%q\n' "$NOTIFY_URL"
 } > "$HOME/.idle-guard.conf"
 chmod 600 "$HOME/.idle-guard.conf"
 
@@ -734,19 +759,21 @@ CONF="$HOME/.idle-guard.conf"
 # shellcheck source=/dev/null
 . "$CONF"
 
-# Prevent overlapping cron runs while pre-delete upload/backup is in progress.
+# Prevent overlapping cron runs while pre-pause/delete upload/backup is in progress.
 exec 9>"$HOME/.idle-guard.lock"
 flock -n 9 || exit 0
 
-IDLE_MIN="${IDLE_DELETE_MIN:-30}"
-[ "$IDLE_MIN" -gt 0 ] 2>/dev/null || { rm -f "$HOME/.doha-idle-since"; exit 0; }
+PAUSE_MIN="${IDLE_PAUSE_MIN:-15}"
+DEL_HOURS="${IDLE_DELETE_HOURS:-10}"
+IDLE_MIN="${IDLE_DELETE_MIN:-$(( DEL_HOURS * 60 ))}"
+[ "$PAUSE_MIN" -gt 0 ] 2>/dev/null || [ "$IDLE_MIN" -gt 0 ] 2>/dev/null || { rm -f "$HOME/.doha-idle-since"; exit 0; }
 [ -f "$HOME/keep-vm" ] && { rm -f "$HOME/.doha-idle-since"; exit 0; }
 
 # Active if any build/pipeline/backup/restore tmux session, heavy process, or SSH login exists.
 if tmux ls 2>/dev/null | grep -qE '^(doha|pipeline|backup|restore):'; then
   rm -f "$HOME/.doha-idle-since"; exit 0
 fi
-if pgrep -f 'doha-pipeline\.sh|run-build\.sh|build\.sh|soong_ui|soong_build|ckati|siso|ninja|repo/main\.py|restic|rclone|chown -R' >/dev/null 2>&1; then
+if pgrep -f 'doha-pipeline\.sh|run-build\.sh|build\.sh|build-mainline\.sh|soong_ui|soong_build|ckati|siso|ninja|repo/main\.py|restic|rclone|chown -R' >/dev/null 2>&1; then
   rm -f "$HOME/.doha-idle-since"; exit 0
 fi
 if who 2>/dev/null | grep -q .; then
@@ -754,15 +781,40 @@ if who 2>/dev/null | grep -q .; then
 fi
 
 now=$(date +%s)
+# Any interaction (remote_exec / ssh / logs / state / build) resets the idle timer.
+last_int=0
+if [ -f "$HOME/.doha-last-interaction" ]; then
+  last_int=$(tr -dc '0-9' < "$HOME/.doha-last-interaction" 2>/dev/null || echo 0)
+  [ -n "$last_int" ] || last_int=0
+fi
+
 if [ ! -f "$HOME/.doha-idle-since" ]; then
-  printf '%s
-' "$now" > "$HOME/.doha-idle-since"
+  start_ts=$now
+  [ "$last_int" -gt "$start_ts" ] && start_ts=$last_int
+  printf '%s\n' "$start_ts" > "$HOME/.doha-idle-since"
   exit 0
 fi
-since=$(cat "$HOME/.doha-idle-since" 2>/dev/null || echo "$now")
+since=$(tr -dc '0-9' < "$HOME/.doha-idle-since" 2>/dev/null || echo "$now")
+[ -n "$since" ] || since=$now
+if [ "$last_int" -gt "$since" ]; then
+  since=$last_int
+  printf '%s\n' "$since" > "$HOME/.doha-idle-since"
+fi
+
 elapsed=$(( now - since ))
-limit=$(( IDLE_MIN * 60 ))
-[ "$elapsed" -lt "$limit" ] && exit 0
+# Decide action: auto-pause after IDLE_PAUSE_MIN (default 15m), or auto-delete if pause disabled.
+action=""
+if [ "$PAUSE_MIN" -gt 0 ] 2>/dev/null; then
+  limit=$(( PAUSE_MIN * 60 ))
+  [ "$elapsed" -lt "$limit" ] && exit 0
+  action="pause"
+elif [ "$IDLE_MIN" -gt 0 ] 2>/dev/null; then
+  limit=$(( IDLE_MIN * 60 ))
+  [ "$elapsed" -lt "$limit" ] && exit 0
+  action="delete"
+else
+  exit 0
+fi
 
 ts=$(date -u +%Y%m%d-%H%M%S)
 BUILD_DIR=/mnt/build
@@ -787,7 +839,7 @@ if [ -n "${BACKUP_REMOTE:-}" ] && command -v rclone >/dev/null 2>&1 && [ -f "$HO
     if [ "$has_artifacts" = 1 ]; then
       test_dest="${BACKUP_REMOTE}/test-builds/${ts}"
       rclone mkdir "$test_dest" >/dev/null 2>&1 || true
-      if rclone copy "$BUILD_DIR/zips" "$test_dest"            --drive-chunk-size 64M --transfers 4 --retries 5 --low-level-retries 10 >/dev/null 2>&1; then
+      if rclone copy "$BUILD_DIR/zips" "$test_dest" --drive-chunk-size 64M --transfers 4 --retries 5 --low-level-retries 10 >/dev/null 2>&1; then
         for bp in "$HOME"/build.prop.*; do
           [ -s "$bp" ] && rclone copyto "$bp" "${test_dest}/$(basename "$bp")" >/dev/null 2>&1 || true
         done
@@ -801,7 +853,7 @@ if [ -n "${BACKUP_REMOTE:-}" ] && command -v rclone >/dev/null 2>&1 && [ -f "$HO
   # 2) Run incremental restic backup if a build succeeded and no newer backup exists.
   need_backup=0
   if [ "$build_ok" = 1 ] && command -v restic >/dev/null 2>&1 && [ -s "$HOME/.restic-pass" ]; then
-    if [ ! -f "$HOME/backup.exit" ]        || [ "$(tr -dc '0-9' < "$HOME/backup.exit" 2>/dev/null)" != "0" ]        || [ "$HOME/build.exit" -nt "$HOME/backup.exit" ]; then
+    if [ ! -f "$HOME/backup.exit" ] || [ "$(tr -dc '0-9' < "$HOME/backup.exit" 2>/dev/null)" != "0" ] || [ "$HOME/build.exit" -nt "$HOME/backup.exit" ]; then
       need_backup=1
     fi
   fi
@@ -845,7 +897,7 @@ if [ -n "${BACKUP_REMOTE:-}" ] && command -v rclone >/dev/null 2>&1 && [ -f "$HO
     rclone mkdir "${BACKUP_REMOTE}/restic" >/dev/null 2>&1 || true
     restic snapshots --no-lock >/dev/null 2>&1 || restic init >/dev/null 2>&1 || true
     bk_rc=0
-    restic -o rclone.connections=8       -o rclone.args="serve restic --stdio --drive-chunk-size 64M --buffer-size 32M --tpslimit 10 --tpslimit-burst 12 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5"       $RESTIC_PACK_OPT backup --tag doha --one-file-system "${excludes[@]}" "${paths[@]}"       >"$HOME/backup.log" 2>&1 || bk_rc=$?
+    restic -o rclone.connections=8 -o rclone.args="serve restic --stdio --drive-chunk-size 64M --buffer-size 32M --tpslimit 10 --tpslimit-burst 12 --timeout 2m --contimeout 30s --low-level-retries 10 --retries 5" $RESTIC_PACK_OPT backup --tag doha --one-file-system "${excludes[@]}" "${paths[@]}" >"$HOME/backup.log" 2>&1 || bk_rc=$?
     echo "$bk_rc" > "$HOME/backup.exit"
     if [ "$bk_rc" = 0 ]; then
       restic forget --tag doha --keep-latest 2 >/dev/null 2>&1 || true
@@ -855,13 +907,12 @@ if [ -n "${BACKUP_REMOTE:-}" ] && command -v rclone >/dev/null 2>&1 && [ -f "$HO
     fi
   fi
 
-  # 3) Upload idle-delete diagnostic log.
+  # 3) Upload diagnostic log.
   tmp_log=$(mktemp)
   {
-    echo "=== IDLE AUTO-DELETE ($ts UTC) | VM=$VM_NAME ($VM_ZONE) | idle=${IDLE_MIN}m ==="
+    echo "=== IDLE AUTO-${action^^} ($ts UTC) | VM=$VM_NAME ($VM_ZONE) | idle=$((elapsed / 60))m ==="
     if [ "${#saved_notes[@]}" -gt 0 ]; then
-      printf 'Pre-delete actions: %s
-' "$(printf '%s; ' "${saved_notes[@]}" | sed 's/; $//')"
+      printf 'Pre-%s actions: %s\n' "$action" "$(printf '%s; ' "${saved_notes[@]}" | sed 's/; $//')"
     fi
     echo "--- tail ~/backup.log ---"
     tail -n 60 "$HOME/backup.log" 2>/dev/null || true
@@ -870,34 +921,51 @@ if [ -n "${BACKUP_REMOTE:-}" ] && command -v rclone >/dev/null 2>&1 && [ -f "$HO
     echo "--- tail ~/build.log ---"
     tail -n 200 "$HOME/build.log" 2>/dev/null || true
   } > "$tmp_log"
-  rclone copyto "$tmp_log" "${BACKUP_REMOTE}/logs/idle-delete-${ts}.log" >/dev/null 2>&1 || true
+  rclone copyto "$tmp_log" "${BACKUP_REMOTE}/logs/idle-${action}-${ts}.log" >/dev/null 2>&1 || true
   rm -f "$tmp_log"
 fi
 
-# Re-check in case user reconnected, touched ~/keep-vm, or started a job during backup.
-if [ -f "$HOME/keep-vm" ]    || tmux ls 2>/dev/null | grep -qE '^(doha|pipeline|backup|restore):'    || who 2>/dev/null | grep -q .; then
+# Re-check in case user reconnected, interacted, touched ~/keep-vm, or started a job during backup.
+recheck_int=0
+[ -f "$HOME/.doha-last-interaction" ] && recheck_int=$(tr -dc '0-9' < "$HOME/.doha-last-interaction" 2>/dev/null || echo 0)
+if [ -f "$HOME/keep-vm" ] || [ "${recheck_int:-0}" -gt "$since" ] || tmux ls 2>/dev/null | grep -qE '^(doha|pipeline|backup|restore):' || who 2>/dev/null | grep -q .; then
   rm -f "$HOME/.doha-idle-since"
   exit 0
 fi
 
-if [ -n "${NOTIFY_URL:-}" ]; then
-  note_str=""
-  if [ "${#saved_notes[@]}" -gt 0 ]; then
-    note_str=" Saved: $(printf '%s; ' "${saved_notes[@]}" | sed 's/; $//')."
-  fi
-  curl -fsS -m 10 -H "Title: crDroid doha VM auto-deleted"     -d "VM $VM_NAME was idle for ${IDLE_MIN}m (no active build/SSH) and has been auto-deleted to stop billing.${note_str}"     "$NOTIFY_URL" >/dev/null 2>&1 || true
+note_str=""
+if [ "${#saved_notes[@]}" -gt 0 ]; then
+  note_str=" Saved: $(printf '%s; ' "${saved_notes[@]}" | sed 's/; $//')."
 fi
 
-if command -v gcloud >/dev/null 2>&1 && [ -n "${VM_NAME:-}" ] && [ -n "${VM_ZONE:-}" ]; then
-  gcloud compute instances delete "$VM_NAME" ${VM_PROJECT:+--project="$VM_PROJECT"} --zone="$VM_ZONE" --quiet >/dev/null 2>&1 || true
+if [ "$action" = "pause" ]; then
+  if [ -n "${NOTIFY_URL:-}" ]; then
+    curl -fsS -m 10 -H "Title: crDroid doha VM auto-paused" \
+      -d "VM $VM_NAME was idle for ${PAUSE_MIN}m and has been auto-paused (Local NVMe kept). Will auto-delete after ${DEL_HOURS}h if still idle.${note_str}" \
+      "$NOTIFY_URL" >/dev/null 2>&1 || true
+  fi
+  rm -f "$HOME/.doha-idle-since"
+  if command -v gcloud >/dev/null 2>&1 && [ -n "${VM_NAME:-}" ] && [ -n "${VM_ZONE:-}" ]; then
+    gcloud compute instances stop "$VM_NAME" ${VM_PROJECT:+--project="$VM_PROJECT"} --zone="$VM_ZONE" --discard-local-ssd=false --quiet >/dev/null 2>&1 || true
+  fi
+else
+  if [ -n "${NOTIFY_URL:-}" ]; then
+    curl -fsS -m 10 -H "Title: crDroid doha VM auto-deleted" \
+      -d "VM $VM_NAME was idle for ${IDLE_MIN}m (no active build/SSH) and has been auto-deleted to stop billing.${note_str}" \
+      "$NOTIFY_URL" >/dev/null 2>&1 || true
+  fi
+  if command -v gcloud >/dev/null 2>&1 && [ -n "${VM_NAME:-}" ] && [ -n "${VM_ZONE:-}" ]; then
+    gcloud compute instances delete "$VM_NAME" ${VM_PROJECT:+--project="$VM_PROJECT"} --zone="$VM_ZONE" --quiet >/dev/null 2>&1 || true
+  fi
 fi
 GUARD_EOF
 chmod +x "$HOME/doha-idle-guard.sh"
 rm -f "$HOME/.doha-idle-since"
+date +%s > "$HOME/.doha-last-interaction"
 
-cron_line="*/5 * * * * $HOME/doha-idle-guard.sh >/dev/null 2>&1"
+cron_line="* * * * * $HOME/doha-idle-guard.sh >/dev/null 2>&1"
 ( crontab -l 2>/dev/null | grep -v 'doha-idle-guard\.sh' || true; echo "$cron_line" ) | crontab -
-echo "idle-guard: armed (auto-delete after ${IDLE_MIN}m idle; saves test builds + restic backup if build succeeded; touch ~/keep-vm to pause)"
+echo "idle-guard: armed (auto-pause after ${PAUSE_MIN}m idle, auto-delete after ${DEL_HOURS}h idle/paused; any interaction resets timer; touch ~/keep-vm to disable)"
 IDLE_INSTALL
 }
 
@@ -1827,6 +1895,7 @@ remote_exec() {
     "bash -s -- '$mode' '$REPO' '$BRANCH' '$VARIANT' '$SESSION' '$SYNC_JOBS' '$SWAP_GB' '$JOBS' '$REPO_DEPTH' '$DEBLOAT'$extra" \
     <<'REMOTE'
 set -euo pipefail
+date +%s > "$HOME/.doha-last-interaction" 2>/dev/null || true
 MODE=$1 REPO=$2 BRANCH=$3
 VARIANT=$4 SESSION=$5 SYNC_JOBS=$6 SWAP_GB=$7
 # The heredoc is quoted, so $JOBS_BUILD/$REPO_DEPTH below are expanded by
@@ -2779,9 +2848,11 @@ REMOTE
 # there is no metadata to read yet); everything that talks to the VM does.
 case "${1:-}" in
   setup|sync|build|state|stop|verify|release|ota|att|logs|ssh|ssh-warm|finish|auto-finish|pause|delete|pipeline|pipeline-logs|pipeline-stop|backup|restore|backup-status|backup-watch)
-    resolve_instance; resolve_vuser ;;
+    resolve_instance; resolve_vuser; touch_vm_activity ;;
   resume)
-    ALLOW_STOPPED=1 resolve_instance; resolve_vuser ;;
+    ALLOW_STOPPED=1 resolve_instance; resolve_vuser; touch_vm_activity ;;
+  reap-paused)
+    ALLOW_STOPPED=1 resolve_instance ;;
   fetch)
     [ "${FROM_VM:-0}" = 1 ] && { resolve_instance; resolve_vuser; } || true ;;
   create|build-both|validate|backup-auth|rclone-status|backup-reset|-h|--help|help|'')
@@ -3255,8 +3326,49 @@ pause)
   echo ">>> Pausing $NAME (preserving Local NVMe SSD; vCPU/RAM billing -> \$0/hr)..."
   gcloud compute instances stop "$NAME" --project "$PROJECT" --zone "$ZONE"     --discard-local-ssd=false --quiet
   rm -f "$VM_CACHE" 2>/dev/null || true
-  echo ">>> Paused $NAME. Local NVMe kept (~\$0.04/hr); 30m idle auto-delete is paused while off."
+  install_local_reaper || true
+  echo ">>> Paused $NAME. Local NVMe kept (~\$0.04/hr). Will auto-delete after ${IDLE_DELETE_HOURS}h if still idle (any interaction resets timer)."
   echo ">>> Run 'Resume VM' when ready to rebuild, or 'Delete VM' when done testing." ;;
+
+reap-paused)
+  del_hr="${IDLE_DELETE_HOURS:-10}"
+  [ "$del_hr" -gt 0 ] 2>/dev/null || exit 0
+  info=$(gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE"     --format='value(status,lastStopTimestamp)' 2>/dev/null || true)
+  [ -n "$info" ] || exit 0
+  status=$(printf '%s' "$info" | awk '{print $1}')
+  stop_ts=$(printf '%s' "$info" | awk '{print $2}')
+  case "$status" in
+    TERMINATED|STOPPED) ;;
+    *) exit 0 ;;
+  esac
+  now=$(date +%s)
+  stop_epoch=0
+  if [ -n "$stop_ts" ]; then
+    stop_epoch=$(date -u -d "$stop_ts" +%s 2>/dev/null || echo 0)
+  fi
+  last_act=0
+  af=$(_activity_file)
+  if [ -f "$af" ]; then
+    last_act=$(tr -dc '0-9' < "$af" 2>/dev/null || echo 0)
+    [ -n "$last_act" ] || last_act=0
+  fi
+  ref_epoch=$stop_epoch
+  [ "$last_act" -gt "$ref_epoch" ] && ref_epoch=$last_act
+  [ "$ref_epoch" -gt 0 ] || exit 0
+  elapsed=$(( now - ref_epoch ))
+  limit=$(( del_hr * 3600 ))
+  if [ "$elapsed" -ge "$limit" ]; then
+    echo ">>> VM $NAME has been idle/paused for $((elapsed / 3600))h (>= ${del_hr}h); auto-deleting..."
+    nurl="${NOTIFY_URL:-}"
+    [ -z "$nurl" ] && [ -s "$HOME/.doha-notify-url" ] && nurl=$(tr -d '\r\n' < "$HOME/.doha-notify-url")
+    if [ -n "$nurl" ]; then
+      curl -fsS -m 10 -H "Title: crDroid doha VM auto-deleted"         -d "VM $NAME was idle/paused for ${del_hr}h with no interaction and has been auto-deleted to stop NVMe billing."         "$nurl" >/dev/null 2>&1 || true
+    fi
+    delete_instance
+  else
+    rem_min=$(( (limit - elapsed) / 60 ))
+    echo "reap-paused: $NAME is $status (${rem_min}m remaining before ${del_hr}h auto-delete)"
+  fi ;;
 
 resume)
   status=$(instance_status)
@@ -3282,7 +3394,7 @@ resume)
   fi
   remote_exec resume
   install_idle_guard || true
-  echo ">>> VM $NAME is ready and 30m idle auto-delete watchdog is active." ;;
+  echo ">>> VM $NAME is ready (auto-pause after ${IDLE_PAUSE_MIN}m idle; auto-delete after ${IDLE_DELETE_HOURS}h idle/paused; any interaction resets timer)." ;;
 
 delete) delete_instance ;;
 pipeline)
@@ -3416,18 +3528,18 @@ $tail_err"
   echo 1 > "$HOME/pipeline.exit"
   if [ "${DO_DELETE:-0}" = 1 ] && [ "${DELETE_ON_FAIL:-1}" = 1 ]; then
     local grace_min="${FAIL_DELETE_GRACE_MIN:-15}"
-    echo ">>> Auto-deleting VM $VM_NAME in ${grace_min}m to prevent idle billing (SSH in or 'touch ~/keep-vm' to cancel)..."
+    echo ">>> Auto-pausing VM $VM_NAME in ${grace_min}m (keeping Local NVMe; SSH in or 'touch ~/keep-vm' to cancel)..."
     local waited=0 limit=$(( grace_min * 60 ))
     while [ "$waited" -lt "$limit" ]; do
       if [ -f "$HOME/keep-vm" ] || who 2>/dev/null | grep -q .; then
-        echo ">>> Auto-delete on failure cancelled (interactive SSH or ~/keep-vm detected)."
+        echo ">>> Auto-pause on failure cancelled (interactive SSH or ~/keep-vm detected)."
         exit 1
       fi
       sleep 30
       waited=$(( waited + 30 ))
     done
-    echo ">>> Grace period elapsed; self-deleting VM $VM_NAME in $VM_ZONE..."
-    gcloud compute instances delete "$VM_NAME" ${VM_PROJECT:+--project="$VM_PROJECT"} --zone="$VM_ZONE" --quiet ||       echo "warning: self-delete on failure failed (delete manually with tools/cloud.sh delete)"
+    echo ">>> Grace period elapsed; auto-pausing VM $VM_NAME in $VM_ZONE (Local NVMe kept; auto-delete after 10h idle)..."
+    gcloud compute instances stop "$VM_NAME" ${VM_PROJECT:+--project="$VM_PROJECT"} --zone="$VM_ZONE" --discard-local-ssd=false --quiet ||       echo "warning: auto-pause on failure failed (pause manually with tools/cloud.sh pause)"
   fi
   exit 1
 }
