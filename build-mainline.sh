@@ -423,11 +423,25 @@ ensure_camera_blobs() {
 do_kernel() {
   [ -d "$SRC/prebuilts/clang" ] || die "crDroid tree not synced at $SRC (run: $0 sync-rom)"
   ensure_doha_mainline
+  local patches_sha
+  patches_sha=$(sha256sum "$DOHA_MAINLINE_DIR"/mainline/patches/*.patch | sha256sum | awk '{print $1}')
   if [ ! -d "$KSRC/.git" ]; then
     git clone --depth 1 --branch "$LINUX_TAG" "$LINUX_REPO" "$KSRC"
     git -C "$KSRC" config user.name "doha-mainline"
     git -C "$KSRC" config user.email "doha-mainline@localhost"
+    git -C "$KSRC" tag -f doha-base HEAD
     git -C "$KSRC" am "$DOHA_MAINLINE_DIR"/mainline/patches/*.patch
+    printf '%s\n' "$patches_sha" > "$KSRC/.doha-patches-sha256"
+  elif [ "$(cat "$KSRC/.doha-patches-sha256" 2>/dev/null || true)" != "$patches_sha" ]; then
+    echo "kernel: patch series updated — re-applying mainline/patches/*.patch onto base..."
+    local base_ref
+    base_ref=$(git -C "$KSRC" rev-parse --verify -q doha-base || git -C "$KSRC" rev-list --max-parents=0 HEAD | tail -n 1)
+    git -C "$KSRC" am --abort 2>/dev/null || true
+    git -C "$KSRC" reset --hard -q "$base_ref"
+    git -C "$KSRC" clean -fdq -e .doha-patches-sha256
+    git -C "$KSRC" tag -f doha-base "$base_ref"
+    git -C "$KSRC" am "$DOHA_MAINLINE_DIR"/mainline/patches/*.patch
+    printf '%s\n' "$patches_sha" > "$KSRC/.doha-patches-sha256"
   fi
   ensure_camera_blobs
   resolve_kernel_toolchain
