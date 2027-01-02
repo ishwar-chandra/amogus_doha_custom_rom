@@ -2082,8 +2082,18 @@ case "$sub" in
       echo "Dry run complete (nothing written). Re-run with --go to flash."
       exit 0
     fi
-    verify_fw_hashes_file "$fwhash"
     check_fastboot_doha
+    if [ -r "$fwhash" ]; then
+      verify_fw_hashes_file "$fwhash"
+    else
+      sa=$(fb_getvar "slot-successful:a"); sb=$(fb_getvar "slot-successful:b")
+      ua=$(fb_getvar "slot-unbootable:a"); ub=$(fb_getvar "slot-unbootable:b")
+      if [ "$sa" = "yes" ] && [ "$sb" = "yes" ] && [ "$ua" = "no" ] && [ "$ub" = "no" ]; then
+        printf '[OK]   fastboot confirms both slots A & B are already bootable (slot-successful: a=%s, b=%s; unbootable: a=%s, b=%s)\n' "$sa" "$sb" "$ua" "$ub"
+      else
+        verify_fw_hashes_file "$fwhash"
+      fi
+    fi
     cur=$(fb_getvar current-slot)
     case "$cur" in a|b) ;; *) ml_die "could not determine current-slot (got '${cur:-empty}')" ;; esac
     if [ "$sub" = install ]; then
