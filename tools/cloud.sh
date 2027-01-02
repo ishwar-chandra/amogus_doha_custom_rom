@@ -938,6 +938,14 @@ fetch_artifacts() {
 resolve_token() {
   [ -n "${GH_TOKEN:-}" ] && { printf '%s' "$GH_TOKEN"; return 0; }
   [ -s "$TOKEN_FILE" ] && { tr -d '\n[:space:]' < "$TOKEN_FILE"; return 0; }
+  if command -v gh >/dev/null 2>&1; then
+    local ght
+    ght=$(gh auth token 2>/dev/null | tr -d '\r\n[:space:]' || true)
+    if [ -n "$ght" ]; then
+      printf '%s' "$ght"
+      return 0
+    fi
+  fi
   cat >&2 <<EOF
 No GitHub token (GH_TOKEN unset, $TOKEN_FILE missing).
 
@@ -2769,7 +2777,7 @@ create)
   fi ;;
 
 gh-check)
-  if [ -z "${GH_TOKEN:-}" ] && [ ! -s "$TOKEN_FILE" ]; then
+  if [ -z "${GH_TOKEN:-}" ] && [ ! -s "$TOKEN_FILE" ] && ! { command -v gh >/dev/null 2>&1 && [ -n "$(gh auth token 2>/dev/null || true)" ]; }; then
     try_pull_gh_token_from_vm || true
   fi
   tok=$(resolve_token) || exit 1
